@@ -599,7 +599,9 @@ pub fn dock(
         let actions = actions.clone();
         move || approval_sheet(model, actions.clone())
     }))
-    .child(when(move || model.with(|m| m.plan.is_some()), {
+    .child(crate::ui_form::sheet(nav, actions.clone()))
+    // The answers change the plan, so the questions come first.
+    .child(when(move || model.with(|m| m.plan.is_some()) && !crate::ui_form::open(nav), {
         let actions = actions.clone();
         move || plan_sheet(model, actions.clone())
     }))

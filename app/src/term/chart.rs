@@ -46,10 +46,6 @@ pub fn rows(ui: &GenUi, cols: usize) -> Vec<Row> {
             for field in fields {
                 out.extend(wrapped(&form_field(field), cols, 2));
             }
-            let Some(example) = fields.first().map(label) else { return out };
-            out.push(gap());
-            let ask = t("Answer below, one line each, like ").muted();
-            out.extend(wrapped(&[ask, t(format!("{example}: \u{2026}"))], cols, 0));
             out
         }
     }
@@ -396,6 +392,5 @@ mod tests {
         .expect("a form");
         let text: Vec<String> = rows(&form, 60).iter().map(Row::text).collect();
         assert!(text[1].contains("Environment  dev, prod"), "{text:?}");
-        assert!(text[3].ends_with("Environment: \u{2026}"), "{text:?}");
     }
 }

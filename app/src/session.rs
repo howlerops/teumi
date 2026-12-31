@@ -1230,6 +1230,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::Nav(_)
         | UiAction::Preview(_)
         | UiAction::Tools(_)
+        | UiAction::Answers(_)
         | UiAction::SignIn(_)
         | UiAction::SignOut
         | UiAction::RefreshPortal

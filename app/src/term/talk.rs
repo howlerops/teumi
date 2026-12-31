@@ -11,7 +11,7 @@ use teumi_mobile_core::{RenderedRow, ViewModelSnapshot};
 use teumi_types::AgentState;
 use teumi_view::agents::{agents_count, AGENTS_TITLE};
 use teumi_view::steps::{files_of, step_failed, step_result, step_words, steps_line};
-use teumi_view::{ToolEvent, TranscriptEntry};
+use teumi_view::{GenUi, ToolEvent, TranscriptEntry};
 
 use super::ink::{Band, Ink};
 use super::row::{gap, row, t, wrap, wrapped, PictureAt, Row, Run};
@@ -43,6 +43,8 @@ pub struct At<'a> {
     pub running: bool,
     /// Every step has its row: a page that is about the steps.
     pub open: bool,
+    /// Its forms are filled in at the dock, so here they are only named.
+    pub asks: bool,
     /// What the turns that are over changed, by their first call.
     pub counts: &'a BTreeMap<String, Count>,
 }
@@ -361,6 +363,15 @@ fn turn(
                     out,
                 );
             }
+            TranscriptEntry::GenerativeUi { ui: GenUi::Form { title, fields, .. } } if at.asks => {
+                let much = match fields.len() {
+                    1 => "1 question".to_string(),
+                    n => format!("{n} questions"),
+                };
+                let named =
+                    [t(teumi_view::sanitize_display(title)).bold(), t(format!("  {much}")).muted()];
+                block(pad(wrapped(&named, at.text(), 0)).collect(), out);
+            }
             TranscriptEntry::GenerativeUi { ui } => {
                 block(pad(chart::rows(ui, at.text().min(rich::TEXT_MAX))).collect(), out)
             }
@@ -556,7 +567,7 @@ pub fn helper(
     at: &At,
     spinner: &str,
 ) -> Vec<Row> {
-    let at = At { panel: false, running: agent.running, open: true, ..*at };
+    let at = At { panel: false, running: agent.running, open: true, asks: false, ..*at };
     let mut out = log.map(|log| history(&log.rows, &at)).unwrap_or_default();
     let mut end = Vec::new();
     if agent.running {
@@ -740,7 +751,7 @@ mod tests {
 
     fn at(cols: usize, running: bool) -> At<'static> {
         static NONE: BTreeMap<String, Count> = BTreeMap::new();
-        At { cols, folder: None, panel: false, running, open: false, counts: &NONE }
+        At { cols, folder: None, panel: false, running, open: false, asks: true, counts: &NONE }
     }
 
     fn rendered(entry: TranscriptEntry) -> RenderedRow {

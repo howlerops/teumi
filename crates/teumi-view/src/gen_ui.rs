@@ -47,7 +47,7 @@ pub enum GenUi {
 }
 
 /// One form field.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenField {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

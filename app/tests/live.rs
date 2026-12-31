@@ -1113,3 +1113,149 @@ fn a_long_plan_says_how_much_more_there_is_and_takes_a_note_that_starts_with_y()
         Some(UiAction::DecidePlan { approve: false, note: Some("yes, but split step 02".into()) })
     );
 }
+
+/// A finished turn whose answer asks with these forms.
+fn asked(forms: &[(&str, &[&str])]) -> ViewModelSnapshot {
+    let forms: Vec<String> = forms
+        .iter()
+        .map(|(title, fields)| {
+            let fields = fields.join(",");
+            format!("{{\"type\":\"form\",\"title\":\"{title}\",\"fields\":[{fields}]}}")
+        })
+        .collect();
+    let mut snapshot = fixture();
+    (snapshot.running, snapshot.turn_finished) = (false, Some(true));
+    snapshot.history.push(row(TranscriptEntry::Task { text: "release it".into() }));
+    let forms = teumi_view::gen_ui::read(&forms.join("\n")).expect("forms");
+    for ui in forms {
+        snapshot.history.push(row(TranscriptEntry::GenerativeUi { ui }));
+    }
+    snapshot
+}
+
+/// Longer than the time in which a new prompt takes no Enter.
+fn read_it() {
+    std::thread::sleep(Duration::from_millis(350));
+}
+
+const WHERE: &str =
+    r#"{"name":"env","label":"Where to?","kind":"select","options":["dev","prod"]}"#;
+const COPIES: &str = r#"{"name":"copies","label":"Copies","kind":"number"}"#;
+const NOTE: &str = r#"{"name":"note","label":"Note","kind":"text"}"#;
+
+#[test]
+fn a_form_is_filled_in_where_it_stands_and_sent_as_one_message() {
+    let mut h = Harness::new();
+    h.push(&asked(&[("Release", &[WHERE, COPIES, NOTE])]));
+    h.wait_for("the form", None, |s| s.contains("0 of 3 answered"));
+    // The message box is gone: the fields are in the form.
+    assert!(!h.screen().contains("Ask for the next change"));
+    read_it();
+    h.send(key("ArrowDown"));
+    h.send(key("Enter"));
+    h.wait_for("the choice", None, |s| s.contains("1 of 3 answered"));
+    h.type_text("a few");
+    h.send(key("Enter"));
+    h.wait_for("the reason", None, |s| s.contains("\"a few\" is not a number"));
+    for _ in 0..5 {
+        h.send(key("Backspace"));
+    }
+    h.type_text("3");
+    h.send(key("Enter"));
+    // A field takes any words, also ones that look like a command.
+    h.type_text("/etc/hosts first");
+    h.send(key("Enter"));
+    h.wait_for("the end", None, |s| s.contains("3 of 3 answered"));
+    // Back into the last field: its words are there to change.
+    h.send(key("ArrowUp"));
+    h.wait_draft("/etc/hosts first");
+    h.type_text("!");
+    h.send(key("ArrowDown"));
+    assert_eq!(h.action(), None);
+    h.send(key("Enter"));
+    let message = "My answers to \"Release\":\n- Where to? prod\n- Copies: 3\n\
+                   - Note: /etc/hosts first!";
+    assert_eq!(h.action(), Some(UiAction::Send(message.into())));
+    h.wait_for("the box", None, |s| s.contains("Ask for the next change"));
+}
+
+#[test]
+fn sets_of_questions_are_tabs_and_go_out_together() {
+    let mut h = Harness::new();
+    let sets: [(&str, &[&str]); 2] = [("Where", &[WHERE, NOTE]), ("Limits", &[COPIES])];
+    h.push(&asked(&sets));
+    h.wait_for("the tabs", None, |s| s.contains("Where   Limits   Your answers"));
+    let shown = h.screen();
+    let card = shown.split("Your answers").nth(1).unwrap_or_default().to_string();
+    assert!(card.contains("Where to?") && !card.contains("Copies"), "{shown}");
+    h.send(key("Tab"));
+    h.type_text("2");
+    // Leaving a field keeps what was typed in it.
+    h.send(key("Tab"));
+    h.wait_for("the end", None, |s| s.contains("Limits \u{2713}") && s.contains("Copies  2"));
+    read_it();
+    h.send(key("Enter"));
+    let message = "My answers to \"Where\":\n- Where to? (skipped)\n- Note: (skipped)\n\n\
+                   My answers to \"Limits\":\n- Copies: 2";
+    assert_eq!(h.action(), Some(UiAction::Send(message.into())));
+}
+
+#[test]
+fn a_form_put_away_leaves_the_box_and_comes_back() {
+    let mut h = Harness::new();
+    h.push(&asked(&[("Release", &[WHERE, NOTE])]));
+    h.wait_for("the form", None, |s| s.contains("0 of 2 answered"));
+    h.send(key("Escape"));
+    h.wait_for("the box", None, |s| s.contains("tab opens the form"));
+    h.send(key("Tab"));
+    h.wait_for("the form again", None, |s| s.contains("0 of 2 answered"));
+    h.send(key("Escape"));
+    h.type_text("never mind");
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::Send("never mind".into())));
+}
+
+#[test]
+fn words_typed_before_a_form_came_are_not_its_answer() {
+    let mut h = Harness::new();
+    h.push(&fixture());
+    h.type_text("also run the tests");
+    h.push(&asked(&[("Release", &[NOTE])]));
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::Send("also run the tests".into())));
+}
+
+#[test]
+fn answers_given_with_a_plan_waiting_change_the_plan() {
+    let mut h = Harness::new();
+    let mut snapshot = asked(&[("Before I plan", &[WHERE])]);
+    plan(&mut snapshot);
+    h.push(&snapshot);
+    h.wait_for("the form", None, |s| s.contains("0 of 1 answered"));
+    read_it();
+    h.send(key("Enter"));
+    let note = "My answers to \"Before I plan\":\n- Where to? dev".to_string();
+    assert_eq!(h.action(), Some(UiAction::DecidePlan { approve: false, note: Some(note) }));
+    // Put away, the plan's own question is there.
+    snapshot.history.push(row(TranscriptEntry::Task { text: "once more".into() }));
+    h.push(&snapshot);
+    h.wait_for("the plan", None, |s| s.contains("No, plan it again"));
+}
+
+#[test]
+fn a_long_form_keeps_the_open_question_in_sight() {
+    let mut h = Harness::new();
+    let fields: Vec<String> = (1..=40)
+        .map(|n| format!(r#"{{"name":"q{n}","label":"Question {n}?","kind":"text"}}"#))
+        .collect();
+    let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+    h.push(&asked(&[("Many", &fields)]));
+    h.wait_for("the first", None, |s| s.contains("\u{276f} Question 1?"));
+    for _ in 0..24 {
+        h.send(key("Tab"));
+    }
+    h.type_text("yes");
+    h.wait_for("the open one", None, |s| s.contains("\u{276f} Question 25?") && s.contains("yes"));
+    assert!(h.screen().contains(" more"), "{}", h.screen());
+    assert!(h.screen().contains("Send"), "{}", h.screen());
+}
