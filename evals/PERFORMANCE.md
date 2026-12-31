@@ -422,6 +422,9 @@ python3 -I compare.py results/mine.jsonl               # mean (min..max), pass p
 python3 -I summarize.py results/mine.jsonl             # per-task tables
 ```
 
+How far a build differs from itself on this suite has not been measured yet. `noise.py` does that:
+[the guide](cross-harness/README.md#how-much-teumi-moves-when-nothing-changes).
+
 - **Requirements:** `teumi` on PATH (or `--teumi-bin`), `omp` for the omp config, Node 22+, Go and Rust toolchains, and
   a signed-in Anthropic account in each harness.
 - **Config names:** `modron-pair` and `modron-single` are the historical names for Teumi's pair mode and `--no-pair`.
