@@ -300,6 +300,7 @@ function startWsServer(opts = {}) {
           }
           // The chat a handoff made has what goes along (opts.handoff: its live state).
           if (opts.handoff && frame.session_id === HANDED) {
+            frames.push(frame);
             send({ session: HANDED, seq: 0, type: 'snapshot', session_id: HANDED, last_seq: 0, events: [], live: opts.handoff });
             continue;
           }
