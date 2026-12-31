@@ -119,6 +119,11 @@ jobs:
       - name: Build teumi-app-tui (terminal target)
         working-directory: app
         run: cargo build --bin teumi-app-tui
+      # Two of the app's tests run the real server, which only this job and the
+      # Mac below have built. Elsewhere they are ignored.
+      - name: App tests with the real server
+        working-directory: app
+        run: cargo test --test terminal -- --include-ignored
       # Web bundle: the same steps as the app job, verbatim.
       - name: Install clang and llvm (wasm32 C toolchain)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang llvm
@@ -210,7 +215,7 @@ jobs:
         # macOS 15 machines on 2027-11-29.
         os: [ubuntu-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
@@ -218,12 +223,20 @@ jobs:
           toolchain: 1.99.1
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            .
+            app
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests (offline — the mock provider is the acceptance harness)
         run: cargo test --workspace
+      - name: Tests of the app, with the server built above
+        if: runner.os == 'macOS'
+        working-directory: app
+        run: cargo test -- --include-ignored
       - name: Startup performance gate (the ~6ms promise — fails above 50ms)
         if: runner.os == 'macOS'
         run: |

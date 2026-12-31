@@ -16,7 +16,7 @@ the version is not used up and everybody stays on the one before.
    Without that file GitHub's list of pull requests stands there.
 2. Merge, then start the workflow on main. It waits for CI on that commit, so
    there is no need to. A newer push to main cancels that CI: merge nothing else
-   until the release is out.
+   until the release is out. "The ten-minute check" below comes before this step.
 3. Put the new version and the two `teumi-*` digests of `SHA256SUMS` into
    `packaging/teumi.rb`, and copy it to `howlerops/homebrew-tap`.
 
@@ -24,6 +24,52 @@ The site needs no step: the release starts its update ("The site" below).
 
 A practice run (`practice`) does all of it on any branch, but signs, tags and
 publishes nothing. Its archives are on the run's page for two weeks.
+
+## The ten-minute check
+
+The tests use a scripted model. This is the one look at a release with a real
+one, on a Mac, by hand: a short chat that does what a day of work does. It costs
+about $1 to $2 of model use, on the account that Teumi is signed in to there.
+
+Take the programs of the release's practice run, and leave the installed Teumi
+as it is. Close its windows first, so that the app starts its own server:
+
+```sh
+gh run download <run> --repo howlerops/teumi --name archives-aarch64-apple-darwin --dir ~/teumi-next
+cd ~/teumi-next && tar -xzf teumi-aarch64-apple-darwin.tar.gz && ./teumi --version
+git clone --depth 1 https://github.com/howlerops/teumi ~/teumi-check && cd ~/teumi-check
+~/teumi-next/teumi
+```
+
+One chat, in this order. Each step says what to see:
+
+1. **Edit.** "Add a line about this folder to README.md." The change shows, and
+   the file has it.
+2. **By hand.** Change another line of README.md in your editor and save it. Then
+   ask for a second change to the file. Both of yours and its own are in it.
+3. **Stop.** "Run `sleep 60`, then tell me the time." Press Esc while it sleeps.
+   It stops at once, and "What did I just stop?" gets the right answer.
+4. **Correct it.** "Read five files in docs/ and sum each up in a line." While it
+   works, type "only the first two" and press Enter. It does two.
+5. **A picture.** Paste a screenshot with Ctrl+V and ask what it shows.
+6. **Sum up.** `/compact`, then "Which file did we change first?" It still knows.
+7. **Pull the plug.** "Run `sleep 45 && date >> stamp.txt`." Turn Wi-Fi off for ten
+   seconds during the answer before or after the command: the job goes on by
+   itself. Ask for it once more and close the terminal window while it sleeps.
+8. **Come back.** `~/teumi-next/teumi --resume` in the same folder. The whole chat
+   is there, it says that the command was cut off, and "Go on" works.
+9. **The cost.** `/usage` is at about what a chat of this size cost last time.
+
+A step that goes wrong stops the release. Note which step it was and keep the
+session (`teumi sessions list` shows it): its log is what a fix starts from.
+
+Afterwards remove `~/teumi-next` and `~/teumi-check`.
+
+Laelaps takes a release only once it is out, by version and digest
+(`images/workspace/Dockerfile` there). When it has the new one, do steps 1, 3, 4,
+5, 6 and 8 in one Teumi thread of a workspace, with a reload of the page during
+step 8 in place of the closed window. Look for steps that stand twice, an answer
+that begins in the middle, and a thread that still shows as working at the end.
 
 ## The site
 
@@ -74,8 +120,9 @@ new one, replace the secret, delete the old one in Cloudflare.
   test failed by chance, then start the release again.
 - **The macOS tests got no machine.** GitHub cancels a job that waits 15 minutes
   for one. Run that CI job again. If that does not help, run `cargo test
-  --workspace` on a Mac at that commit and start the release with
-  `mac_tests_by_hand`. A macOS test that failed still stops the release.
+  --workspace` and then `cargo test -- --include-ignored` in `app/` on a Mac at
+  that commit, and start the release with `mac_tests_by_hand`. A macOS test that
+  failed still stops the release.
 - **A build or the last job failed.** Run the failed jobs of that run again: the
   finished archives are kept, and the last job starts over from them.
 
