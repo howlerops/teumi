@@ -1665,7 +1665,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             summary.turns, summary.tool_calls
         );
     } else {
-        println!("{}", summary.answer);
+        println!("{}", teumi_view::gen_ui::plain(&summary.answer));
     }
     // The answer already tells of a stop at the spend cap.
     let limit = teumi_view::limit_reached(summary.stop_label, summary.turns);
@@ -4687,7 +4687,7 @@ async fn run_team_cli(
         &mcp,
     )?;
     let summary = agent.engine.run_team(task, opts).await?;
-    println!("{}", summary.answer);
+    println!("{}", teumi_view::gen_ui::plain(&summary.answer));
     println!();
     println!(
         "session: {}  (rounds: {}, worker items: {})",
