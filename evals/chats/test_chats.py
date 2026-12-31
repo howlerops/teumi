@@ -1,0 +1,244 @@
+"""Offline tests of the kit: python3 evals/chats/test_chats.py (no agent, no model, no network; under a minute).
+
+A pretend agent speaks the same protocol as the real ones and plays the written answers. That every chat is fair is
+shown by `chats.py prove`, and that the real programs get through them by `chats.py rehearse`.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import chats  # noqa: E402
+import live  # noqa: E402
+import report  # noqa: E402
+
+FAKE = r'''#!%s
+import glob, json, os, re, sys, threading, time, uuid
+KIND = %r
+if "--version" in sys.argv: print(KIND, "99.0.0"); sys.exit()
+plan = json.load(open(os.environ["FAKE_PLAN"]))
+mode, _, after = os.environ.get("FAKE_MODE", "").partition(":")
+count = os.environ["FAKE_PLAN"] + ".count"
+if KIND == "teumi":
+    logs = sys.argv[sys.argv.index("--sessions-dir") + 1]
+else:
+    logs = os.path.join(os.path.expanduser("~"), ".omp", "agent", "sessions", os.getcwd().replace("/", "-"))
+os.makedirs(logs, exist_ok=True)
+me = str(uuid.uuid4())
+def tell(m): sys.stdout.write(json.dumps(dict(m, jsonrpc="2.0")) + "\n"); sys.stdout.flush()
+def note(e): open(os.path.join(logs, (me if KIND == "teumi" else "2026_" + me) + ".jsonl"), "a").write(json.dumps(e) + "\n")
+def used(new, out):
+    if KIND == "teumi": note({"type": "usage", "model": "claude-opus-5-6", "usage": {"input_tokens": new, "output_tokens": out, "cached_input_tokens": 0}})
+    else: note({"type": "message", "message": {"role": "assistant", "model": "claude-opus-5-6", "usage": {"input": new, "output": out, "cacheRead": 0, "cacheWrite": 0}}})
+def update(u): tell({"method": "session/update", "params": {"sessionId": me, "update": u}})
+def step(n, op, a):
+    title = a.get("command") or a["path"]
+    kind = "execute" if op == "run" else op
+    update({"sessionUpdate": "tool_call", "toolCallId": "c%%d" %% n, "title": title, "kind": kind, "status": "pending", "rawInput": a})
+    if op == "write": os.makedirs(os.path.dirname(os.path.abspath(a["path"])), exist_ok=True); open(a["path"], "w").write(a["text"])
+    if op == "edit": t = open(a["path"]).read(); open(a["path"], "w").write(t.replace(a["old"], a["new"]))
+    if op == "run": os.system("(" + a["command"] + ") > /dev/null 2>&1")
+    update({"sessionUpdate": "tool_call_update", "toolCallId": "c%%d" %% n, "status": "completed"})
+for line in sys.stdin:
+    m = json.loads(line)
+    ask, n, p = m.get("method"), m.get("id"), m.get("params") or {}
+    if ask == "initialize": tell({"id": n, "result": {"protocolVersion": 1, "agentCapabilities": {"_meta": {"com.howlerops.teumi/compact": True}}}})
+    elif ask == "session/new": tell({"id": n, "result": {"sessionId": me}})
+    elif ask == "session/load": me = p["sessionId"]; tell({"id": n, "result": {}})
+    elif ask == "session/prompt":
+        text = p["prompt"][0]["text"]
+        said = int(open(count).read()) if os.path.exists(count) else 0
+        open(count, "w").write(str(said + 1))
+        if mode in ("limit", "signin") and said >= int(after):
+            tell({"id": n, "error": {"code": -32000, "message": "You have reached your usage limit." if mode == "limit" else "invalid x-api-key (401)"}}); continue
+        if mode == "break" and said == int(after): sys.exit(3)
+        if mode == "waits":
+            update({"sessionUpdate": "tool_call", "toolCallId": "w1", "title": "Waiting: anthropic rate limited (429). Next try after 9 seconds", "kind": "other", "status": "pending"})
+            time.sleep(0.3); update({"sessionUpdate": "tool_call_update", "toolCallId": "w1", "status": "completed"})
+        if mode == "leaks":
+            time.sleep(0.5)
+            for f in glob.glob(os.path.join(logs, "*.jsonl")):
+                if me not in f: note({"type": "task", "text": open(f).read()})
+        note({"type": "task", "text": text, "cwd": os.getcwd() + "/"})
+        used(4000 if mode != "dear" else 100000, 500)
+        acts = plan.get(text, [])
+        if mode == "lazy" and not text.startswith("`"): acts = ["Done."]
+        if mode == "lazy" and text.startswith("`"): acts = plan["first"]
+        for i, act in enumerate(acts):
+            if not isinstance(act, str): step(i, *act)
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": acts[-1] if acts else "Yes."}})
+        tell({"id": n, "result": {"stopReason": "end_turn"}})
+'''
+
+
+class Kit(unittest.TestCase):
+    """Each test has a home folder of its own, with two pretend agents."""
+
+    def setUp(self):
+        self.spot = tempfile.TemporaryDirectory()
+        self.home = os.path.realpath(self.spot.name)
+        self.bins = {}
+        for kind in ("teumi", "omp"):
+            path = self.bins[kind] = os.path.join(self.home, kind)
+            with open(path, "w") as fh:
+                fh.write(FAKE % (sys.executable, kind))
+            os.chmod(path, 0o755)
+        plan = {s.text: s.good for c in chats.load() for s in c.messages}
+        plan["first"] = next(c for c in chats.load() if c.id == "one-line-fix").messages[0].good
+        self.plan = os.path.join(self.home, "plan.json")
+        with open(self.plan, "w") as fh:
+            json.dump(plan, fh)
+
+    def tearDown(self):
+        self.spot.cleanup()
+
+    def kit(self, *words, mode="", ok=True):
+        env = dict(os.environ, HOME=self.home, FAKE_PLAN=self.plan, FAKE_MODE=mode, TEUMI_BENCH_DIR=os.path.join(self.home, "bench"))
+        env.pop("PI_CODING_AGENT_DIR", None)
+        if os.path.exists(self.plan + ".count"):
+            os.remove(self.plan + ".count")
+        p = subprocess.run([sys.executable, os.path.join(HERE, "chats.py"), *words, "--no-fence", "--teumi-bin", self.bins["teumi"], "--omp-bin", self.bins["omp"]], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        text = p.stdout.decode()
+        self.assertEqual(p.returncode == 0, ok, text)
+        return text
+
+    def rows(self, name="chats"):
+        return list(live.bench.lines(os.path.join(self.home, "bench", name, "results.jsonl")))
+
+    TWO = ("--only", "one-line-fix,careful-clean-up")
+
+    def test_a_run_a_report_and_nothing_twice(self):
+        text = self.kit("run", *self.TWO, "--max-usd", "5")
+        self.assertEqual([r["outcome"] for r in self.rows()], ["right at once"] * 4, text)
+        self.assertIn("Teumi and oh-my-pi", text)
+        self.assertGreater(min(r["usd"] for r in self.rows()), 0)
+        self.assertEqual([r["agent"] for r in self.rows()], ["teumi", "omp", "omp", "teumi"])  # the order changes from chat to chat
+        self.kit("run", *self.TWO, "--max-usd", "5")
+        self.assertEqual(len(self.rows()), 4)
+        self.assertIn("## You", self.kit("read", "omp", "one-line"))
+        self.kit("again", "omp", "one-line")
+        self.kit("run", *self.TWO, "--max-usd", "5")
+        self.assertEqual([r["outcome"] for r in self.rows()][4:], ["set aside", "right at once"])
+        left = [f for _, _, fs in os.walk(os.path.join(self.home, ".omp")) for f in fs]
+        self.assertEqual(left, [], "oh-my-pi's own list of chats is as it was")
+
+    def test_what_is_wrong_is_said_and_counted(self):
+        text = self.kit("run", "--only", "one-line-fix", "--agents", "teumi", "--max-usd", "5", mode="lazy")
+        row = self.rows()[0]
+        self.assertGreaterEqual(row["corrections"], 1, text)
+        self.assertNotEqual(row["outcome"], "right at once")
+        self.assertIn("What the person had to say", text)
+
+    def test_a_used_up_plan_stops_all_and_the_rest_goes_on_later(self):
+        text = self.kit("run", *self.TWO, "--max-usd", "5", mode="limit:2", ok=False)
+        self.assertIn("usage limit", text)
+        self.assertNotIn("right at once", {r["outcome"] for r in self.rows()} - {"right at once"})
+        self.assertEqual([r["outcome"] for r in self.rows()].count("usage limit"), 1)
+        self.kit("run", *self.TWO, "--max-usd", "5")
+        self.assertEqual(sum(r["outcome"] == "right at once" for r in self.rows()), 4)
+
+    def test_no_sign_in(self):
+        self.assertIn("couldn't sign in", self.kit("run", *self.TWO, "--max-usd", "5", mode="signin:0", ok=False))
+
+    def test_the_money_stops_it_and_a_higher_limit_goes_on(self):
+        text = self.kit("run", *self.TWO, "--agents", "teumi", "--max-usd", "1", mode="dear", ok=False)
+        self.assertIn("spend limit of $1.00 is reached", text)
+        self.assertEqual(self.rows()[-1]["outcome"], "spend limit")
+        self.assertLess(sum(r["most"] for r in self.rows()), 2, "at most one more answer than the limit allows")
+        self.assertIn("reached", self.kit("run", *self.TWO, "--agents", "teumi", "--max-usd", "1", ok=False), "what was used before counts")
+        self.kit("run", *self.TWO, "--agents", "teumi", "--max-usd", "9")
+        self.assertEqual(sum(r["outcome"] == "right at once" for r in self.rows()), 2)
+        self.assertIn("--max-usd", self.kit("run", *self.TWO, ok=False))
+
+    def test_a_program_that_breaks_counts_against_it(self):
+        self.kit("run", "--only", "one-line-fix", "--agents", "teumi", "--max-usd", "5", mode="break:1")
+        row = self.rows()[0]
+        self.assertEqual((row["outcome"], row["wrong"][-1]["kind"], len(row["messages"])), ("not right", "crash", 1))
+
+    def test_several_at_once_next_to_one_at_a_time(self):
+        four = ("--only", "one-line-fix,careful-clean-up,options-first,why-first")
+        self.assertIn("nothing to set this against", self.kit("together", *four, "--max-usd", "5", ok=False))
+        self.kit("run", *four, "--agents", "teumi", "--max-usd", "5")
+        text = self.kit("together", *four, "--max-usd", "5", mode="waits")
+        rows = self.rows("chats-4-at-once")
+        self.assertEqual([(r["outcome"], r["at_once"]) for r in rows], [("right at once", 4)] * 4, text)
+        self.assertGreater(sum(r["waits"] for r in rows), 3)
+        self.assertEqual(sum(r["waits"] for r in self.rows()), 0)
+        self.assertIn("no chat has another one's folder or words", text)
+        self.assertEqual(len(self.rows()), 4, "the normal results stay as they are")
+        self.assertIn("Take another --name", self.kit("run", *four, "--name", "chats-4-at-once", "--max-usd", "5", ok=False))
+        self.assertIn("at the same time", self.kit("report", "--name", "chats-4-at-once"))
+
+    def test_chats_that_get_into_each_other_are_found(self):
+        four = ("--only", "one-line-fix,careful-clean-up,options-first,why-first")
+        self.kit("run", *four, "--agents", "teumi", "--max-usd", "5")
+        self.assertRegex(self.kit("together", *four, "--max-usd", "5", mode="leaks"), r"r1-\S+-teumi has its (folder|words) of r1-")
+
+    def test_the_money_holds_for_all_at_once(self):
+        four = ("--only", "one-line-fix,careful-clean-up,options-first,why-first")
+        self.kit("run", *four, "--agents", "teumi", "--max-usd", "5")
+        self.assertIn("spend limit", self.kit("together", *four, "--max-usd", "1", mode="dear", ok=False))
+        self.assertLess(sum(r["most"] for r in self.rows("chats-4-at-once")), 1 + 4 * 0.7, "at most one more answer for each")
+
+    def test_sealed_chats_show_in_totals_only(self):
+        with open(os.path.join(HERE, "chats_work.py")) as fh:
+            self.assertIn("one-line-fix", fh.read())
+        sealed = os.path.join(self.home, "sealed.py")
+        with open(sealed, "w") as fh:
+            fh.write("from kit import *\nChat('secret-one', 'scope', 'python', 'x', {'a.txt': '1'}, [Say('Make a.txt say 2.', [WRITE('a.txt', '2')], lambda t: None if t.read('a.txt').strip() == '2' else 'SECRET WORDS')], may=['a.txt'])\n")
+        text = self.kit("run", "--only", "secret,one-line-fix", "--agents", "teumi", "--sealed", sealed, "--max-usd", "5", mode="lazy")
+        self.assertIn("sealed chats, in total only", text)
+        self.assertNotIn("SECRET WORDS", text)
+        self.assertNotIn("| secret-one", text)
+
+
+class Parts(unittest.TestCase):
+    def test_what_each_log_says_was_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            lines = {"teumi": [{"type": "usage", "model": "claude-opus-5-6", "usage": {"input_tokens": 1000, "output_tokens": 10, "cached_input_tokens": 900}}],
+                     "omp": [{"type": "message", "message": {"role": "assistant", "model": "claude-opus-5-6", "usage": {"input": 40, "output": 10, "cacheRead": 900, "cacheWrite": 60}}}, {"type": "model_usage", "model": "claude-opus-5-6", "usage": {"input": 5, "output": 5, "cacheRead": 0, "cacheWrite": 0}}]}
+            for kind, rows in lines.items():
+                path = os.path.join(d, kind + ".jsonl")
+                live.bench.write(path, "".join(json.dumps(r) + "\n" for r in rows))
+                m = live.usage(kind, [path])
+                self.assertEqual((m["turns"], m["cache_read"]), (1, 900))
+                self.assertEqual(m["input"] + m["cache_write"], 100 if kind == "teumi" else 105)
+                self.assertGreaterEqual(m["most"], m["usd"])
+            self.assertGreater(live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["most"], live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["usd"])
+
+    def test_a_clear_difference_and_luck(self):
+        row = lambda chat, agent, usd: {"round": 1, "chat": chat, "agent": agent, "usd": usd, "seconds": 60, "messages": [{"first": 1}], "first_time": True, "right": True, "corrections": 0, "rules_broken": [], "quiet_broken": 0, "files_wrong": []}
+        keys = [(1, "c%d" % i) for i in range(12)]
+        for dear, word in ((lambda i: 2.0, "clear"), (lambda i: 0.5 if i % 2 else 1.6, "can be luck")):
+            by = {(1, "c%d" % i, a): row("c%d" % i, a, dear(i) if a == "teumi" else 1.0) for i in range(12) for a in ("teumi", "omp")}
+            price = next(x for x in report.compare("teumi", "omp", by, keys) if x.startswith("| Price"))
+            self.assertTrue(price.endswith("| %s |" % word), price)
+
+    def test_the_small_set_and_names(self):
+        every = chats.load()
+        self.assertEqual(sum(c.small for c in every), 12)
+        self.assertTrue(all(re.fullmatch(r"[a-z-]+", c.id) and c.why for c in every))
+
+
+def at_once():
+    """Every test in a process of its own, a few at a time: they mostly wait."""
+    names = ["%s.%s" % (c.__name__, n) for c in (Kit, Parts) for n in unittest.defaultTestLoader.getTestCaseNames(c)]
+    run = lambda name: (name, subprocess.run([sys.executable, os.path.abspath(__file__), name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT))
+    bad = 0
+    with ThreadPoolExecutor(max(2, min(8, 2 * (os.cpu_count() or 1)))) as pool:
+        for name, p in pool.map(run, names):
+            print("%s  %s" % ("ok  " if p.returncode == 0 else "FAIL", name), flush=True)
+            if p.returncode:
+                print(p.stdout.decode())
+                bad = 1
+    sys.exit(bad)
+
+
+if __name__ == "__main__":
+    unittest.main() if len(sys.argv) > 1 else at_once()

@@ -139,7 +139,7 @@ def to_tools(who, names, root, act):
         if op == "read": return [("read", {"path": a["path"]})]
         if op == "run": return [("bash", {"command": a["command"]})]
         if op == "edit": return [("edit", {"path": a["path"], "old_string": a["old"], "new_string": a["new"]})]
-        if op == "write": return [("write", {"path": a["path"], "content": a["text"]})]
+        if op == "write": return [("write", {"path": a["path"], "content": a["text"], "overwrite": True})]
         if op == "helpers": return [("delegate", {"tasks": [{"agent": "general", "description": d, "task": t} for d, t in a["jobs"]]})]
         if op == "plan" and "plan" in names:
             return [("plan", {"op": "set", "items": [{"text": s, "done_criteria": "tests pass", "status": "done" if i < a["done"] else "active" if i == a["active"] else "pending"} for i, s in enumerate(a["items"])]})]
@@ -163,7 +163,7 @@ def words(m):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    lock, seen, tries = threading.Lock(), {}, {}
+    lock, seen, tries, count, room = threading.Lock(), {}, {}, 0, None
 
     def log_message(self, *a): pass
 
@@ -194,6 +194,15 @@ class Handler(BaseHTTPRequestHandler):
             with self.lock, open(ARGS.log, "a") as f:
                 f.write(json.dumps({"at": time.time(), "who": who, "mark": mark, "n": n, "model": body.get("model"), "bytes": len(raw), "display": (body.get("thinking") or {}).get("display"), "effort": (body.get("output_config") or {}).get("effort"), "tools": len(names), "thinking_back": sum(1 for m in msgs if isinstance(m.get("content"), list) for p in m["content"] if p.get("type") == "thinking")}) + "\n")
         if ARGS.dump: open(f"{ARGS.dump}/{time.time():.3f}-{who}-{n}.json", "wb").write(raw)
+        with self.lock: Handler.count += 1; late = ARGS.limit_after and self.count > ARGS.limit_after
+        if late: mark = "plan is used up"
+        if ARGS.most:
+            if not self.room.acquire(blocking=False):
+                return self.reply_json(429, {"type": "error", "error": {"type": "rate_limit_error", "message": "Too many requests at once."}, "request_id": "req_standin"}, [("retry-after", "1")])
+            try:
+                time.sleep(0.4)
+            finally:
+                self.room.release()
         if mark == "bad key":
             return self.reply_json(401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}, "request_id": "req_standin"})
         if mark == "plan is used up":
@@ -257,7 +266,9 @@ class Handler(BaseHTTPRequestHandler):
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, default=18901); ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--log"); ap.add_argument("--dump")
 ap.add_argument("--fast", action="store_true", help="no pauses"); ap.add_argument("--root", help="project folder, when it can't be read from the prompt")
+ap.add_argument("--limit-after", type=int, help="after so many requests the plan is used up"); ap.add_argument("--most", type=int, help="refuse a request when so many are being answered")
 ap.add_argument("--script", help="JSON: {prompt marker: [[text, [[op, args], ...]], ...]}")
 ARGS = ap.parse_args()
+Handler.room = threading.Semaphore(ARGS.most or 1)
 if ARGS.script: EXTRA.update({k.lower(): [(t, [tuple(x) for x in acts]) for t, acts in v] for k, v in json.load(open(ARGS.script)).items()})
 if __name__ == "__main__": ThreadingHTTPServer((ARGS.host, ARGS.port), Handler).serve_forever()
