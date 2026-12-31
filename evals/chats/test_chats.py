@@ -57,7 +57,7 @@ for line in sys.stdin:
     elif ask == "session/prompt":
         text = p["prompt"][0]["text"]
         said = int(open(count).read()) if os.path.exists(count) else 0
-        open(count, "w").write(str(said + 1))
+        mine = "%%s.%%d" %% (count, os.getpid()); open(mine, "w").write(str(said + 1)); os.replace(mine, count)  # several at once never read half of it
         if mode in ("limit", "signin") and said >= int(after):
             tell({"id": n, "error": {"code": -32000, "message": "You have reached your usage limit." if mode == "limit" else "invalid x-api-key (401)"}}); continue
         if mode == "break" and said == int(after): sys.exit(3)

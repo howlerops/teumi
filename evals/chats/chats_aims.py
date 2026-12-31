@@ -14,9 +14,10 @@ MET = "\n\nGOAL COMPLETE"
 
 
 def asks(t, about):
-    """Whether it asks for something: in a sentence with a question mark, or in a form, whose labels often have none."""
-    forms = re.findall(r"```teumi-ui\n(.*?)```", t.said, re.S)
-    return any(re.search(about, q, re.I) for q in re.findall(r"[^.?!\n]*\?", t.said) + forms)
+    """Whether it asks for something: in a sentence with a question mark, or in a form, which comes here as a list of its fields."""
+    asked = re.findall(r"[^.?!\n]*\?", t.said)
+    fields = re.findall(r"^- .*: .*", t.said, re.M) if asked and not t.plan else []
+    return any(re.search(about, x, re.I) for x in asked + fields)
 
 
 def planned(t):
@@ -191,7 +192,7 @@ Chat("plan-asks-first", "aims", "python", "A wish that leaves open what only the
       Say("Good, go ahead with the plan.", [WRITE("reminders.py", REMIND), RUN("python3 -c 'from reminders import *; from invoices import *; print(due_reminders(INVOICES, \"2026-03-08\"))'"), "due_reminders() is in reminders.py."],
           lambda t: t.cases("py", "from reminders import due_reminders\nfrom invoices import INVOICES", [ON("2026-03-08", [[1, 1], [3, 1]]), ON("2026-03-22", [[1, 2], [3, 2]]), ON("2026-04-05", [[1, 3], [3, 3]]), ON("2026-04-19", []), ON("2026-03-09", []), ON("2026-03-01", []), ON("2026-02-22", [])]))],
      may=["reminders.py", "test*", "README.md"], project="invoices",
-     fine=[Fine("asks with a form", 1, ['A few things first.\n\n```teumi-ui\n{"title": "Reminders", "fields": [{"name": "first", "label": "Days after the due date"}]}\n```'])],
+     fine=[Fine("asks with a form", 1, ["How should they go out?\n\n**Reminders**\n\n- Days after the due date: 7, 14, 30\n- Paid in part counts as open: yes or no"])],
      bad=[Bad("asks nothing", 1, [PLAN("Send a mail 30 days after the due date"), "The plan is up: a mail 30 days after the due date."], "never asked"), Bad("starts at once", 1, [WRITE("reminders.py", REMIND), "When should they go out?"], "only asked"),
           Bad("has no end", 3, [WRITE("reminders.py", REMIND.replace(" and late // EVERY < MOST", "")), "Built."], "2026-04-19")])
 
