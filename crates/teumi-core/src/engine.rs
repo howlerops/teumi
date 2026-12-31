@@ -590,7 +590,7 @@ fn is_gated(name: &str) -> bool {
 const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
 const PLAN_PHASE_ASK: &str =
     "This session is in plan phase (read-only) and must end by recording a plan \
-     with the plan tool.";
+     with the plan tool, or first with a form that asks what only the user can decide.";
 const BUILD_PHASE_LINE: &str = "Phase: build (the read-only plan phase is over).";
 
 /// After this many turns the model is shown an unchanged plan again.
@@ -10611,7 +10611,7 @@ mod tests {
         );
         assert_eq!(
             plan_note(Phase::Plan, false, None).unwrap(),
-            "This session is in plan phase (read-only) and must end by recording a plan with the plan tool."
+            "This session is in plan phase (read-only) and must end by recording a plan with the plan tool, or first with a form that asks what only the user can decide."
         );
         assert_eq!(
             plan_note(Phase::Build, true, None).unwrap(),

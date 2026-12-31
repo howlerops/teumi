@@ -22,7 +22,7 @@ const TRACES: usize = 20;
 /// Characters of one remembered fact shown.
 const FACT_CHARS: usize = 400;
 /// The width of the bars.
-const BAR: u64 = 20;
+const BAR: usize = 24;
 
 pub async fn read(
     state: &Arc<ServerState>,
@@ -154,16 +154,21 @@ async fn context(state: &Arc<ServerState>, session: Option<SessionId>) -> Result
         compact_tokens(used.window),
         percent(used.used, used.window)
     );
+    // One scale and one set of columns for both lists, so that they compare.
+    let all = || used.fixed.iter().chain(&used.conversation);
+    let wide = all().map(|part| sanitize_display(&part.label).chars().count());
+    let wide = wide.max().unwrap_or(0);
+    let most = all().map(|part| part.tokens).max().unwrap_or(0).max(1);
     let rows = |parts: &[ContextPart]| {
         let rows: Vec<Vec<String>> = parts
             .iter()
             .map(|part| {
-                let bar = (part.tokens * BAR).div_ceil(used.used.max(1)).min(BAR);
+                let bar = teumi_view::gen_ui::bar(part.tokens as f64 / most as f64, BAR);
                 vec![
-                    sanitize_display(&part.label),
-                    compact_tokens(part.tokens),
-                    percent(part.tokens, used.window),
-                    format!("{:<20}", "#".repeat(bar as usize)),
+                    format!("{:<wide$}", sanitize_display(&part.label)),
+                    format!("{:>6}", compact_tokens(part.tokens)),
+                    format!("{:>4}", percent(part.tokens, used.window)),
+                    format!("{bar:<BAR$}"),
                 ]
             })
             .collect();

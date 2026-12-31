@@ -37,7 +37,8 @@ use teumi_mobile_core::{
 };
 use teumi_protocol::Decision;
 use teumi_view::diff::DiffKind;
-use teumi_view::{TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
+use teumi_view::questions::{Questions, Step};
+use teumi_view::{GenUi, TranscriptEntry, COMPOSER_PLACEHOLDER, QUEUE_LABEL, STOP_LABEL};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use uuid::Uuid;
 
@@ -56,9 +57,9 @@ use crate::term::{
 use crate::theme::Choice;
 use crate::ui;
 use crate::ui_chat;
-use std::collections::VecDeque;
+use std::collections::{hash_map::DefaultHasher, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 /// What `/voice` and its keys ask for (terminal only).
@@ -114,6 +115,9 @@ pub enum UiAction {
         approve: bool,
         note: Option<String>,
     },
+    /// A step on the questions an answer asks with a form. The host takes it;
+    /// what the driver gets is the message with the answers.
+    Answers(Step),
     /// Yes to the plan, in this approval mode from then on.
     ApprovePlanIn(ApprovalModeWire),
     Interrupt,
@@ -834,6 +838,9 @@ pub struct KeyFacts {
     pub approval_options: Option<usize>,
     /// Whether a proposed plan waits for a decision.
     pub plan_pending: bool,
+    /// The last answer asks something with a form: true while its questions
+    /// are up, false once the user has put them away.
+    pub asks: Option<bool>,
     /// The web target: the tool detail panel does not take the keyboard.
     pub web: bool,
     /// Messages held for the next run (the queue chips).
@@ -1068,6 +1075,11 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
     {
         return Routed::Ignored;
     }
+    if facts.screen == Screen::Chat && !chord && !alt && !facts.listening {
+        if let Some(step) = facts.asks.and_then(|open| form_step(open, key, draft)) {
+            return Routed::Action(UiAction::Answers(step));
+        }
+    }
     // The answers on screen take Up, Down and Enter while nothing is typed.
     if facts.choices > 0
         && draft.is_empty()
@@ -1221,6 +1233,25 @@ pub fn route_key(key: Key, alt: bool, chord: bool, facts: KeyFacts, draft: &str)
         return Routed::Action(UiAction::DecidePlan { approve: true, note: None });
     }
     composer
+}
+
+/// The keys of a form that an answer asks with (terminal): Tab and Shift+Tab
+/// go between its tabs (its fields, when it has no tabs), Up and Down out of
+/// a typed field to the next; Esc puts it away, and Tab brings it back.
+fn form_step(open: bool, key: Key, draft: &str) -> Option<Step> {
+    let typed = !draft.is_empty() && !draft.contains('\n');
+    match key {
+        Key::Tab if !open => draft.is_empty().then_some(Step::Fold(false)),
+        _ if !open => None,
+        Key::Tab => Some(Step::Set(1)),
+        Key::BackTab => Some(Step::Set(-1)),
+        Key::Right if draft.is_empty() => Some(Step::Set(1)),
+        Key::Left if draft.is_empty() => Some(Step::Set(-1)),
+        Key::Up if typed => Some(Step::Move(-1)),
+        Key::Down if typed => Some(Step::Move(1)),
+        Key::Escape if draft.is_empty() => Some(Step::Fold(true)),
+        _ => None,
+    }
 }
 
 /// Whether a key decides the pending approval (y, a, n, Esc = deny) or the
@@ -2434,6 +2465,8 @@ pub struct Host {
     /// the request back).
     answered: Option<(String, Option<String>)>,
     /// Whether a proposed plan waits for a decision.
+    /// The forms read last (their hash) and what the user said to them.
+    asked: Option<(u64, Option<Questions>)>,
     plan_pending: bool,
     /// Messages held for the next run (the queue chips).
     queued: usize,
@@ -2541,6 +2574,7 @@ pub fn link() -> (Host, Client) {
             navs: nav_tx,
             pending: None,
             plan_pending: false,
+            asked: None,
             queued: 0,
             running: false,
             side: false,
@@ -2782,7 +2816,107 @@ impl Host {
     }
 
     /// Gives the snapshot to the view.
+    /// What the last answer asks with a form, when the user can answer now:
+    /// open, or put away.
+    fn questions(&self) -> Option<&Questions> {
+        let free = !self.running && !self.side && self.pending.is_none() && self.queued == 0;
+        self.asked.as_ref().and_then(|(_, questions)| questions.as_ref()).filter(|_| free)
+    }
+
+    /// Whether a form is up and waits to be filled in.
+    fn asking(&self) -> bool {
+        self.questions().is_some_and(|questions| !questions.folded)
+    }
+
+    /// Reads the questions of the last answer in `shown`, once per answer:
+    /// what the user already said stays while snapshots come.
+    fn see_questions(&mut self, shown: &ViewModelSnapshot) {
+        if shown.running {
+            return;
+        }
+        // The forms of the last answer: what came before a step or a message
+        // of the user is settled.
+        let mut turns = 0;
+        let mut forms = Vec::new();
+        for row in &shown.history {
+            match &row.entry {
+                TranscriptEntry::Task { .. } | TranscriptEntry::User { .. } => {
+                    turns += 1;
+                    forms.clear();
+                }
+                TranscriptEntry::ToolSummary { .. } => forms.clear(),
+                TranscriptEntry::GenerativeUi { ui: ui @ GenUi::Form { .. } } => forms.push(ui),
+                _ => {}
+            }
+        }
+        // An answer that broke off may lack the rest of them.
+        if forms.is_empty() || shown.turn_finished == Some(false) {
+            self.asked = None;
+            return;
+        }
+        let mut hasher = DefaultHasher::new();
+        (shown.session_id, turns, format!("{forms:?}")).hash(&mut hasher);
+        let key = hasher.finish();
+        if self.asked.as_ref().is_some_and(|(seen, _)| *seen == key) {
+            return;
+        }
+        let mut questions = Questions::of(forms);
+        // Something is being typed already: it is not meant as an answer.
+        if let Some(questions) = questions.as_mut().filter(|_| !draft_text().trim().is_empty()) {
+            questions.folded = true;
+        }
+        self.asked = Some((key, questions));
+    }
+
+    /// A step on the form; the last one sends the answers as a message.
+    fn answer_step(&mut self, step: Step) {
+        let Some((_, slot)) = self.asked.as_mut() else { return };
+        let Some(questions) = slot else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        let before = questions.at();
+        // The words in the open field are its answer when the user leaves it.
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(step, Step::Move(_) | Step::Set(_) | Step::At(_) | Step::Send) {
+            let typed = editor::with(|e| e.full());
+            if !typed.trim().is_empty() && questions.current().is_some() {
+                questions.step(Step::Put(before, typed));
+                if questions.is_wrong() {
+                    self.notify();
+                    return;
+                }
+            }
+        }
+        let folds = matches!(step, Step::Fold(_));
+        let message = questions.step(step);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !questions.is_wrong() && (!folds || !questions.folded) {
+            // The field shows what was typed in it before.
+            let at = questions.at();
+            let own = questions.said(at).filter(|_| questions.options(at).is_empty());
+            set_draft(own.unwrap_or_default());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = folds;
+        let Some(message) = message else {
+            self.notify();
+            return;
+        };
+        *slot = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        set_draft("");
+        // Up brings them back, should the message not arrive.
+        record_sent(&message);
+        self.scroll(ScrollStep::Bottom);
+        self.act(match self.plan_pending {
+            // The plan was made without them: they change it.
+            true => plan_answer_for(false, &message),
+            false => UiAction::Send(message),
+        });
+        self.notify();
+    }
+
     fn present(&mut self, shown: ViewModelSnapshot) {
+        self.see_questions(&shown);
         #[cfg(not(target_arch = "wasm32"))]
         {
             // The terminal draws from the scene (`Host::notify`); its view
@@ -2919,6 +3053,7 @@ impl Host {
             match action {
                 UiAction::Nav(step) => self.nav_step(step),
                 UiAction::Tools(step) => self.tools_step(step),
+                UiAction::Answers(step) => self.answer_step(step),
                 UiAction::Clear => self.clear_view(),
                 UiAction::Context => self.context_note(),
                 UiAction::Exit => QUIT.store(true, Ordering::SeqCst),
@@ -3158,11 +3293,18 @@ impl Host {
     pub fn route_at(&mut self, key: Key, alt: bool, chord: bool, now: Instant) -> bool {
         self.went_on();
         let draft = draft_text();
-        let items = suggest::for_draft(&draft);
+        let mut items = suggest::for_draft(&draft);
+        if !WEB_CONTROLS && self.asking() {
+            // A field of a form takes any words, also `/etc/hosts`.
+            items = suggest::Items::default();
+        }
         self.nav.set_slash(items.names.clone());
         let facts = KeyFacts {
             approval_options: self.pending,
-            plan_pending: self.plan_pending,
+            // The questions come first: the answers are what changes the plan.
+            plan_pending: self.plan_pending && !self.asking(),
+            // The web's fields have the focus and take their own keys.
+            asks: self.questions().filter(|_| !WEB_CONTROLS).map(|asked| !asked.folded),
             web: WEB_CONTROLS,
             queued: self.queued,
             screen: self.nav.top(),
@@ -3240,6 +3382,10 @@ impl Host {
                 self.notify();
                 true
             }
+            Routed::Action(UiAction::Answers(step)) => {
+                self.answer_step(step);
+                true
+            }
             Routed::Action(action) => {
                 arm_plan_clear(&action);
                 if matches!(action, UiAction::Queue(_)) {
@@ -3288,6 +3434,12 @@ impl Host {
             #[cfg(not(target_arch = "wasm32"))]
             Routed::Choose(by) => {
                 let count = self.answers().len().max(1) as isize;
+                let to = self.term.choice as isize + by;
+                if self.asking() && !(0..count).contains(&to) {
+                    // Past the choices of a question is the next question.
+                    self.answer_step(Step::Move(by.signum()));
+                    return true;
+                }
                 self.term.choice = (self.term.choice as isize + by).rem_euclid(count) as usize;
                 self.notify();
                 true
@@ -3488,6 +3640,7 @@ impl Host {
     fn notify(&mut self) {
         let mut view = self.nav.view();
         view.tool_panel = self.tool_panel;
+        view.questions = self.questions().cloned().map(Arc::new);
         view.scroll_seq = SCROLL_SEQ.load(Ordering::SeqCst);
         view.scroll_offset = scroll_offset();
         view.new_below = NEW_BELOW.load(Ordering::SeqCst);
@@ -3637,7 +3790,7 @@ impl Host {
             finished: next.turn_finished == Some(true),
             failed,
             approval: self.pending.is_some(),
-            plan: self.plan_pending,
+            plan: self.plan_pending || self.asking(),
         };
         self.term.watch.observe(facts, now);
     }
@@ -3691,8 +3844,14 @@ impl Host {
         let next = dock::question(&shown, view, self.term.failed.as_deref());
         let key = |q: &Option<(String, Question)>| q.as_ref().map(|(key, _)| key.clone());
         if key(&next) != key(&self.term.question) {
-            self.term.choice = 0;
-            self.term.asked = Some(Instant::now());
+            let form = |q: &Option<(String, Question)>| matches!(q, Some((_, Question::Form(_))));
+            // The next question of a form comes from the user's own key.
+            if !(form(&next) && form(&self.term.question)) {
+                self.term.asked = Some(Instant::now());
+            }
+            let given = view.questions.as_ref().filter(|_| form(&next));
+            let given = given.and_then(|q| q.choices().iter().position(|choice| choice.given));
+            self.term.choice = given.unwrap_or(0);
         }
         self.term.question = next;
         let items = suggest::for_draft(&draft_text());
@@ -3851,6 +4010,7 @@ impl Host {
         match action {
             UiAction::Nav(step) => self.nav_step(step),
             UiAction::Tools(step) => self.tools_step(step),
+            UiAction::Answers(step) => self.answer_step(step),
             UiAction::Work(step) => self.work_step(step),
             #[cfg(not(target_arch = "wasm32"))]
             UiAction::Preview(step) => self.preview_step(step),
@@ -3972,6 +4132,11 @@ impl Host {
             return;
         }
         let task = text.trim().to_string();
+        if self.nav.top() == Screen::Chat && self.asking() && !dock::form_command(&task) {
+            // A field of the form, whatever it starts with.
+            self.answer_step(Step::Say(task));
+            return;
+        }
         set_draft("");
         if self.nav.top() == Screen::Agent {
             let agent = self.nav.view().agent.filter(|agent| agent.running);
@@ -3983,10 +4148,10 @@ impl Host {
         if task.is_empty() {
             return;
         }
+        let plain = !task.starts_with('/') && parse_shell_input(&task).is_none();
         record_sent(&task);
         // What you send is at the end: go there.
         self.scroll(ScrollStep::Bottom);
-        let plain = !task.starts_with('/') && parse_shell_input(&task).is_none();
         // With the side conversation open, words are its next question.
         if self.side && !task.starts_with('/') {
             self.act(UiAction::AskSide(task));
@@ -5962,6 +6127,7 @@ mod tests {
     const NONE: KeyFacts = KeyFacts {
         removable: false,
         approval_options: None,
+        asks: None,
         plan_pending: false,
         web: false,
         queued: 0,

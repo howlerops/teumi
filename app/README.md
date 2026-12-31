@@ -282,6 +282,17 @@ on the web too (`src/ui_draw.rs`). While one arrives there is a word in its plac
 A file from `/export`, `teumi "<task>"` and an ACP client that does not draw
 such blocks (docs/CONFIG.md) get them as markdown, number for number.
 
+Forms: an answer that ends with a `teumi-ui` form is filled in where it stands,
+in place of the message box (`src/term/dock.rs`; on the web a card over the box,
+`src/ui_form.rs`). Up and Down move through the choices and on to the next
+question, Enter takes one, words go into the open field (any words do, also for a
+question with choices), Tab goes to the next set of questions when the answer has
+several forms, and everything takes a click. Nothing is sent before the last
+step, except by a form with one question. The answers are one ordinary message
+(`teumi_view::questions`), so `/compact`, `/handoff`, a reopened chat and a waiting plan have them (they
+change the plan). Esc puts the form away to write a message instead; Tab brings
+it back. Text typed before the form came is never taken for an answer.
+
 Keys (the same on web, where the router sees DOM keys): Enter sends;
 Ctrl+J and a line ending in `\` always add a line (the `\` is replaced by
 the line break); Shift+Enter adds one where the terminal reports it (the app

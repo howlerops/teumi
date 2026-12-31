@@ -955,7 +955,10 @@ itself says so in `initialize` and gets the blocks as they are:
 
 Teumi has the same key in `agentCapabilities._meta` of its answer when it knows
 this. The format is in the built-in skill `generative-ui`. The answers to a form
-are the next prompt, one `label: value` to a line.
+are the next prompt, as words: a line `My answers to "<title>":`, then `- <label>:
+<value>` for each question, `(skipped)` for one without an answer. A client that
+fills forms in itself sends the same. Several forms in one answer are sets of
+questions, answered in one prompt.
 
 ### Changes to AGENTS.md and CLAUDE.md from an ACP client
 

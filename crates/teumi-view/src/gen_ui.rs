@@ -47,7 +47,7 @@ pub enum GenUi {
 }
 
 /// One form field.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenField {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -389,6 +389,20 @@ pub fn percents(points: &[GenPoint]) -> Option<Vec<f64>> {
     let total: f64 = points.iter().map(|p| p.value).sum();
     let parts = total > 0.0 && points.iter().all(|p| p.value >= 0.0);
     parts.then(|| points.iter().map(|p| p.value / total * 100.0).collect())
+}
+
+/// A bar of `share` (0 to 1) of `cols` columns, to an eighth of one.
+pub fn bar(share: f64, cols: usize) -> String {
+    let eighths = (share.clamp(0.0, 1.0) * cols as f64 * 8.0).round() as usize;
+    let eighths = if share > 0.0 { eighths.max(1) } else { 0 };
+    let mut out = "\u{2588}".repeat(eighths / 8);
+    if let Some(last) = (eighths % 8).checked_sub(1) {
+        let parts = [
+            '\u{258f}', '\u{258e}', '\u{258d}', '\u{258c}', '\u{258b}', '\u{258a}', '\u{2589}',
+        ];
+        out.push(parts[last]);
+    }
+    out
 }
 
 /// `ui` as markdown, for a file and for a program that does not draw the
