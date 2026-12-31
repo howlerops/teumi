@@ -1943,7 +1943,7 @@ async function testPersonaPicker(browser, base) {
 async function testBesideThisChat(browser, base) {
   const wake = { next_at_unix: 4102444800, every_minutes: 10, prompt: 'check the build', at: '17:30', rounds: 25, round: 2 };
   const automations = [{ name: 'nightly', prompt: 'run the tests', interval_minutes: 60 }];
-  const ws = await startWsServer({ quiet: true, live: { wake }, automations });
+  const ws = await startWsServer({ live: { wake }, automations });
   try {
     const { page, errors } = await openLive(browser, base, ws);
     await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: TIMEOUT });
@@ -1967,7 +1967,7 @@ async function testBesideThisChat(browser, base) {
 
 // The mode picker says what each way of working means, and has planning.
 async function testModePicker(browser, base) {
-  const ws = await startWsServer({ quiet: true, live: { approval_mode: 'ask' } });
+  const ws = await startWsServer({ live: { approval_mode: 'ask' } });
   try {
     const { page, errors } = await openLive(browser, base, ws);
     await tapLabel(page, 'settings');
