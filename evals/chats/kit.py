@@ -16,7 +16,7 @@ CHATS = []
 PICTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pictures")
 KINDS = {"rules": "Rules that must hold", "corrections": "Corrections and changes of mind", "questions": "Questions that change nothing", "stops": "Stops and words in between",
          "hands": "Your own edits in between", "git": "Commits and branches", "debugging": "Debugging", "planning": "Plans and lists", "reviews": "Reviews", "pictures": "Pictures",
-         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats"}
+         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "visuals": "Charts, tables and forms"}
 
 
 # ---- what an answer of the reference does: the same actions the stand-in model of evals/deepswe plays ------
@@ -86,6 +86,7 @@ class Chat:
         self.id, self.kind, self.needs, self.why, self.files, self.steps, self.may = id, kind, needs.split(), why, files, steps, may
         self.final, self.rules, self.setup, self.bad, self.small, self.project, self.summary = final, rules, setup, bad, small, project, summary
         self.fine, self.sealed = fine, False
+        self.apart = kind == "visuals"  # for Teumi alone, and only when asked for by name
         CHATS.append(self)
 
     @property

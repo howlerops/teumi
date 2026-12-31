@@ -86,6 +86,8 @@ def tools():
 def picked(opts, quiet=False):
     """The chats of this run, in order. Those this computer can't run are left out for everybody."""
     chats = [c for c in load(opts.sealed) if not (opts.small and not c.small and not opts.only)]
+    if not opts.only:
+        chats = [c for c in chats if not c.apart]
     if opts.only:
         starts = [s.strip() for s in opts.only.split(",") if s.strip()]
         for s in starts:

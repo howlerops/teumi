@@ -141,7 +141,7 @@ class Live:
 
     def begin(self):
         self.agent = acp.Agent(self.kind, self.cmd, self.root, self.env, os.path.join(self.run, "acp.jsonl"), os.path.join(self.run, "errors.txt"))
-        self.agent.open(self.session)
+        self.agent.open(self.session, draws=self.chat.apart)
         self.session = self.agent.session
 
     def paths(self):
