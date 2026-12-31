@@ -2,7 +2,6 @@
 //! screen prints it, and the key-router test iterates it, so help cannot
 //! drift from behaviour. Slash commands come from [`crate::slash::all`].
 
-use teumi_mobile_core::view::WELCOME_TAGLINE;
 use uuid::Uuid;
 
 use crate::chat::{Key, KeyFacts, PreviewStep, Routed, ScrollStep, ToolsStep, UiAction};
@@ -748,14 +747,25 @@ pub fn shown_tabs() -> &'static [HelpTab] {
     }
 }
 
-/// The rows a tab shows. On the web General keeps its tagline only: its other
-/// rows name terminal keys. The terminal shows [`tab_lines`] as they are.
+/// The web's General page: the terminal's names keys, this one what is on the
+/// screen.
+const WEB_GENERAL: &[&str] = &[
+    "send - your message, also while it works",
+    "queue - keeps your message for when it is done",
+    "stop - ends what it is doing",
+    "/plan and a task - it plans first and changes nothing until you say yes",
+    "/mode - whether it asks you before edits and commands",
+    "/ - the commands; the Commands page here has them all",
+    "! and a command - runs it in the project's shell (!! keeps it from the model)",
+];
+
+/// The rows a tab shows. The terminal shows [`tab_lines`] as they are.
 pub fn rows_for(tab: HelpTab) -> Vec<String> {
     if !crate::chat::WEB_CONTROLS {
         return tab_lines(tab);
     }
     match tab {
-        HelpTab::General => vec![WELCOME_TAGLINE.to_string()],
+        HelpTab::General => WEB_GENERAL.iter().map(|line| line.to_string()).collect(),
         HelpTab::Commands => tab_lines(tab),
         HelpTab::Shortcuts => Vec::new(),
     }

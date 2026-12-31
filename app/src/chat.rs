@@ -1723,7 +1723,7 @@ impl Approval {
 }
 
 /// The proposed plan as the screen shows it: its checkbox lines and the
-/// two option labels (core copy, protocol order).
+/// labels of its answers ([`plan_answers`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanBlock {
     pub lines: Vec<String>,
@@ -1733,6 +1733,16 @@ pub struct PlanBlock {
     /// The line under the options: how to revise with a note (the shared
     /// `teumi_mobile_core::view::PLAN_NOTE_HINT`).
     pub hint: String,
+}
+
+impl PlanBlock {
+    /// What a tap on answer `i` does, the text in the message box included.
+    pub(crate) fn picked(&self, i: usize) -> Option<UiAction> {
+        Some(match plan_answers(self.mode).get(i)?.1 {
+            PlanStep::Revise => plan_answer_for(false, &draft_text()),
+            step => plan_action(step),
+        })
+    }
 }
 
 /// Everything the screen renders, derived 1:1 from one snapshot.
@@ -5015,13 +5025,7 @@ fn plan_block(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
         };
         let token = if i == 0 { style_token(Style::Bold) } else { style_token(Style::Plain) };
         let actions = actions.clone();
-        option_cell(label, token, actions, move || {
-            let mode = model.with(|m| m.plan.as_ref().and_then(|p| p.mode));
-            Some(match plan_answers(mode).get(i)?.1 {
-                PlanStep::Revise => plan_answer(false),
-                step => plan_action(step),
-            })
-        })
+        option_cell(label, token, actions, move || model.with(|m| m.plan.as_ref()?.picked(i)))
     };
     let lines = view().flex_col().child(row_slots(
         model,
@@ -6626,6 +6630,28 @@ mod tests {
             route_key(Key::Backspace, false, false, both.clone(), ""),
             Routed::Action(UiAction::Dequeue(1))
         );
+    }
+
+    #[test]
+    fn each_answer_on_the_plan_card_does_what_it_says() {
+        let card = |mode| PlanBlock {
+            lines: Vec::new(),
+            labels: plan_answers(mode).map(|(label, _)| label.into()).into(),
+            mode,
+            hint: String::new(),
+        };
+        let asks = card(Some(ApprovalModeWire::Ask));
+        assert!(asks.labels[1].contains("without asking"));
+        assert_eq!(asks.picked(1), Some(UiAction::ApprovePlanIn(ApprovalModeWire::ApproveAll)));
+        let alone = card(Some(ApprovalModeWire::ApproveAll));
+        assert!(alone.labels[1].contains("ask before"));
+        assert_eq!(alone.picked(1), Some(UiAction::ApprovePlanIn(ApprovalModeWire::Ask)));
+        for card in [asks, alone] {
+            assert!(matches!(card.picked(0), Some(UiAction::DecidePlan { approve: true, .. })));
+            assert!(matches!(card.picked(2), Some(UiAction::DecidePlan { approve: false, .. })));
+            assert_eq!(card.picked(3), Some(plan_action(PlanStep::Stop)));
+            assert_eq!(card.picked(4), None);
+        }
     }
 
     #[test]
