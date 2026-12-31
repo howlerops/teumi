@@ -276,6 +276,14 @@ fn card(scene: &Scene, question: &Question, cols: usize, max: usize) -> Vec<Row>
     boxed(rows, Ink::Gold, cols.saturating_sub(2)).into_iter().map(|row| row.pad(1)).collect()
 }
 
+/// Whether the words typed while a form is up are a command (or a shell line)
+/// and no answer: as with the other questions, those keep their meaning.
+/// `/etc/hosts` is an answer.
+pub fn form_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or_default();
+    crate::slash::is_exact(first) || teumi_mobile_core::parse_shell_input(text).is_some()
+}
+
 /// A tab for each set of questions and one for the end, where they are sent.
 /// The open one is always in sight.
 fn form_tabs(form: &Questions, cols: usize) -> Row {
@@ -379,11 +387,20 @@ fn form(
             if let Some(about) = &about {
                 body.extend(wrapped(&[t(about.clone()).muted()], inner, 2));
             }
-            look = body.len() + scene.choice;
-            let answers = answers(&scene.snap, &Question::Form(Arc::new(form.clone())));
-            let chosen = if typed { usize::MAX } else { scene.choice };
-            let rows = answer_rows(&answers, chosen, inner - 2);
-            body.extend(rows.into_iter().map(|row| row.pad(2)));
+            for (at, choice) in form.choices().into_iter().enumerate() {
+                let on = at == scene.choice && !typed;
+                // All of its words: what is chosen has to be read first.
+                let runs = if on { t(clean(&choice.text)).bold() } else { t(clean(&choice.text)) };
+                for (line, runs) in wrap(&[runs], inner.saturating_sub(4)).into_iter().enumerate() {
+                    let mark = if on && line == 0 { t("\u{276f} ").gold().bold() } else { t("  ") };
+                    let band = if on { Band::Pick } else { Band::None };
+                    let line = row([vec![mark], runs].concat()).on(band);
+                    body.push(line.hit(step(choice.step.clone())).pad(2));
+                }
+                if on {
+                    look = body.len() - 1;
+                }
+            }
         }
         if !choose || typed {
             field(&mut body, &mut look, about.as_deref().unwrap_or("Type your answer"));
@@ -838,6 +855,7 @@ pub fn foot(scene: &Scene, e: &Editor, file: bool, cols: usize) -> Row {
             (_, true) => {
                 keys(&format!("\u{2191} \u{2193} choose   enter picks{tab}   esc puts it away"))
             }
+            _ if form_command(e.text()) => keys("enter runs the command"),
             _ => keys(&format!("enter goes on   \u{2191} \u{2193} other questions{tab}")),
         }
     } else if matches!(scene.question, Some((_, Question::Approval))) {

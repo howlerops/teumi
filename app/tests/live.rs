@@ -1259,3 +1259,15 @@ fn a_long_form_keeps_the_open_question_in_sight() {
     assert!(h.screen().contains(" more"), "{}", h.screen());
     assert!(h.screen().contains("Send"), "{}", h.screen());
 }
+
+#[test]
+fn a_command_typed_in_a_form_still_runs_and_the_form_stays() {
+    let mut h = Harness::new();
+    h.push(&asked(&[("Release", &[NOTE, COPIES])]));
+    h.wait_for("the form", None, |s| s.contains("0 of 2 answered"));
+    h.type_text("/retry");
+    h.wait_for("the hint", None, |s| s.contains("enter runs the command"));
+    h.send(key("Enter"));
+    assert_eq!(h.action(), Some(UiAction::Retry));
+    h.wait_for("the form again", None, |s| s.contains("0 of 2 answered"));
+}

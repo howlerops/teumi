@@ -4109,7 +4109,7 @@ impl Host {
             return;
         }
         let task = text.trim().to_string();
-        if self.nav.top() == Screen::Chat && self.asking() {
+        if self.nav.top() == Screen::Chat && self.asking() && !dock::form_command(&task) {
             // A field of the form, whatever it starts with.
             self.answer_step(Step::Say(task));
             return;
