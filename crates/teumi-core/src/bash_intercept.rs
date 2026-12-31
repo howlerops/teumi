@@ -211,47 +211,45 @@ fn is_plain_read(words: &[&str], working_dir: Option<&Path>) -> bool {
         && files.iter().all(|f| is_workspace_file(f, working_dir))
 }
 
-/// Workspace files a command printed whole with plain `cat`, for the
-/// read-before-edit gate: a model that ran `cat a.js; cat b.js` has seen
-/// both files, and refusing its next `write` until it reads them again only
-/// costs a turn. Each `;` / `&&` / `||` segment is judged on its own and
-/// counts only when it is exactly `cat [-n] FILE...`. A pipe, redirect or
-/// background `&` in a segment disqualifies it (the output went elsewhere
-/// or was cut), and anything the lexer declines yields nothing. `head` and
-/// `tail` never count: they show part of a file.
-pub fn shell_read_files(command: &str, working_dir: Option<&Path>) -> Vec<String> {
-    let Some((toks, rest)) = lex_first_line(command.trim()) else {
-        return Vec::new();
-    };
-    if !rest.trim().is_empty() {
-        return Vec::new();
-    }
+/// The workspace files a command names to a program that prints files, in any
+/// place of it: `cat a.js; npm test`, `head -40 src/*.js | cat -A`. Globs stay
+/// as they are. Whether a file was shown whole, only the output tells.
+pub fn files_to_print(command: &str, working_dir: Option<&Path>) -> Vec<String> {
     let mut files = Vec::new();
-    let mut segment: Vec<&str> = Vec::new();
-    let mut clean = true;
-    let mut finish = |segment: &mut Vec<&str>, clean: &mut bool| {
-        if *clean && segment.first() == Some(&"cat") && is_plain_read(segment, working_dir) {
-            files.extend(
-                segment[1..]
-                    .iter()
-                    .filter(|arg| **arg != "-n")
-                    .map(|arg| (*arg).to_string()),
-            );
-        }
-        segment.clear();
-        *clean = true;
-    };
-    for tok in &toks {
-        match tok {
-            Tok::Word(word) => segment.push(word),
-            Tok::Op(op) if matches!(op.as_str(), ";" | "&&" | "||") => {
-                finish(&mut segment, &mut clean);
+    let mut base = String::new();
+    let mut rest = command.trim();
+    while let Some((toks, next)) = (!rest.is_empty()).then(|| lex_first_line(rest)).flatten() {
+        rest = next.trim_start();
+        let is_word = |tok: &Tok| matches!(tok, Tok::Word(_));
+        for run in toks.chunk_by(|a, b| is_word(a) && is_word(b)) {
+            let mut words = run.iter().filter_map(|tok| match tok {
+                Tok::Word(word) => Some(word.as_str()),
+                Tok::Op(_) => None,
+            });
+            match words.next() {
+                Some("cd") => match words.next() {
+                    Some(dir) if is_printable_path(dir, working_dir) => {
+                        base = dir.trim_end_matches('/').to_string();
+                    }
+                    _ => return files,
+                },
+                Some("cat" | "head" | "tail" | "sed" | "awk" | "nl") => {
+                    let named = words.filter(|word| is_printable_path(word, working_dir));
+                    files.extend(named.map(|file| in_dir(&base, file)));
+                }
+                _ => {}
             }
-            Tok::Op(_) => clean = false,
         }
     }
-    finish(&mut segment, &mut clean);
     files
+}
+
+/// `file` as named after a `cd base`.
+fn in_dir(base: &str, file: &str) -> String {
+    match base.is_empty() || Path::new(file).is_absolute() {
+        true => file.to_string(),
+        false => format!("{base}/{file}"),
+    }
 }
 
 /// `sed -i ...` / `perl -i ...` (any flag cluster carrying `i`, or
@@ -742,11 +740,7 @@ pub fn file_prints(command: &str, working_dir: Option<&Path>) -> Option<Vec<File
                         kind = PrintKind::Unknown;
                     }
                     for file in files {
-                        let file = if base.is_empty() || Path::new(file).is_absolute() {
-                            file.to_string()
-                        } else {
-                            format!("{base}/{file}")
-                        };
+                        let file = in_dir(&base, file);
                         let glob = file.contains(['*', '?', '[']);
                         prints.push(FilePrint {
                             file,
@@ -1022,46 +1016,27 @@ mod tests {
     }
 
     #[test]
-    fn cat_segments_of_a_command_list_count_as_reads() {
-        assert_eq!(
-            shell_read_files("cat src/duration.js; cat test/duration.test.js", None),
-            vec!["src/duration.js", "test/duration.test.js"]
-        );
-        assert_eq!(
-            shell_read_files("cat -n a.js && ls && cat b.js c.js", None),
-            vec!["a.js", "b.js", "c.js"]
-        );
-        assert_eq!(shell_read_files("cat a.js || true", None), vec!["a.js"]);
-    }
-
-    #[test]
-    fn partial_or_redirected_output_is_not_a_read() {
-        for command in [
-            "cat a.js | head -5",
-            "head -20 a.js",
-            "tail a.js",
-            "cat a.js > b.js",
-            "cat a.js 2>&1",
-            "cat a.js &",
-            "cat $(ls)",
-            "cat *.js",
-            "cat ../outside.js",
-            "cat /etc/hosts",
-            "ls src",
-            "",
+    fn the_files_a_command_prints_are_found_in_any_place() {
+        for (command, files) in [
+            ("cat src/a.js; npm test", vec!["src/a.js"]),
+            (
+                "cat -n a.js && ls && cat b.js c.js",
+                vec!["a.js", "b.js", "c.js"],
+            ),
+            ("cat a.js 2>/dev/null | head -50", vec!["a.js"]),
+            ("ls\nhead -40 src/*.js; git log | head -5", vec!["src/*.js"]),
+            ("cd src && cat a.js; echo x > b.js", vec!["src/a.js"]),
+            ("cat a.js > b.js", vec!["a.js"]),
+            ("cat ../outside.js /etc/hosts", vec![]),
+            ("cat a.js\necho $(date); cat b.js", vec!["a.js"]),
+            ("grep -c x a.js", vec![]),
+            ("", vec![]),
         ] {
-            assert!(shell_read_files(command, None).is_empty(), "{command}");
+            assert_eq!(files_to_print(command, None), files, "{command}");
         }
-        // A disqualified segment leaves its neighbours alone.
-        assert_eq!(
-            shell_read_files("cat a.js | wc -l; cat b.js", None),
-            vec!["b.js"]
-        );
-    }
-
-    #[test]
-    fn a_multi_line_command_is_not_judged_for_reads() {
-        assert!(shell_read_files("cat a.js\ncat b.js", None).is_empty());
+        // The script of `sed` may look like a file. No such file is there.
+        let named = files_to_print("sed -n 1,80p a.js", None);
+        assert_eq!(named, ["1,80p", "a.js"]);
     }
 
     fn fp(command: &str) -> Option<Vec<FilePrint>> {

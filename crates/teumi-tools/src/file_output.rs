@@ -13,6 +13,8 @@
 //! EVERY segment of the command prints files (see
 //! `teumi_core::bash_intercept::file_prints`).
 
+use ignore::overrides::OverrideBuilder;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use teumi_core::bash_intercept::{FilePrint, PrintKind};
 
@@ -220,6 +222,58 @@ pub fn cap_file_output(
     finish(cut, omitted, cap)
 }
 
+/// Files looked for in one output.
+const MAX_SHOWN: usize = 50;
+
+/// The files among `names` (globs in the last part allowed) whose text stands
+/// whole in `output`, plain or as `cat -n` numbers it, with that text.
+pub fn shown_whole(dir: &Path, names: &[String], output: &str) -> Vec<(PathBuf, String)> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for name in names {
+        let path = crate::common::resolve_path(dir, name);
+        if path.is_file() {
+            paths.push(path);
+        } else if let (Some(parent), true) = (path.parent(), name.contains(['*', '?', '['])) {
+            let Ok(pattern) = path.strip_prefix(parent) else {
+                continue;
+            };
+            let mut glob = OverrideBuilder::new(parent);
+            let _ = glob.add(&pattern.to_string_lossy());
+            let (Ok(glob), Ok(entries)) = (glob.build(), std::fs::read_dir(parent)) else {
+                continue;
+            };
+            let found = entries.flatten().map(|entry| entry.path());
+            let named = found.filter(|path| glob.matched(path, false).is_whitelist());
+            paths.extend(named.filter(|path| path.is_file()).take(MAX_SHOWN));
+        }
+    }
+    let small = |path: &PathBuf| {
+        let size = std::fs::metadata(path).map(|meta| meta.len());
+        size.is_ok_and(|size| size <= output.len() as u64)
+    };
+    let files = paths.into_iter().filter(small).take(MAX_SHOWN);
+    let texts = files.filter_map(|path| {
+        let text = std::fs::read_to_string(&path).ok()?;
+        let numbered = || {
+            let lines = text.lines().enumerate();
+            let lines = lines.map(|(n, line)| format!("{:>6}\t{line}\n", n + 1));
+            lines.collect::<String>()
+        };
+        let shown = !text.trim().is_empty() && (holds(output, &text) || holds(output, &numbered()));
+        shown.then_some((path, text))
+    });
+    texts.collect()
+}
+
+/// Whether whole lines of `output` are `text`, blank ones at its end aside.
+fn holds(output: &str, text: &str) -> bool {
+    let text = text.trim_end_matches('\n');
+    output.match_indices(text).any(|(at, _)| {
+        let after = &output[at + text.len()..];
+        (at == 0 || output[..at].ends_with('\n')) && (after.is_empty() || after.starts_with('\n'))
+    })
+}
+
 /// The longest prefix of `output` within `cap` bytes that ends at a line
 /// end, and how many lines it holds.
 fn line_cut(output: &str, cap: usize) -> (String, usize) {
@@ -254,6 +308,32 @@ fn finish(text: String, omitted: Vec<Omitted>, cap: usize) -> Capped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_shown_whole_when_all_its_lines_stand_in_the_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        put("a.js", "one\ntwo\n");
+        put("b.js", "three\n\n");
+        put("c.txt", "four\n");
+        put("empty.js", "\n");
+        let shown = |names: &[&str], output: &str| {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            let found = shown_whole(dir.path(), &names, output).into_iter();
+            let mut found: Vec<String> = found
+                .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            found.sort();
+            found
+        };
+        assert_eq!(shown(&["a.js"], "x\none\ntwo\nthree"), ["a.js"]);
+        assert_eq!(shown(&["a.js"], "     1\tone\n     2\ttwo"), ["a.js"]);
+        assert_eq!(shown(&["*.js"], "one\ntwo\nthree\nfour"), ["a.js", "b.js"]);
+        // Neither the first line alone nor a part of longer lines will do.
+        for output in ["one", "none\ntwo", "one\ntwo more", ""] {
+            assert!(shown(&["a.js", "empty.js", "gone.js"], output).is_empty());
+        }
+    }
 
     fn whole(file: &str) -> FilePrint {
         FilePrint {

@@ -343,7 +343,7 @@ fn no_real_model_is_asked_beside_a_script() {
 fn a_small_change_does_not_count_as_reading_the_file() {
     const HAND: &str = "echo mine >> notes.txt";
     let look = json!({"calls": [
-        {"tool": "bash", "args": {"command": "head notes.txt | cat"}, "expect": ["one"]},
+        {"tool": "bash", "args": {"command": "head -1 notes.txt | cat"}, "expect": ["one"]},
     ]});
     let edit = |old: &str, new: &str| {
         json!({"calls": [{
@@ -400,6 +400,37 @@ fn a_small_change_does_not_count_as_reading_the_file() {
     let holds = rig.holds("notes.txt").unwrap();
     assert_eq!(holds, "ONE\ntwo\nmine\nmine\n");
     script.no_real_model();
+}
+
+/// A file whose text the model got whole from a command is read, however the
+/// command was put together, and one it saw a part of is not.
+#[test]
+fn a_file_shown_whole_in_a_shell_counts_as_read() {
+    let write = |path: &str, expect: &str| {
+        json!({
+            "tool": "write",
+            "args": {"path": path, "content": "new\n", "overwrite": true},
+            "expect": [expect],
+        })
+    };
+    let look = "ls; head -40 src/*.js; cat src/long.txt | head -2; git log | head -5";
+    let script = Scripted::new(&json!({"runs": [{"prompt": "go", "turns": [
+        {"calls": [{"tool": "bash", "args": {"command": look}, "expect": ["two"]}]},
+        {"calls": [
+            write("src/a.js", "wrote"),
+            write("src/b.js", "wrote"),
+            write("src/long.txt", "has not been read this session"),
+        ]},
+        {"text": "done"},
+    ]}]}));
+    let rig = &script.0;
+    rig.put("src/a.js", "one\n\n\n\n\n\ntwo\n");
+    rig.put("src/b.js", "three\n");
+    rig.put("src/long.txt", "1\n2\n3\n");
+    let (_, stop) = script.client(&MOCK).prompt("go", &[]);
+    assert_eq!(stop, "end_turn");
+    assert_eq!(rig.holds("src/a.js").unwrap(), "new\n");
+    assert_eq!(rig.holds("src/long.txt").unwrap(), "1\n2\n3\n");
 }
 
 /// A model that runs the same failing test for ever. `docs/CONFIG.md`,

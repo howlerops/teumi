@@ -361,25 +361,23 @@ impl Tool for BashTool {
                     Some((body, _)) => body.as_str(),
                     None => text.as_str(),
                 };
-                // Read-before-edit gate: a clean `cat FILE` (also inside a
-                // `;` / `&&` list) showed the whole file, so it unlocks the
-                // file for edit/write like the `read` tool does. Only when
-                // the full output reached the model: exit 0, not truncated,
-                // not trimmed.
-                if status.code() == Some(0)
-                    && !truncated
-                    && trimmed.is_none()
-                    && !capped_files.as_ref().is_some_and(|c| c.was_cut())
-                {
-                    if let Some(engine) = &ctx.engine {
-                        for file in teumi_core::bash_intercept::shell_read_files(
-                            command,
-                            Some(&ctx.working_dir),
-                        ) {
-                            let path = crate::common::resolve_path(&ctx.working_dir, &file);
-                            if path.is_file() {
-                                engine.tools.read_gate.mark_in(ctx.session_id, &path);
-                            }
+                // Read-before-edit gate: a file whose text stands whole in what
+                // the model gets is read, as with the `read` tool.
+                let whole = match &capped_files {
+                    Some(capped) => !capped.was_cut(),
+                    None => trimmed.is_none() && text.len() <= RELAY_THRESHOLD_BYTES,
+                };
+                if let Some(engine) = ctx.engine.as_ref().filter(|_| whole && !truncated) {
+                    let files =
+                        teumi_core::bash_intercept::files_to_print(command, Some(&ctx.working_dir));
+                    if !files.is_empty() {
+                        let (wd, text) = (ctx.working_dir.clone(), text.clone());
+                        let shown = fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || {
+                            crate::file_output::shown_whole(&wd, &files, &text)
+                        });
+                        for (path, content) in shown.await.unwrap_or_default() {
+                            let gate = &engine.tools.read_gate;
+                            gate.saw_in(ctx.session_id, &path, content.as_bytes());
                         }
                     }
                 }
