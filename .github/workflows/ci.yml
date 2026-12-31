@@ -233,8 +233,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Tests (offline — the mock provider is the acceptance harness)
         run: cargo test --workspace
+      # 16 minutes when nothing is cached: on main, before every release, and
+      # not on pull requests, whose app tests run on Linux.
       - name: Tests of the app, with the server built above
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && github.event_name == 'push'
         working-directory: app
         run: cargo test -- --include-ignored
       - name: Startup performance gate (the ~6ms promise — fails above 50ms)
