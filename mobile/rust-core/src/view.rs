@@ -1280,7 +1280,9 @@ pub fn wake_label(wake: &teumi_protocol::WakeWire) -> String {
 }
 
 fn job_command(job: &teumi_types::BackgroundJob) -> String {
-    let line = teumi_view::sanitize_display(&job.command.trim().replace('\n', " "));
+    let typed = teumi_view::workflows::typed(&job.command);
+    let line = typed.as_ref().unwrap_or(&job.command);
+    let line = teumi_view::sanitize_display(&line.trim().replace('\n', " "));
     if line.chars().count() <= JOB_COMMAND_CHARS {
         return line;
     }
@@ -1294,6 +1296,7 @@ pub fn job_row(job: &teumi_types::BackgroundJob) -> String {
     use teumi_types::JobState;
     let how = match job.state {
         JobState::Running => None,
+        JobState::Exited { code: Some(0) } => Some("finished".to_string()),
         JobState::Exited { code: Some(code) } => Some(format!("exit {code}")),
         JobState::Exited { code: None } => Some("ended by a signal".to_string()),
         JobState::Stopped => Some("stopped".to_string()),
@@ -1305,7 +1308,13 @@ pub fn job_row(job: &teumi_types::BackgroundJob) -> String {
             format!("{how} after {}s", ended.saturating_sub(job.started_unix))
         }
     };
-    format!("$ {} \u{b7} {state}", job_command(job))
+    let command = job_command(job);
+    // What was typed with a slash is no shell command.
+    let prompt = match teumi_view::workflows::typed(&job.command) {
+        Some(_) => "",
+        None => "$ ",
+    };
+    format!("{prompt}{command} \u{b7} {state}")
 }
 
 fn job_rows(jobs: &[teumi_types::BackgroundJob]) -> Vec<JobRowView> {
