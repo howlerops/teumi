@@ -643,7 +643,7 @@ pub fn tab_list(tabs: impl IntoElement) -> View {
 /// One tab of a [`tab_list`]: the label, the selected tab on the background
 /// token, a 44 pt target, a press that selects it.
 pub fn tab(
-    label: &'static str,
+    label: impl IntoReactive<SharedString>,
     selected: impl Fn() -> bool + Clone + 'static,
     press: impl Fn() + 'static,
 ) -> impl IntoElement {

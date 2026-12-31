@@ -383,6 +383,16 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Action(UiAction::DecidePlan { approve: true, note: None }),
         },
         Binding {
+            label: "tab (form)",
+            what: "in a form Teumi asks with: the next set of questions, or the next question; up and down go through the choices, esc puts the form away and tab brings it back",
+            key: Key::Tab,
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.asks = Some(true)),
+            draft: "",
+            expect: || Routed::Action(UiAction::Answers(teumi_view::questions::Step::Set(1))),
+        },
+        Binding {
             label: "Enter",
             what: "with a plan proposed and a note typed: revise the plan with the note (y decides only on an empty composer; start a note that begins with y with a space)",
             key: Key::Enter,

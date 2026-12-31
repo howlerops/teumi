@@ -481,7 +481,10 @@ impl Stage {
         let text =
             Rect { x: area.x + 2.min(area.width), width: area.width.saturating_sub(4), ..area };
         let cols = usize::from(text.width);
-        let waits = matches!(scene.question, Some((_, Question::Approval | Question::Plan)));
+        let waits = matches!(
+            scene.question,
+            Some((_, Question::Approval | Question::Plan | Question::Form(_)))
+        );
         let running = scene.snap.running;
         let stand = match (waits, running) {
             (true, _) => t("Waiting for you, in the chat").gold(),
@@ -544,7 +547,8 @@ impl Stage {
         let s = &scene.snap;
         let folder = scene.folder.as_deref();
         let counts = &scene.work.counts;
-        let at = talk::At { cols, folder, panel, running: s.running, open: false, counts };
+        let at =
+            talk::At { cols, folder, panel, running: s.running, open: false, asks: true, counts };
         let alone = |rows: Vec<Row>| (rows.len(), (rows, Whole::Tail));
         if scene.nav.screen == Screen::Agent {
             let log = |agent: &AgentRowView| {
@@ -563,7 +567,7 @@ impl Stage {
             rows.push(gap());
             rows.extend(talk::history(
                 &side.rows,
-                &talk::At { panel: false, running: false, ..at },
+                &talk::At { panel: false, running: false, asks: false, ..at },
             ));
             if side.waiting {
                 rows.push(gap());

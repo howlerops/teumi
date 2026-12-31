@@ -949,6 +949,8 @@ pub struct ShareView {
 /// What the view renders.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NavView {
+    /// What the last answer asks with a form (the host sets it).
+    pub questions: Option<std::sync::Arc<teumi_view::questions::Questions>>,
     /// The first-run setup heading lines (step, the server's reason, the
     /// keys), shown on the credentials and model screens; empty when setup
     /// is not running.
@@ -3023,6 +3025,7 @@ impl Nav {
             if self.whole { (usize::MAX, usize::MAX) } else { (PICKER_SLOTS, SETTING_ROWS) };
         let picker_start = (self.selected + 1).saturating_sub(picker_slots).min(picker_all.len());
         NavView {
+            questions: None,
             screen: top,
             filter: self.filter.clone(),
             selected: self.selected - first.min(self.selected),

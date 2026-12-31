@@ -2,15 +2,18 @@
 //! commands you are typing, what is queued, and the box you type in. Below
 //! it one line says what is going on and which keys matter now.
 
+use std::sync::Arc;
+
 use teumi_mobile_core::ask::{answer_text, ask_title};
 use teumi_mobile_core::view::{approval_deadline_note, plan_answers, StatusKind};
 use teumi_mobile_core::{PendingApprovalView, ViewModelSnapshot};
 use teumi_protocol::Decision;
 use teumi_view::errors::{explain, Failure, Fix};
+use teumi_view::questions::{Questions, Step};
 
 use super::editor::{self, Editor};
 use super::ink::{Band, Ink, Palette};
-use super::row::{boxed, clip_text, gap, row, runs_width, t, width, wrap, wrapped, Row, Run};
+use super::row::{boxed, clip, clip_text, gap, row, runs_width, t, width, wrap, wrapped, Row, Run};
 use super::{waiting, words, Scene};
 use crate::chat::{plan_action, UiAction, PLAN_KEY};
 use crate::mascot::Sprite;
@@ -38,6 +41,8 @@ pub struct Answer {
 pub enum Question {
     Approval,
     Plan,
+    /// The form of the last answer, one question open.
+    Form(Arc<Questions>),
     Failed(Failure),
     /// The browser sign-in of this provider ended without one.
     SignIn(String),
@@ -62,6 +67,9 @@ pub fn question(
     }
     if let Some(p) = &s.pending_approval {
         return Some((format!("approval:{}", p.request_id), Question::Approval));
+    }
+    if let Some(form) = nav.questions.as_ref().filter(|form| !form.folded) {
+        return Some((format!("form:{}", form.at()), Question::Form(form.clone())));
     }
     if s.plan_pending.is_some() {
         return Some(("plan".into(), Question::Plan));
@@ -113,6 +121,15 @@ pub fn answers(s: &ViewModelSnapshot, question: &Question) -> Vec<Answer> {
                 text: (*text).into(),
                 key: if n == 0 { PLAN_KEY } else { "" },
                 action: plan_action(*step),
+            })
+            .collect(),
+        Question::Form(form) => form
+            .choices()
+            .into_iter()
+            .map(|choice| Answer {
+                text: teumi_view::sanitize_display(&choice.text),
+                key: "",
+                action: UiAction::Answers(choice.step),
             })
             .collect(),
         Question::Failed(failure) => failure
@@ -254,6 +271,187 @@ fn card(scene: &Scene, question: &Question, cols: usize, max: usize) -> Vec<Row>
     rows.push(gap());
     rows.push(row([t(hint).muted()]));
     boxed(rows, Ink::Gold, cols.saturating_sub(2)).into_iter().map(|row| row.pad(1)).collect()
+}
+
+/// Whether the words typed while a form is up are a command (or a shell line)
+/// and no answer: as with the other questions, those keep their meaning.
+/// `/etc/hosts` is an answer.
+pub fn form_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or_default();
+    crate::slash::is_exact(first) || teumi_mobile_core::parse_shell_input(text).is_some()
+}
+
+/// A tab for each set of questions and one for the end, where they are sent.
+/// The open one is always in sight.
+fn form_tabs(form: &Questions, cols: usize) -> Row {
+    let open = form.set().unwrap_or(form.sets());
+    let mut tabs: Vec<Vec<Run>> = (0..form.sets())
+        .map(|set| {
+            let (all, done) = (form.in_set(set).len(), form.answered_in(set));
+            let title = clip_text(&teumi_view::sanitize_display(form.set_title(set)), 24);
+            let title = if title.is_empty() { format!("{}", set + 1) } else { title };
+            let much = match done {
+                0 => t(""),
+                done if done == all => t(" \u{2713}").ink(Ink::Good),
+                done => t(format!(" {done}/{all}")).ink(Ink::Faint),
+            };
+            let hit = UiAction::Answers(Step::At(form.in_set(set).start));
+            vec![t(title).hit(hit.clone()), much.hit(hit)]
+        })
+        .collect();
+    tabs.push(vec![t("Your answers").hit(UiAction::Answers(Step::At(form.len())))]);
+    if let Some(name) = tabs[open].first_mut() {
+        *name = name.clone().gold().bold();
+    }
+    for (_, tab) in tabs.iter_mut().enumerate().filter(|(n, _)| *n != open) {
+        tab[0] = tab[0].clone().muted();
+    }
+    let wide = |tabs: &[Vec<Run>]| tabs.iter().map(|tab| runs_width(tab) + 3).sum::<usize>();
+    let from = (0..=open).find(|from| wide(&tabs[*from..=open]) <= cols).unwrap_or(open);
+    let mut runs = Vec::new();
+    if from > 0 {
+        runs.push(t("\u{2039} ").muted());
+    }
+    for tab in &tabs[from..] {
+        runs.extend(tab.iter().cloned());
+        runs.push(t("   "));
+    }
+    row(clip(&runs, cols))
+}
+
+/// The form of an answer, filled in where it stands: every question with what
+/// was said to it, the open one with its choices or its field. Says where the
+/// field is, when one is there.
+fn form(
+    scene: &Scene,
+    form: &Questions,
+    e: &mut Editor,
+    cols: usize,
+    max: usize,
+    palette: &Palette,
+) -> (Vec<Row>, Option<Typing>) {
+    let inner = cols.saturating_sub(6).max(8);
+    let clean = |text: &str| teumi_view::sanitize_display(text);
+    let step = |step| UiAction::Answers(step);
+    let mut body: Vec<Row> = Vec::new();
+    // The rows of the open question that have to be in sight.
+    let (mut from, mut look) = (0, 0);
+    let mut typing = None;
+    let typed = !e.is_empty();
+    // Where words go at the open question: its field, or one more thing to say.
+    let mut field = |body: &mut Vec<Row>, look: &mut usize, hint: &str| {
+        let (rows, at) = typing_box(e, hint, inner.saturating_sub(1), 4, false, palette);
+        typing = Some(Typing {
+            y: body.len() + at.y,
+            x: at.x + 4,
+            caret: (body.len() + at.caret.0, at.caret.1 + 4),
+            ..at
+        });
+        *look = body.len() + rows.len() - 1;
+        body.extend(rows.into_iter().map(|row| row.pad(1)));
+    };
+    // At the end all of it is on show; before that, the open set.
+    let shown = form.set().map_or(0..form.len(), |set| form.in_set(set));
+    for n in shown {
+        if let Some(set) = (0..form.sets()).find(|set| form.in_set(*set).start == n) {
+            if form.current().is_none() && form.sets() > 1 {
+                body.extend((n > 0).then(gap));
+                body.push(row([t(clip_text(&clean(form.set_title(set)), inner)).bold()]));
+            }
+        }
+        let label = clean(&form.label(n));
+        if n != form.at() {
+            let said = form.said(n).map(clean);
+            let mark =
+                if said.is_some() { t("\u{2713} ").ink(Ink::Good) } else { t("\u{25cb} ").muted() };
+            let room = inner.saturating_sub(4);
+            let label = clip_text(&label, if said.is_some() { room * 3 / 5 } else { room });
+            let left = room.saturating_sub(width(&label));
+            let said = said.map(|said| t(clip_text(&said.replace('\n', " "), left)));
+            let runs = [Some(mark), Some(t(label).muted()), said.is_some().then(|| t("  ")), said];
+            let runs: Vec<Run> = runs.into_iter().flatten().collect();
+            body.push(row(runs).hit(step(Step::At(n))));
+            continue;
+        }
+        from = body.len();
+        for (line, runs) in wrap(&[t(label).bold()], inner - 2).into_iter().enumerate() {
+            let mark = if line == 0 { t("\u{276f} ").gold().bold() } else { t("  ") };
+            body.push(row([vec![mark], runs].concat()));
+        }
+        let choose = !form.options(n).is_empty();
+        let about = form.about(n).map(|about| clean(&about));
+        if choose {
+            if let Some(about) = &about {
+                body.extend(wrapped(&[t(about.clone()).muted()], inner, 2));
+            }
+            for (at, choice) in form.choices().into_iter().enumerate() {
+                let on = at == scene.choice && !typed;
+                // All of its words: what is chosen has to be read first.
+                let runs = if on { t(clean(&choice.text)).bold() } else { t(clean(&choice.text)) };
+                for (line, runs) in wrap(&[runs], inner.saturating_sub(4)).into_iter().enumerate() {
+                    let mark = if on && line == 0 { t("\u{276f} ").gold().bold() } else { t("  ") };
+                    let band = if on { Band::Pick } else { Band::None };
+                    let line = row([vec![mark], runs].concat()).on(band);
+                    body.push(line.hit(step(choice.step.clone())).pad(2));
+                }
+                if on {
+                    look = body.len() - 1;
+                }
+            }
+        }
+        if !choose || typed {
+            field(&mut body, &mut look, about.as_deref().unwrap_or("Type your answer"));
+        } else {
+            body.push(row([t("Or type an answer of your own").ink(Ink::Faint)]).pad(4));
+        }
+        if let Some(wrong) = form.wrong(n) {
+            look = body.len();
+            body.extend(wrapped(&[t(clean(wrong)).ink(Ink::Bad)], inner, 2));
+        }
+    }
+    let end = form.current().is_none();
+    let send = clean(form.send_label());
+    if end {
+        from = body.len();
+        if typed {
+            field(&mut body, &mut look, "");
+        }
+        look = body.len() + 1;
+    }
+    let send =
+        if end { t(format!("\u{276f} {send}")).gold().bold() } else { t(format!("  {send}")) };
+    let send = row([send]).on(if end { Band::Pick } else { Band::None }).hit(step(Step::Send));
+    // Around the questions: the title, the send control, their gaps, the box.
+    let room = max.saturating_sub(7).max(3);
+    let last = body.len().saturating_sub(room);
+    let mut first = from.min(last);
+    if look >= first + room {
+        first = (look + 1 - room).min(last);
+    }
+    let more = |n: usize, arrow: &str| match n {
+        0 => gap(),
+        n => row([t(format!("  {arrow} {n} more")).ink(Ink::Faint)]),
+    };
+    let below = last - first;
+    let head = if form.sets() > 1 {
+        form_tabs(form, inner)
+    } else {
+        let count = format!("{} of {} answered", form.answered(), form.len());
+        let title = clip_text(&clean(form.set_title(0)), inner.saturating_sub(width(&count) + 2));
+        row([t(title).bold()]).right([t(count).muted()])
+    };
+    let mut rows = vec![head, more(first, "\u{2191}")];
+    let top = rows.len();
+    rows.extend(body.into_iter().skip(first).take(room));
+    rows.push(more(below, "\u{2193}"));
+    rows.push(send);
+    // Inside the frame: one row and its edge further.
+    let shift = |y: usize| (y + top + 1).checked_sub(first);
+    let typing = typing.and_then(|at| {
+        Some(Typing { y: shift(at.y)?, caret: (shift(at.caret.0)?, at.caret.1), ..at })
+    });
+    let rows = boxed(rows, Ink::Gold, cols.saturating_sub(2));
+    (rows.into_iter().map(|row| row.pad(1)).collect(), typing)
 }
 
 /// The error a turn ended with: what happened, what to do, and the
@@ -578,6 +776,19 @@ pub fn dock(
             return out;
         }
     }
+    if let Some(Question::Form(asked)) = asks.filter(|_| chat) {
+        // What Teumi said before it stays in sight.
+        let left = (max * 3 / 4).max(14).min(max).saturating_sub(out.rows.len());
+        let (rows, typing) = form(scene, asked, e, cols, left, palette);
+        let before = out.rows.len();
+        out.typing = typing.map(|at| Typing {
+            y: at.y + before,
+            caret: (at.caret.0 + before, at.caret.1),
+            ..at
+        });
+        out.add(rows);
+        return out;
+    }
     let items = suggest::for_draft(e.text());
     let menu_shown =
         chat && !scene.nav.slash_hidden && !items.names.is_empty() && e.search.is_none();
@@ -634,6 +845,16 @@ pub fn foot(scene: &Scene, e: &Editor, file: bool, cols: usize) -> Row {
             None => runs.push(t("   \u{2191} \u{2193} choose   enter picks").muted()),
         }
         runs
+    } else if let Some((_, Question::Form(form))) = &scene.question {
+        let tab = if form.sets() > 1 { "   tab next set" } else { "   tab next" };
+        match (form.current().is_none(), e.is_empty() && !form.options(form.at()).is_empty()) {
+            (true, _) => keys("enter sends your answers   \u{2191} goes back   esc puts it away"),
+            (_, true) => {
+                keys(&format!("\u{2191} \u{2193} choose   enter picks{tab}   esc puts it away"))
+            }
+            _ if form_command(e.text()) => keys("enter runs the command"),
+            _ => keys(&format!("enter goes on   \u{2191} \u{2193} other questions{tab}")),
+        }
     } else if matches!(scene.question, Some((_, Question::Approval))) {
         // With a file on show Esc closes that first.
         let esc = if file { "closes the file" } else { "says no" };
@@ -684,6 +905,8 @@ pub fn foot(scene: &Scene, e: &Editor, file: bool, cols: usize) -> Row {
         vec![t(notice).gold()]
     } else if file {
         keys("enter sends   pgup pgdn scroll the file   esc closes it")
+    } else if e.is_empty() && scene.nav.questions.is_some() {
+        keys("tab opens the form   enter sends a message")
     } else if narrow {
         keys("enter sends   / commands")
     } else if e.is_empty() {
