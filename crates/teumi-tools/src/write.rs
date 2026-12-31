@@ -69,10 +69,24 @@ impl Tool for WriteTool {
             (&ctx.engine, args.get("path").and_then(|v| v.as_str()))
         {
             let path = resolve_path(&ctx.working_dir, raw_path);
-            if path.is_file() && !engine.tools.read_gate.seen_in(ctx.session_id, &path) {
+            let gate = &engine.tools.read_gate;
+            if path.is_file() && !gate.seen_in(ctx.session_id, &path) {
                 return Ok(tool_err(
                     NAME,
                     read_gate_message(raw_path, &path, "overwriting it blind is blocked"),
+                    MAX_BYTES,
+                ));
+            }
+            // What somebody changed since then is not in `content`: the user
+            // in an editor, a formatter, another session.
+            if gate.stale_in(ctx.session_id, &path) {
+                return Ok(tool_err(
+                    NAME,
+                    format!(
+                        "`{raw_path}` was changed by somebody or something else since you last \
+                         read it, and nothing was written: this would undo that change. Call \
+                         `read` on it, then make your change to what it holds now"
+                    ),
                     MAX_BYTES,
                 ));
             }
@@ -168,7 +182,8 @@ impl Tool for WriteTool {
         // without this mark the first edit of a file the model just
         // created is refused, and a turn is spent reading it back.
         if let Some(engine) = &ctx.engine {
-            engine.tools.read_gate.mark_in(ctx.session_id, &path);
+            let gate = &engine.tools.read_gate;
+            gate.saw_in(ctx.session_id, &path, content.as_bytes());
         }
         // Live LSP (Phase 14): full overwrites re-lint like edits — without
         // this push, diagnostics go stale after a `write`.
@@ -187,6 +202,7 @@ impl Tool for WriteTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{EditTool, ReadTool, ReplaceTool};
     use tempfile::tempdir;
 
     async fn run(args: Value, dir: &std::path::Path) -> ToolOutcome {
@@ -220,6 +236,56 @@ mod tests {
         ctx.engine.as_ref().unwrap().tools.read_gate.mark(&file);
         let ok = WriteTool.execute(args, &ctx).await.unwrap();
         assert!(!ok.is_error, "{ok:?}");
+    }
+
+    /// The user changes a file after the model read it. Whatever the model did
+    /// to it since, writing it whole would undo that change unseen.
+    #[tokio::test]
+    async fn a_change_somebody_else_made_is_not_overwritten() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::common::gated_ctx(dir.path());
+        let file = dir.path().join("a.txt");
+        let holds = || std::fs::read_to_string(&file).unwrap();
+        let read = json!({"path": "a.txt"});
+        let write = |text: &str| json!({"path": "a.txt", "content": text, "overwrite": true});
+        let edit =
+            |old: &str, new: &str| json!({"path": "a.txt", "old_string": old, "new_string": new});
+        let replace = json!({"pattern": "c", "replacement": "C", "path": "a.txt"});
+        std::fs::write(&file, "a\nb\nc\n").unwrap();
+        ReadTool.execute(read.clone(), &ctx).await.unwrap();
+        // Its own changes are no surprise, whatever tool made them.
+        for (tool, args) in [
+            (&EditTool as &dyn Tool, edit("a", "A")),
+            (&WriteTool, write("A\nb\nc\n")),
+            (&ReplaceTool, replace),
+            (&WriteTool, write("A\nb\nc\n")),
+        ] {
+            let out = tool.execute(args, &ctx).await.unwrap();
+            assert!(!out.is_error, "{out:?}");
+        }
+
+        std::fs::write(&file, "A\nb\nc\nmine\n").unwrap();
+        let out = WriteTool.execute(write("A\nB\nc\n"), &ctx).await.unwrap();
+        assert!(out.is_error && out.content.contains("nothing was written"));
+        // A small edit is safe, and does not tell the model of the new line.
+        for (tool, args) in [
+            (&EditTool as &dyn Tool, edit("b", "B")),
+            (
+                &ReplaceTool,
+                json!({"pattern": "c", "replacement": "C", "path": "a.txt"}),
+            ),
+        ] {
+            let out = tool.execute(args, &ctx).await.unwrap();
+            assert!(!out.is_error, "{out:?}");
+            let out = WriteTool.execute(write("new"), &ctx).await.unwrap();
+            assert!(out.is_error, "{out:?}");
+        }
+        assert_eq!(holds(), "A\nB\nC\nmine\n");
+        // Once it has read the line it may do what it wants.
+        ReadTool.execute(read, &ctx).await.unwrap();
+        let out = WriteTool.execute(write("new"), &ctx).await.unwrap();
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(holds(), "new");
     }
 
     #[tokio::test]

@@ -160,37 +160,89 @@ pub trait Tool: Send + Sync {
 /// Files read this session (canonicalized paths), backing the hard
 /// read-before-edit gate (Phase 13): `edit`/`write` refuse to touch an
 /// existing file the run has not read first — blind edits are blocked.
+/// With each file goes a print of what it held when the session last read or
+/// wrote it, so `write` can tell that somebody else has changed it since.
 /// Interior-mutable through `Arc` so every clone (and every `ToolCtx`
 /// engine handle) shares one set.
 #[derive(Clone, Default)]
 pub struct ReadGate {
-    #[allow(clippy::type_complexity)]
-    read: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashSet<(Option<SessionId>, std::path::PathBuf)>>,
-    >,
+    read: std::sync::Arc<std::sync::Mutex<Prints>>,
 }
+
+/// The files each session has read, with their prints.
+type Prints = HashMap<(Option<SessionId>, PathBuf), Option<u64>>;
+
+/// The largest file whose content makes its print. A larger one is told by
+/// its size and time; no tool shows one whole.
+const PRINT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 impl ReadGate {
     fn key(session: Option<SessionId>, path: &std::path::Path) -> (Option<SessionId>, PathBuf) {
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         (session, canonical)
     }
+    fn held(&self) -> std::sync::MutexGuard<'_, Prints> {
+        self.read.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn print(content: &[u8]) -> u64 {
+        use std::hash::Hasher as _;
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(content);
+        hasher.finish()
+    }
+    /// The print of a file as it is on the disk. `None` when it cannot be read.
+    fn print_of(path: &std::path::Path) -> Option<u64> {
+        use std::hash::{Hash as _, Hasher as _};
+        let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        if meta.len() <= PRINT_MAX_BYTES {
+            return Some(Self::print(&std::fs::read(path).ok()?));
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        (meta.len(), meta.modified().ok()).hash(&mut hasher);
+        Some(hasher.finish())
+    }
     /// Record a path as read by `session` (best-effort canonicalization).
     /// The ledger is per session: under `serve` and ACP one registry backs
     /// many sessions, and a read in one must not unlock a blind edit in
     /// another.
     pub fn mark_in(&self, session: Option<SessionId>, path: &std::path::Path) {
-        self.read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(Self::key(session, path));
+        let print = Self::print_of(path);
+        self.held().insert(Self::key(session, path), print);
+    }
+    /// [`Self::mark_in`] for a caller that holds all of the file's content.
+    pub fn saw_in(&self, session: Option<SessionId>, path: &std::path::Path, content: &[u8]) {
+        let print = Some(Self::print(content));
+        self.held().insert(Self::key(session, path), print);
+    }
+    /// `session` changed a part of the file. When it did not know what the
+    /// file held `before`, it still does not know all of it.
+    pub fn changed_in(
+        &self,
+        session: Option<SessionId>,
+        path: &std::path::Path,
+        before: &[u8],
+        after: &[u8],
+    ) {
+        let mut held = self.held();
+        let print = held
+            .entry(Self::key(session, path))
+            .or_insert_with(|| Some(Self::print(before)));
+        if *print == Some(Self::print(before)) {
+            *print = Some(Self::print(after));
+        }
     }
     /// Has `session` read this exact file?
     pub fn seen_in(&self, session: Option<SessionId>, path: &std::path::Path) -> bool {
-        self.read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&Self::key(session, path))
+        self.held().contains_key(&Self::key(session, path))
+    }
+    /// Whether the file holds something else than when `session` last read or
+    /// wrote it. Not for one it never read, nor when that cannot be told.
+    pub fn stale_in(&self, session: Option<SessionId>, path: &std::path::Path) -> bool {
+        let known = self.held().get(&Self::key(session, path)).copied();
+        match known.flatten() {
+            Some(known) => Self::print_of(path).is_some_and(|now| now != known),
+            None => false,
+        }
     }
     /// [`Self::mark_in`] for the session-less context.
     pub fn mark(&self, path: &std::path::Path) {
@@ -201,13 +253,10 @@ impl ReadGate {
         self.seen_in(None, path)
     }
     pub fn len(&self) -> usize {
-        self.read.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.held().len()
     }
     pub fn is_empty(&self) -> bool {
-        self.read
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+        self.held().is_empty()
     }
 }
 
@@ -1995,6 +2044,32 @@ mod tests {
             "a read in one session must not unlock another"
         );
         assert!(!gate.seen(&file));
+    }
+
+    #[test]
+    fn read_gate_tells_what_somebody_else_changed() {
+        let gate = super::ReadGate::default();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        let write = |text: &str| std::fs::write(&file, text).unwrap();
+        write("one\ntwo\n");
+        assert!(!gate.stale_in(None, &file), "never read");
+        gate.mark(&file);
+        write("one\ntwo\n");
+        assert!(!gate.stale_in(None, &file), "saved again as it was");
+        // Its own change, from a state it knew.
+        write("ONE\ntwo\n");
+        assert!(gate.stale_in(None, &file));
+        gate.changed_in(None, &file, b"one\ntwo\n", b"ONE\ntwo\n");
+        assert!(!gate.stale_in(None, &file));
+        // Somebody adds a line, and the session changes another one: that
+        // does not tell it of the new line.
+        write("ONE\ntwo\nmine\n");
+        write("ONE\nTWO\nmine\n");
+        gate.changed_in(None, &file, b"ONE\ntwo\nmine\n", b"ONE\nTWO\nmine\n");
+        assert!(gate.stale_in(None, &file));
+        gate.saw_in(None, &file, b"ONE\nTWO\nmine\n");
+        assert!(!gate.stale_in(None, &file));
     }
 
     #[test]

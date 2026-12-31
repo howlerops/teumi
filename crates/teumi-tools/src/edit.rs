@@ -85,11 +85,9 @@ impl Tool for EditTool {
         // matches it exactly once (or any number of times with
         // `replace_all`) -- an exact-match replacement is not blind. The
         // gate keys on the lexical path, the same key `read` records.
-        let gate = ctx.engine.as_ref().and_then(|engine| {
-            let key = resolve_path(&ctx.working_dir, raw_path);
-            (key.is_file() && !engine.tools.read_gate.seen_in(ctx.session_id, &key))
-                .then_some((engine, key))
-        });
+        let key = resolve_path(&ctx.working_dir, raw_path);
+        let gate = ctx.engine.as_ref().map(|engine| &engine.tools.read_gate);
+        let unread = gate.is_some_and(|gate| key.is_file() && !gate.seen_in(ctx.session_id, &key));
 
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(content) => content,
@@ -106,10 +104,10 @@ impl Tool for EditTool {
         }
         let count = content.matches(old).count();
         if count == 0 {
-            if let Some((_, key)) = &gate {
+            if unread {
                 return Ok(tool_err(
                     NAME,
-                    read_gate_message(raw_path, key, "`old_string` was not found in it"),
+                    read_gate_message(raw_path, &key, "`old_string` was not found in it"),
                     MAX_BYTES,
                 ));
             }
@@ -132,8 +130,8 @@ impl Tool for EditTool {
         }
         // The exact match proved the model knows this text: count the file
         // as read from here on.
-        if let Some((engine, key)) = &gate {
-            engine.tools.read_gate.mark_in(ctx.session_id, key);
+        if let Some(gate) = gate.filter(|_| unread) {
+            gate.saw_in(ctx.session_id, &key, content.as_bytes());
         }
         let replaced = if replace_all { count } else { 1 };
         let updated = if replace_all {
@@ -150,6 +148,10 @@ impl Tool for EditTool {
                 format!("cannot write {}: {e}", path.display()),
                 MAX_BYTES,
             ));
+        }
+        if let Some(gate) = gate {
+            let (before, after) = (content.as_bytes(), updated.as_bytes());
+            gate.changed_in(ctx.session_id, &key, before, after);
         }
         // Live LSP (Phase 14): push the new content so language servers
         // re-lint; the `diagnostics` tool collects the result.

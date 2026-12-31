@@ -623,20 +623,23 @@ impl Tool for ReplaceTool {
             }
         }
 
-        // Read gate: every changed file matched the pattern, which is an
-        // exact-match edit of text the model named; count them as read.
-        if let Some(engine) = &ctx.engine {
-            for file in &plan.files {
-                engine.tools.read_gate.mark_in(ctx.session_id, &file.path);
-            }
-        }
+        let gate = ctx.engine.as_ref().map(|engine| &engine.tools.read_gate);
         let mut failures: Vec<String> = Vec::new();
         for file in &plan.files {
+            // Read gate: every changed file matched the pattern, which is an
+            // exact-match edit of text the model named; count them as read.
+            // Not one that somebody else changed since: the model does not
+            // know of that yet.
+            let known = gate.filter(|gate| !gate.stale_in(ctx.session_id, &file.path));
             if let Err(e) =
                 crate::common::write_atomic(&file.path, file.edit.new_text.as_bytes()).await
             {
                 failures.push(format!("{}: {e}", file.rel));
                 continue;
+            }
+            if let Some(gate) = known {
+                let content = file.edit.new_text.as_bytes();
+                gate.saw_in(ctx.session_id, &file.path, content);
             }
             if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
                 crate::lsp::did_write(&file.path, &file.edit.new_text, &ctx.working_dir);
