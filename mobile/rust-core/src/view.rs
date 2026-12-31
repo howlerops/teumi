@@ -754,7 +754,7 @@ pub const AGENT_STEER_PLACEHOLDER: &str = "steer this agent";
 pub const AGENT_ENDED_LABEL: &str = "ended";
 pub const AGENT_NONE_LABEL: &str = "no agent";
 /// Shown when a session call runs with no session attached.
-pub const NO_SESSION_LABEL: &str = "no session attached";
+pub const NO_SESSION_LABEL: &str = "nothing here yet: send a message first";
 /// The sessions screen's delete control (Packet C3f).
 pub const DELETE_LABEL: &str = "delete";
 

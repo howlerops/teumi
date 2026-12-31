@@ -830,7 +830,7 @@ impl RemoteClient {
     /// [`Self::attached_session`] as a request error when there is none.
     fn require_session(&self) -> Result<Uuid, ClientError> {
         self.attached_session()
-            .ok_or_else(|| ClientError::Request("no session attached".into()))
+            .ok_or_else(|| ClientError::Request(crate::view::NO_SESSION_LABEL.into()))
     }
 
     /// Shows a call the client could not make (it was never sent) in
