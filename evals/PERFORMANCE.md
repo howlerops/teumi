@@ -33,6 +33,9 @@ times, for 40 minutes more in all. The other four tasks together took Teumi 154 
 Two days earlier Teumi 0.1.20 took 218 minutes for these five tasks once, and solved 4.
 Three more rounds of scriggo alone (run 7, Teumi 0.1.22, no omp beside it) were all solved, in 60 minutes on average: the gap is still there.
 
+**The newest one (run 8, Dec 31): as fast, no dearer, and one task fewer.** On the same five tasks Teumi took 112 minutes and omp 114. Teumi solved 3, omp 4; Teumi's two
+misses each lack very little (1 of 66 hidden tests, 2 of 43), and with one run a task that difference can be luck. scriggo took Teumi 35.9 minutes, omp 46.5.
+
 ### How a run works
 
 The [kit's README](deepswe/README.md) has the commands, the fence around the agents and what a run uses. In short:
@@ -83,6 +86,7 @@ All with `claude-opus-5-6` at high effort, one run per task (run 7: three). Date
 | 5 | `teumi-vs-omp`, Dec 30 | 0.1.21 | 6, with omp | 6, omp 6 | 151, omp 160 | $23.33, omp $24.32 | Thinking sent back |
 | 6 | `side-by-side`, Dec 30 | `2a985cc` | 5, with omp | 5, omp 4 | 157, omp 126 | $22.77, omp $23.96 | Commands of one turn side by side |
 | 7 | `long-suites`, Dec 31 | 0.1.22 | scriggo, three rounds | 3 of 3 | 49.6, 57.2, 74.2 | $8.80, $10.13, $11.00 | A long suite once, at the end |
+| 8 | `all-fixes-long`, Dec 31 | `d2cbb07` | 5, with omp | 3, omp 4 | 112, omp 114 | $22.76, omp $23.44 | All fixes up to PR 193 |
 
 Minutes on the six tasks that were run again (`no`: not solved, `time`: out of time):
 
@@ -94,6 +98,8 @@ Minutes on the six tasks that were run again (`no`: not solved, `time`: out of t
 | wasmi (Rust) | 37 | 48 | 31 | 22.5 | 14.9 | 15.7 | 14 | 13.4 | 17.0 |
 | scriggo (Go) | 90 time | | | 90 time | 48.2 | 71.7 | 40 | 35.0 | 45.0 |
 | vitest (TypeScript) | 35 | | | 42.8 | 33.9 | | 19 | 49.8 | |
+
+Run 8, minutes for Teumi / omp: scc 30.7 / 21.4, koota 15.4 no / 17.4, bandit 15.0 no / 14.8 no, wasmi 15.1 / 14.5, scriggo 35.9 / 46.5.
 
 Runs 1 to 3 were kept in whole minutes. Bandit in run 2 is worked out from the total. From run 5 on, `node_modules` and `target` are on the
 container's own disk, so minutes of the TypeScript and Rust tasks don't compare directly with runs 1 to 4.
@@ -135,6 +141,16 @@ What each run showed:
      the command itself. The suite was at work in the container all the while: `OrbStack Helper`, which runs the containers, used one to four cores in the samples
      taken. In round 3 the model gave up on `wait` and wrote its own loop.
    - Time spent only waiting: about 4.5, 22 and 13 minutes.
+8. **Level in minutes and price, and what the checks at the end are worth in a long task.** One run a task, so read the scores with care.
+   - *bandit*, missed by both on the same hidden test. The task names the calls that make a value safe, `int()` among them; both added `float()`, and the hidden test wants
+     only what is named. The change is sound, the list was not theirs to extend. Nothing was tuned to this.
+   - *koota*, 41 of 43. The two tests ask from when on `Removed` and `Changed` count, which the task leaves open. Teumi said in its summary which way it chose.
+   - *scc* cost Teumi 9 minutes more, all in commands: 19 minutes to about 10, with four long ones that took 15 together, the last 6.
+   - *The checks at the end* took about 4 of the 112 minutes. In bandit they led to real fixes, in scc to a better test, in koota and scriggo to nothing.
+     bandit's came from a false alarm: four `# noqa: E501` on long links, reported as shortcuts, and the last sentence of that message
+     asks to look at the rest of the task. Its tests had passed, so nothing else would have asked. What became of that is
+     [below](#checks-after-the-answer-only-on-a-doubt-dec-31-2026).
+   - *The kit* saved the reply to such a check ("Everything matches ...") as Teumi's answer in koota and scriggo. Teumi had printed the summary; the kit now reads that.
 
 ### What we changed, and whether it helped
 
@@ -273,6 +289,13 @@ changed, and did the check pass; does the answer claim tests that never ran; doe
 request come up; what the look for shortcuts finds. The model is asked once, and only about that. Larger jobs, settings files, changes to
 the system around the project, plans, goals, helpers and requests that go by a spec keep all their checks. `[verify] recheck = "always"` brings the old way back.
 
+**What the long tasks of the same day added** (run 8 [above](#the-runs)):
+
+- **A large job (more than 150 added lines of code) is asked about once, also when its tests pass.** The one check that found real mistakes there had come by luck,
+  from a false alarm. Now it comes on purpose, unless another check or a reviewer has asked already. It costs a long task about one turn; a small job never sees it.
+- **Two false alarms are gone:** a comment that only allows a long line (`# noqa: E501`), and `@ts-expect-error` over a call that a test expects to throw. The same marks
+  anywhere else are still reported.
+
 **The test, which costs nothing:** the recorded calls and answers of all 42 chats (141 messages with the corrections) were played again by the scripted model, in the
 real program, on the projects of the chat kit. Played the old way it asks 59 times where the recording has 60, so the replay is close.
 
@@ -300,7 +323,8 @@ line, or when it is still inside the function the answer names.
 would find: in these chats there was none, in 52 readings. The two chats that ended wrong were not saved by a check either. False doubts were taken out while
 looking at these same 42 chats (28 checks in the first try), so expect somewhat more than 5 in new ones. The next paid run of the chats shows both.
 
-**Which number should move:** the minutes of the open chats, by about 100 s of 242 s extra. "Right at once" should not.
+**Which number should move:** the minutes of the open chats, by about 100 s of 242 s extra. "Right at once" should not. In the long tasks: looks at shortcuts
+that change nothing (1 of 3 in run 8, and the cause of another), and hidden tests missed by 1 or 2.
 
 ## Naming the choices a request leaves open (Dec 30, 2026)
 

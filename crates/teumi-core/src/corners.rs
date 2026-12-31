@@ -7,11 +7,14 @@ use crate::rewind::changed_since_last_prompt;
 use crate::SessionEvent;
 use std::collections::HashMap;
 use std::path::Path;
+use teumi_types::closing::SHORTCUTS_PREFIX;
 
 /// Places named in one message.
 const MOST: usize = 12;
 /// Characters of a line shown.
 const LINE_CHARS: usize = 100;
+/// Lines below a mark that may say why it is there.
+const NEXT_LINES: usize = 5;
 
 /// Files whose lines are read. Prose may well say TODO.
 const CODE: &[&str] = &[
@@ -176,7 +179,9 @@ fn in_file(path: &str, before: &str, after: Option<&str>, found: &mut Vec<Corner
             *left -= 1;
             continue;
         }
-        if let Some(why) = mark(line) {
+        let next = || after_text.lines().skip(i + 1).take(NEXT_LINES);
+        let rightly = only_line_length(line) || expects_an_error(path, line, next());
+        if let Some(why) = mark(line).filter(|_| !rightly) {
             found.push(Corner {
                 at: format!("{path}:{}", i + 1),
                 line: Some(shown(line)),
@@ -184,6 +189,64 @@ fn in_file(path: &str, before: &str, after: Option<&str>, found: &mut Vec<Corner
             });
         }
     }
+}
+
+/// Whether all that a line switches off is the rule on its length, as beside
+/// a long link: a matter of form.
+fn only_line_length(line: &str) -> bool {
+    const FORM: &[&str] = &[
+        "e501",
+        "w505",
+        "line-too-long",
+        "max-len",
+        "layout/linelength",
+    ];
+    let lower = line.to_lowercase();
+    let rules = [
+        "# noqa:",
+        "pylint: disable=",
+        "rubocop:disable",
+        "eslint-disable-line",
+        "eslint-disable-next-line",
+    ]
+    .iter()
+    .find_map(|start| lower.split_once(start));
+    let Some((code, rules)) = rules else {
+        return false;
+    };
+    // What follows the rules is a reason (`-- a link`, `# a link`).
+    let rules = rules.split(" -- ").next().unwrap_or_default();
+    let rules = rules.split('#').next().unwrap_or_default();
+    let rules = rules.trim().trim_end_matches("*/");
+    let mut rules = rules
+        .split([',', ' '])
+        .filter(|rule| !rule.is_empty())
+        .peekable();
+    rules.peek().is_some() && rules.all(|rule| FORM.contains(&rule)) && mark(code).is_none()
+}
+
+/// Whether `@ts-expect-error` stands in a test above a call that has to fail:
+/// the wrong type is what is tested. Beside anything else it hides one.
+fn expects_an_error<'a>(path: &str, line: &str, next: impl Iterator<Item = &'a str>) -> bool {
+    const FAILS: &[&str] = &[
+        "tothrow",
+        ".throws(",
+        ".rejects",
+        "assertthrows",
+        "expecterror",
+    ];
+    let path = path.to_lowercase();
+    let in_a_test = path.contains("test") || path.contains("spec");
+    if !in_a_test || !line.to_lowercase().contains("@ts-expect-error") {
+        return false;
+    }
+    // The statement below it, up to where it ends.
+    let mut open = true;
+    next.take_while(|line| std::mem::replace(&mut open, !line.trim_end().ends_with(';')))
+        .any(|line| {
+            let line = line.to_lowercase();
+            FAILS.iter().any(|fails| line.contains(fails))
+        })
 }
 
 fn mark(line: &str) -> Option<&'static str> {
@@ -254,8 +317,7 @@ pub(crate) fn lines(found: &[Corner]) -> Vec<String> {
 
 /// What the agent is told.
 pub(crate) fn message(found: &[Corner], suite_passed: bool) -> String {
-    let mut text =
-        String::from("Before you finish: these places in your work look like shortcuts.\n");
+    let mut text = format!("{SHORTCUTS_PREFIX} these places in your work look like shortcuts.\n");
     for line in lines(found) {
         text.push_str(&format!("- {line}\n"));
     }
@@ -331,6 +393,40 @@ mod tests {
         ] {
             assert_eq!(mark(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn form_and_tests_of_errors_are_no_shortcuts() {
+        let why = |path: &str, text: &str| whys(path, "", Some(text)).len();
+        for line in [
+            "    https://example.com/a/long/link  # noqa: E501",
+            "x = 1  # noqa: E501, W505",
+            "x = 1  # noqa: E501  # a link",
+            "x = 1  # pylint: disable=line-too-long",
+            "// eslint-disable-next-line max-len -- a link",
+        ] {
+            assert_eq!(why("a.py", line), 0, "{line}");
+        }
+        for line in [
+            "from a import b  # noqa",
+            "import a  # noqa: F401",
+            "import a  # noqa: E501, F401",
+            "x = f()  # type: ignore  # noqa: E501",
+            "x = 1  # pylint: disable=broad-except",
+            "// eslint-disable-next-line max-len, no-unused-vars",
+            "# TODO: later  # noqa: E501",
+        ] {
+            assert_eq!(why("a.py", line), 1, "{line}");
+        }
+        let throws = "// @ts-expect-error a relation is no trait\n\
+                      expect(() =>\n  make([ChildOf]),\n).toThrow();\n";
+        assert_eq!(why("tests/make.test.ts", throws), 0);
+        // Outside a test, or above something else, it hides a wrong type.
+        assert_eq!(why("src/make.ts", throws), 1);
+        let hides = "// @ts-expect-error\nconst a = make(1);\nexpect(() => b()).toThrow();\n";
+        assert_eq!(why("tests/make.test.ts", hides), 1);
+        let ignores = throws.replace("expect-error", "ignore");
+        assert_eq!(why("tests/make.test.ts", &ignores), 1);
     }
 
     #[test]

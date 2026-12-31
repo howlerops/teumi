@@ -2,6 +2,7 @@
 //! parts of it `/copy` puts on the clipboard. One formatter for every client.
 
 use crate::TranscriptEntry;
+use teumi_types::closing::ClosingCheck;
 
 /// What `/copy` says when there is nothing to copy yet.
 pub const COPY_NOTHING: &str = "nothing to copy yet";
@@ -17,11 +18,37 @@ pub fn copied_text(code: bool, bytes: usize) -> String {
     )
 }
 
-/// The newest assistant text in `entries`.
-pub fn last_answer<'a>(
-    entries: impl DoubleEndedIterator<Item = &'a TranscriptEntry>,
-) -> Option<&'a str> {
-    answers(entries).next()
+/// The newest answer in `entries`. What the model said to a closing check goes
+/// with the answer from before it, by the rule of the engine.
+pub fn last_answer<'a>(entries: impl Iterator<Item = &'a TranscriptEntry>) -> Option<String> {
+    let entries: Vec<_> = entries.collect();
+    let end = entries.iter().rposition(|entry| answer(entry).is_some())?;
+    let is_task = |entry: &&TranscriptEntry| matches!(entry, TranscriptEntry::Task { .. });
+    let turn = entries[..end].iter().rposition(is_task).unwrap_or(0);
+    let mut said = String::new();
+    let mut check = ClosingCheck::default();
+    let mut reply = "";
+    // As the engine did: each check with its reply, the first one first.
+    for entry in &entries[turn..=end] {
+        match entry {
+            TranscriptEntry::User { text } if ClosingCheck::is_one(text) => {
+                said = check.answer(&said, reply);
+                (check, reply) = (ClosingCheck::start(text), "");
+            }
+            entry if changed_files(entry) => check.changed(),
+            entry => reply = answer(entry).unwrap_or(reply),
+        }
+    }
+    Some(check.answer(&said, reply))
+}
+
+fn changed_files(entry: &TranscriptEntry) -> bool {
+    match entry {
+        TranscriptEntry::ToolSummary { events, .. } => {
+            !crate::steps::files_changed(events).is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// The last fenced code block of the newest answer that has one, without its
@@ -35,10 +62,14 @@ pub fn last_code_block<'a>(
 fn answers<'a>(
     entries: impl DoubleEndedIterator<Item = &'a TranscriptEntry>,
 ) -> impl Iterator<Item = &'a str> {
-    entries.rev().filter_map(|entry| match entry {
+    entries.rev().filter_map(answer)
+}
+
+fn answer(entry: &TranscriptEntry) -> Option<&str> {
+    match entry {
         TranscriptEntry::Assistant { text } if !text.trim().is_empty() => Some(text.trim()),
         _ => None,
-    })
+    }
 }
 
 /// The fence a line opens or closes: its mark (a run of three or more
@@ -216,6 +247,40 @@ mod tests {
     }
 
     #[test]
+    fn copy_keeps_the_answer_from_before_a_closing_check() {
+        let summary = "The parser is in.\n\nIt takes tabs too.";
+        let why = "The `todo!()` stays: you asked for the frame only.";
+        let fix = "The port is 9090 now.";
+        let check = |text: &str| TranscriptEntry::User { text: text.into() };
+        let edit = TranscriptEntry::ToolSummary {
+            line: "edited 1 file".into(),
+            events: vec![crate::ToolEvent {
+                name: "edit".into(),
+                files: vec![crate::steps::FileChange::default()],
+                ..crate::ToolEvent::default()
+            }],
+        };
+        let copied = |entries: &[TranscriptEntry]| last_answer(entries.iter()).unwrap();
+        let shortcuts = || check("Before you finish: these places in your work");
+        let looked = [task("t"), answer(summary), shortcuts(), answer(why)];
+        assert_eq!(copied(&looked), format!("{summary}\n\n{why}"));
+        // Two checks, the first of which led to a change.
+        let both = [
+            task("t"),
+            answer(summary),
+            check("Before finishing: re-check"),
+            edit,
+            answer(fix),
+            shortcuts(),
+            answer(why),
+        ];
+        assert_eq!(copied(&both), format!("{summary}\n\n{fix}\n\n{why}"));
+        // The next question has an answer of its own.
+        let next = [&looked[..], &[task("and?"), answer("No.")]].concat();
+        assert_eq!(copied(&next), "No.");
+    }
+
+    #[test]
     fn copy_takes_the_newest_answer_and_the_newest_code_block() {
         let entries = [
             task("t"),
@@ -223,7 +288,10 @@ mod tests {
             answer("Done, no code."),
             answer("  "),
         ];
-        assert_eq!(last_answer(entries.iter()), Some("Done, no code."));
+        assert_eq!(
+            last_answer(entries.iter()).as_deref(),
+            Some("Done, no code.")
+        );
         assert_eq!(last_code_block(entries.iter()).as_deref(), Some("ls\n  -l"));
         assert_eq!(last_answer([task("t")].iter()), None);
         assert_eq!(last_code_block([answer("```\nnever closed")].iter()), None);

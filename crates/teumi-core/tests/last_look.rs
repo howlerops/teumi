@@ -253,6 +253,29 @@ async fn a_large_job_and_a_spec_keep_their_checks() {
     }
 }
 
+/// A large job is looked at once more though its tests pass, and once only.
+#[tokio::test]
+async fn a_large_job_is_asked_about_once_though_its_tests_pass() {
+    let code = |end: &str| -> &'static str {
+        let text = format!("{}{end}", "def f():\n    return 1\n".repeat(80));
+        Box::leak(text.into_boxed_str())
+    };
+    let done = || Say("Written, and the tests pass.");
+    for (text, starts) in [
+        (code(""), "Before finishing: silently re-check"),
+        (
+            code("def g():\n    raise NotImplementedError\n"),
+            "Before you finish: these places",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let acts = [Write("a.py", text), Run("pytest -q"), done(), OK, OK];
+        let (_, asked) = job(dir.path(), "Write it", &acts).await;
+        assert_eq!(asked.len(), 1, "{asked:#?}");
+        assert!(asked[0].starts_with(starts), "{}", asked[0]);
+    }
+}
+
 /// Nor does it say that all is well where it cannot see it.
 #[tokio::test]
 async fn settings_and_the_system_are_asked_about_as_ever() {

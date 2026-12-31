@@ -301,6 +301,9 @@ def read_teumi(run):
             if main and t == "turn_trace" and e.get("failure_label"):
                 m["finished"] = e["failure_label"] == "end_turn"
                 m["error"] = "" if m["finished"] else str(e["failure_label"])
+    # What Teumi printed: the last message in its log may only answer one of its closing checks.
+    printed = re.split(r"\n+usage per model", tail(os.path.join(run, "output.txt"), 200000))[0].strip()
+    m["answer"] = printed or m["answer"]
     err = tail(os.path.join(run, "errors.txt"), 20000)
     m["retries"] = len(re.findall(r"replaying attempt=|retrying \(", err))
     if not m["finished"]:

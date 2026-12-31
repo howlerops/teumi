@@ -12,6 +12,9 @@ pub const SELF_CHECK_PREFIX: &str = "Before finishing:";
 /// How the spec check begins.
 pub const SPEC_CHECK_PREFIX: &str = "Spec check:";
 
+/// How the look at shortcuts begins. A reply to it is for the user.
+pub const SHORTCUTS_PREFIX: &str = "Before you finish:";
+
 /// Whether a text says no more than that all is well: empty, or one short
 /// line.
 pub fn is_short_ack(text: &str) -> bool {
@@ -39,6 +42,13 @@ impl ClosingCheck {
             confirms: text.starts_with(SELF_CHECK_PREFIX) || text.starts_with(SPEC_CHECK_PREFIX),
             changed: false,
         }
+    }
+
+    /// Whether a message of the harness is a closing check.
+    pub fn is_one(text: &str) -> bool {
+        [SELF_CHECK_PREFIX, SPEC_CHECK_PREFIX, SHORTCUTS_PREFIX]
+            .iter()
+            .any(|prefix| text.trim_start().starts_with(prefix))
     }
 
     pub fn is_open(&self) -> bool {

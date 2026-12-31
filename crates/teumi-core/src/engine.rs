@@ -2284,6 +2284,9 @@ impl Engine {
                     if self.spec_check_round(session_id, asked, &mut state).await? {
                         continue;
                     }
+                    if self.large_round(session_id, asked, &mut state).await? {
+                        continue;
+                    }
                     // Independent reviewer (H4a, opt-in): one tool-less
                     // review of the diff at normal completion. NeedsFix
                     // findings feed back and the loop continues; the
@@ -5888,14 +5891,8 @@ impl Engine {
             return Ok(false);
         }
         // A review that runs anyway covers the same ground.
-        if mode == crate::SpecChecks::Auto {
-            let gated = self.config.review_gate_active().is_some();
-            let reviewer_runs = self.independent_review_scope(task, state).await.is_some()
-                || (!gated
-                    && (self.config.reviewer.is_some() || self.critic_reviewer(task).is_some()));
-            if reviewer_runs {
-                return Ok(false);
-            }
+        if mode == crate::SpecChecks::Auto && self.reviewer_runs(task, state).await {
+            return Ok(false);
         }
         let paths = review::changed_paths(&self.raw_review_diff().await);
         // Delegated files first, so the checklist reaches the partner's work
@@ -5930,6 +5927,13 @@ impl Engine {
         let ask = spec_check_message(&dir, &files, state.passing_check_since_mutation);
         self.closing_check(session_id, state, ask).await?;
         Ok(true)
+    }
+
+    /// Whether a reviewer reads the work at the end of this run.
+    async fn reviewer_runs(&self, task: &str, state: &RunLoopState) -> bool {
+        let gated = self.config.review_gate_active().is_some();
+        self.independent_review_scope(task, state).await.is_some()
+            || (!gated && (self.config.reviewer.is_some() || self.critic_reviewer(task).is_some()))
     }
 
     /// Independent reviewer pass (H4a) and claim checks (H4b) at normal run

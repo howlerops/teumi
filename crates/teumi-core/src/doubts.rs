@@ -128,6 +128,11 @@ impl Size {
         }
     }
 
+    /// More code than a look without a model can judge.
+    pub(crate) fn is_large(&self) -> bool {
+        self.code > SMALL_LINES
+    }
+
     pub(crate) fn is_small(&self) -> bool {
         self.files <= SMALL_FILES && self.code <= SMALL_LINES
     }
@@ -522,7 +527,7 @@ pub(crate) fn message(doubts: &[String], shortcuts: &[Corner]) -> String {
             "If all is right as it stands, reply with ONE short line (no list, no recap).",
         ),
         false => (
-            "Before you finish:",
+            teumi_types::closing::SHORTCUTS_PREFIX,
             "For a place that rightly stays as it is, reply with one sentence that tells the user \
              why, and no recap.",
         ),
