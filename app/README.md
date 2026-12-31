@@ -440,7 +440,8 @@ The real server refuses browser Origins unless started with `--allow-origin`.
 
 ## Tests
 
-    cargo test                                        # headless NSH + scripted server (one test thread: see .cargo/config.toml)
+    cargo test                                        # headless NSH + scripted server
+    (cd .. && cargo build --bin teumi) && cargo test -- --include-ignored   # and the tests that run the real server
     cargo clippy --all-targets -- -D warnings
     cargo check --lib --target wasm32-unknown-unknown
     nsh package --target web -o dist && node web-test.js

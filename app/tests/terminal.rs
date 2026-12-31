@@ -1,6 +1,7 @@
-//! Terminal host startup and lifetime. The server tests run the real
-//! `teumi serve` binary when it is present at [`BIN`] and skip otherwise;
-//! the reconnect test uses an in-process scripted server.
+//! Terminal host startup and lifetime. Two tests run the real `teumi serve`
+//! and are ignored without `--include-ignored`: build it first, with `cargo
+//! build --bin teumi` in the folder above, or name one in `TEUMI_TEST_BIN`.
+//! The reconnect test uses an in-process scripted server.
 
 use std::{
     fs,
@@ -25,41 +26,41 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{accept_async, WebSocketStream};
 use uuid::Uuid;
 
-const BIN: &str = "/tmp/claude-0/e2e/teumi";
-const HOME: &str = "/tmp/claude-0/c7/h";
-const REPO: &str = "/tmp/claude-0/c7/repo";
 const WAIT: Duration = Duration::from_secs(20);
 
-/// The prebuilt server, when this machine has it.
-fn server_bin() -> Option<PathBuf> {
-    let bin = PathBuf::from(BIN);
-    if bin.is_file() {
-        Some(bin)
-    } else {
-        eprintln!("skipped: {BIN} is absent");
-        None
+/// The server that the tests run: `TEUMI_TEST_BIN`, or the one that `cargo
+/// build` made in the folder above.
+fn server_bin() -> PathBuf {
+    let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/teumi");
+    let bin = std::env::var_os("TEUMI_TEST_BIN").map_or(built, PathBuf::from);
+    assert!(bin.is_file(), "{} is not there: build teumi first", bin.display());
+    bin
+}
+
+/// A home and a git repo for one server. The path is short, because that of
+/// the server's Unix socket must be.
+struct Place(PathBuf);
+
+impl Place {
+    fn new(name: &str) -> Self {
+        let place = Self(PathBuf::from(format!("/tmp/teumi-{name}-{}", std::process::id())));
+        fs::create_dir_all(place.home()).expect("home dir");
+        let init = Command::new("git").args(["init", "-q"]).arg(place.repo()).status();
+        assert!(init.expect("git").success(), "git init failed");
+        place
+    }
+    fn home(&self) -> PathBuf {
+        self.0.join("h")
+    }
+    fn repo(&self) -> PathBuf {
+        self.0.join("repo")
     }
 }
 
-/// The tests share one short HOME (the server's Unix socket path must
-/// stay short), so servers must not overlap: each test holds this lock.
-static SERVER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// A short HOME and a scratch git repo for the server to run in.
-fn scratch() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        fs::create_dir_all(HOME).expect("home dir");
-        fs::create_dir_all(REPO).expect("repo dir");
-        if !Path::new(REPO).join(".git").exists() {
-            let status = Command::new("git").args(["init", "-q", REPO]).status().expect("git");
-            assert!(status.success(), "git init failed");
-        }
-    });
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 /// Pumps snapshots until the driver reports `connected`.
@@ -258,9 +259,9 @@ time.sleep(60)";
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
+fn spec(place: &Place, listen: &str) -> ServerSpec {
     ServerSpec {
-        bin,
+        bin: server_bin(),
         listen: listen.into(),
         socket: None,
         for_app: true,
@@ -269,23 +270,22 @@ fn spec(bin: PathBuf, listen: &str) -> ServerSpec {
         pair: None,
         no_mcp: false,
         approval_mode: None,
-        log: PathBuf::from(HOME).join("serve.log"),
-        dir: Some(REPO.into()),
-        home: Some(HOME.into()),
+        log: place.home().join("serve.log"),
+        dir: Some(place.repo()),
+        home: Some(place.home()),
         working_dir: None,
         sessions_dir: None,
     }
 }
 
 #[test]
+#[ignore = "runs the real teumi, which has to be built first"]
 fn owned_server_is_started_connected_and_stopped_on_exit() {
-    let Some(bin) = server_bin() else { return };
-    let _serial = serial();
-    scratch();
+    let place = Place::new("own");
     let listen = format!("127.0.0.1:{}", free_port());
     let url = format!("ws://{listen}");
     let server =
-        ServerChild::start(&spec(bin, &listen), Duration::from_secs(10)).expect("server starts");
+        ServerChild::start(&spec(&place, &listen), Duration::from_secs(10)).expect("server starts");
     let pid = server.pid();
     assert!(alive(pid), "the server child is running");
     assert_no_terminal(pid);
@@ -317,20 +317,19 @@ fn owned_server_is_started_connected_and_stopped_on_exit() {
 }
 
 #[test]
+#[ignore = "runs the real teumi, which has to be built first"]
 fn a_running_server_is_reused_and_not_stopped() {
-    let Some(bin) = server_bin() else { return };
-    let _serial = serial();
-    scratch();
+    let place = Place::new("run");
     let listen = format!("127.0.0.1:{}", free_port());
     let url = format!("ws://{listen}");
     // Started outside the app: the app must find it and take no ownership.
-    let external = ServerChild::start(&spec(bin.clone(), &listen), Duration::from_secs(10))
+    let external = ServerChild::start(&spec(&place, &listen), Duration::from_secs(10))
         .expect("external server starts");
     let pid = external.pid();
 
     let env = startup::Env {
         url: Some(url.clone()),
-        socket: PathBuf::from(HOME).join("no.sock"),
+        socket: place.home().join("no.sock"),
         ..Default::default()
     };
     let plan = startup::decide(
