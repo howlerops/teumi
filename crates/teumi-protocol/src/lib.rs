@@ -1901,8 +1901,8 @@ pub enum WireDelta {
     Reasoning {
         text: String,
     },
-    /// The provider failed before any output and the turn is being sent
-    /// again (additive). UI effect: a transient "retrying (n), waiting Xs"
+    /// The provider failed and the turn is being sent again (additive): what
+    /// it streamed so far is void. UI effect: that is taken back, and a transient "retrying (n), waiting Xs"
     /// line, cleared by the turn's next delta.
     Retrying {
         retry: u32,

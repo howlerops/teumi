@@ -209,6 +209,11 @@ impl Held {
                     words.pass(&*sink);
                     sink(delta);
                 }
+                // The turn starts over: what was kept back never comes.
+                StreamDelta::Retrying { .. } => {
+                    words.text.clear();
+                    sink(delta);
+                }
                 other => sink(other),
             }
         })
@@ -443,4 +448,27 @@ fn placeholder_is_recognizable_as_a_miss() {
     // A real failure with content is NOT a miss (it is reused verbatim).
     let real_failure = ToolOutcome::err(String::from("grep exploded"));
     assert!(!(real_failure.is_error && real_failure.content.is_empty()));
+
+    /// A closing check that breaks off: the words kept back are of an answer
+    /// that starts again.
+    #[test]
+    fn words_kept_back_go_when_the_turn_starts_again() {
+        let seen: Arc<Mutex<Vec<StreamDelta>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let held = Held::new(Arc::new(move |delta| log.lock().unwrap().push(delta)));
+        let sink = held.sink();
+        let again = StreamDelta::Retrying {
+            retry: 1,
+            wait_ms: 1,
+            reason: String::new(),
+        };
+        sink(StreamDelta::Text("All".into()));
+        sink(again.clone());
+        sink(StreamDelta::Text("All is well.".into()));
+        held.end(true);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [again, StreamDelta::Text("All is well.".into())]
+        );
+    }
 }

@@ -2759,8 +2759,12 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
 /// ends the line; reasoning stays out of v1 output; a provider retry is a
 /// stderr note.
 fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Text of the turn stands on the screen, and no line end after it.
+    let shown = AtomicBool::new(false);
     Arc::new(move |delta: StreamDelta| match delta {
         StreamDelta::Text(text) => {
+            shown.store(true, Ordering::Relaxed);
             print!("{text}");
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
@@ -2777,12 +2781,22 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
             } else {
                 format!(": {reason}")
             };
+            let again = match shown.swap(false, Ordering::Relaxed) {
+                true => {
+                    println!();
+                    "the answer broke off and starts again, "
+                }
+                false => "",
+            };
             eprintln!(
-                "teumi: retrying ({retry}), waiting {}s{why}",
+                "teumi: {again}retrying ({retry}), waiting {}s{why}",
                 wait_ms.div_ceil(1000).max(1)
             );
         }
-        StreamDelta::Done => println!(),
+        StreamDelta::Done => {
+            shown.store(false, Ordering::Relaxed);
+            println!();
+        }
     })
 }
 

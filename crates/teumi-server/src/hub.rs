@@ -1009,9 +1009,12 @@ impl SessionHandle {
                     },
                 );
             }
-            // Transient: nothing to buffer, a late joiner never needs it.
+            // Transient: nothing to buffer, a late joiner never needs it. The
+            // turn starts over, so what it streamed goes.
             Some(delta @ WireDelta::Retrying { .. }) => {
                 let mut seq = lock(&self.seq);
+                lock(&self.text).clear();
+                lock(&self.reasoning).clear();
                 if !self.stopped_locked(&seq) {
                     self.publish_locked(&mut seq, Payload::Delta { delta });
                 }
@@ -3844,6 +3847,31 @@ mod tests {
             let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
             assert_eq!(json["type"], kind);
         }
+        handle.interrupt();
+    }
+
+    /// The provider broke off: a client that joins now gets nothing of the
+    /// half that the answer started with.
+    #[tokio::test]
+    async fn an_answer_that_starts_again_leaves_no_half_behind() {
+        let hub = test_hub();
+        let id = SessionId::new_v4();
+        let handle = hub.ensure_session(id, None);
+        hub.start_run(id, parked_run(id)).unwrap();
+        handle.on_stream_delta(StreamDelta::Reasoning("hm".into()));
+        handle.on_stream_delta(StreamDelta::Text("half an".into()));
+        handle.on_stream_delta(StreamDelta::Retrying {
+            retry: 1,
+            wait_ms: 500,
+            reason: String::new(),
+        });
+        let live = handle.live_state();
+        assert_eq!(
+            (live.streaming_text, live.streaming_reasoning),
+            Default::default()
+        );
+        handle.on_stream_delta(StreamDelta::Text("all".into()));
+        assert_eq!(handle.live_state().streaming_text, "all");
         handle.interrupt();
     }
 

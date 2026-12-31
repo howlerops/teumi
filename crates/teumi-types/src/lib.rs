@@ -304,13 +304,14 @@ pub enum StreamDelta {
     /// intercepts it.
     ToolCallReady(ToolCall),
     /// The model began to write a tool call: its arguments still stream, which
-    /// takes a minute for a long file. `id` is that of the call to come. It is
-    /// no output of the turn: one that dies after it is still sent again, and
-    /// the call may never come. UI effect: none needed.
+    /// takes a minute for a long file. `id` is that of the call to come, which
+    /// may never come. UI effect: none needed.
     ToolCallBegun { id: String, name: String },
-    /// The provider failed before sending any output and the turn will be
-    /// sent again after a backoff. `retry` counts retries from 1; `wait_ms`
-    /// is the backoff about to start. UI effect: a transient "retrying (n),
+    /// The provider failed, and the turn will be sent again after a backoff.
+    /// Its answer starts from the beginning: the text and reasoning of this
+    /// turn that were already sent are void, and a consumer drops them.
+    /// `retry` counts retries from 1; `wait_ms` is the backoff about to
+    /// start. UI effect: a transient "retrying (n),
     /// waiting Xs" line until the next delta of the turn arrives. `reason`
     /// is why the last attempt failed, in a few words (`anthropic rate
     /// limited (429)`); empty when the provider gave none.

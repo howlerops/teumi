@@ -40,6 +40,8 @@ pub struct Waits {
     /// next one speaks never will.
     turn_over: bool,
     paused: bool,
+    /// The client has text of the answer that streams now.
+    shown: bool,
 }
 
 impl Waits {
@@ -64,6 +66,12 @@ impl Waits {
                 never.append(&mut self.told);
             }
         }
+        let shown = self.shown;
+        self.shown = match delta {
+            StreamDelta::Text(text) => shown || !text.is_empty(),
+            StreamDelta::Done | StreamDelta::Retrying { .. } => false,
+            _ => shown,
+        };
         match delta {
             StreamDelta::ToolCallBegun { id, name } => {
                 let (call_id, name) = (id.clone(), name.clone());
@@ -75,11 +83,13 @@ impl Waits {
                 wait_ms, reason, ..
             } => {
                 let pause = Duration::from_millis(*wait_ms);
-                if !self.paused && pause < PAUSE_TOLD {
+                // A client cannot take text back. The step says that what
+                // stands above it broke off, and parts it from the answer.
+                if !self.paused && !shown && pause < PAUSE_TOLD {
                     return Told::Nothing;
                 }
                 self.paused = true;
-                Told::Pause(pause_title(reason, pause))
+                Told::Pause(pause_title(reason, pause, shown))
             }
             _ if speaks || *delta == StreamDelta::Done => self.goes_on(),
             _ => Told::Nothing,
@@ -123,14 +133,17 @@ impl Waits {
 
 /// `reason` is a few words of the provider layer: "anthropic rate limited
 /// (429)".
-fn pause_title(reason: &str, pause: Duration) -> String {
+fn pause_title(reason: &str, pause: Duration, broke_off: bool) -> String {
     let why = match reason {
         "" => "the model did not answer",
         reason => reason,
     };
     let seconds = pause.as_secs_f64().ceil().max(1.0) as u64;
     let s = if seconds == 1 { "" } else { "s" };
-    format!("Waiting: {why}. Next try after {seconds} second{s}")
+    match broke_off {
+        true => format!("The answer broke off: {why}. It starts again after {seconds} second{s}"),
+        false => format!("Waiting: {why}. Next try after {seconds} second{s}"),
+    }
 }
 
 #[cfg(test)]
@@ -218,5 +231,25 @@ mod tests {
         assert_eq!(waits.follow(&word, now, never), Told::Nothing);
         waits.follow(&retrying(60_000), now, never);
         assert_eq!(waits.end(), (Vec::new(), Told::GoesOn));
+    }
+
+    /// However short the pause: the client keeps the half it has.
+    #[test]
+    fn an_answer_that_broke_off_is_always_told_of() {
+        let (now, never) = (Instant::now(), &mut Vec::new());
+        let mut waits = Waits::default();
+        let word = StreamDelta::Text("half an".into());
+        waits.follow(&word, now, never);
+        waits.follow(&begun("a"), now, never);
+        let title = "The answer broke off: anthropic rate limited (429). It starts again after \
+                     1 second";
+        assert_eq!(
+            waits.follow(&retrying(500), now, never),
+            Told::Pause(title.into())
+        );
+        assert_eq!(waits.follow(&word, now, never), Told::GoesOn);
+        // The next turn has shown nothing yet.
+        waits.follow(&StreamDelta::Done, now, never);
+        assert_eq!(waits.follow(&retrying(500), now, never), Told::Nothing);
     }
 }

@@ -345,6 +345,10 @@ async fn run_task(
                         Some(StreamDelta::Text(text)) => {
                             notify("delta", Some(text), None, None);
                         }
+                        // The answer starts over: the text so far is void.
+                        Some(StreamDelta::Retrying { reason, .. }) => {
+                            notify("retrying", Some(reason), None, None);
+                        }
                         Some(_) => {}
                         None => break,
                     }

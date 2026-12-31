@@ -209,6 +209,54 @@ fn it_can_fail_first_and_sum_up() {
     script.no_real_model();
 }
 
+/// A connection that breaks in the middle of a job: the answer starts again by
+/// itself, no command runs twice, and the client can tell the lost half from
+/// the answer.
+#[test]
+fn an_answer_that_breaks_off_starts_again() {
+    let run = |n: u8| json!({"tool": "bash", "args": {"command": format!("echo {n} >> log")}});
+    let script = Scripted::new(&json!({"runs": [
+        {"prompt": "go", "turns": [
+            {"text": "First.", "calls": [run(1)]},
+            {"text": "Now the second.", "calls": [run(2)], "fails": ["dropped"]},
+            {"text": "All is done.", "fails": ["dropped", "dropped"]},
+        ]},
+    ]}));
+    let mut client = script.client(&MOCK);
+    let (_, stop) = client.prompt("go", &[]);
+    assert_eq!(stop, json!("end_turn"));
+    assert_eq!(script.0.holds("log").unwrap(), "1\n2\n");
+    let mut seen = Vec::new();
+    for update in client.others.iter().map(|m| &m["params"]["update"]) {
+        let broke = update["title"].as_str().filter(|t| t.contains("broke off"));
+        match update["content"]["text"].as_str() {
+            Some(text) => seen.push(text.to_string()),
+            None if broke.is_some() => seen.push("|".into()),
+            None => {}
+        }
+    }
+    assert_eq!(
+        seen.concat(),
+        "First.Now the|Now the second.All is|All is|All is done."
+    );
+    // What a client loads later has each answer once.
+    let session = client.session.clone();
+    drop(client);
+    let mut client = script.client(&MOCK);
+    let load = json!({"sessionId": session, "cwd": script.0.path(""), "mcpServers": []});
+    client.others.clear();
+    client.send(json!({"jsonrpc": "2.0", "id": 91, "method": "session/load", "params": load}));
+    let mut loaded = Vec::new();
+    loop {
+        let message = client.next();
+        if message["id"] == 91 {
+            break;
+        }
+        loaded.push(message);
+    }
+    assert_eq!(said(&loaded), "First.Now the second.All is done.");
+}
+
 /// How `teumi acp` ends when it cannot start: whether it failed, and why.
 fn ends(mut command: Command) -> (bool, String) {
     let out = command.stdin(Stdio::null()).stderr(Stdio::piped()).output();

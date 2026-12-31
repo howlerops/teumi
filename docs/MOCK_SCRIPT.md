@@ -105,9 +105,9 @@ about again), and commits past the hooks:
 - **`fails`** (in a turn, may be left out): the tries that fail before the turn is
   answered, in order. `rate_limited` and `overloaded` fail before a word is said,
   like a real provider's 429 and 529. `dropped` says half of the `text`, and then the
-  connection breaks. Teumi treats them as it does those of a real provider: what it
-  tries again, it tries again after the same wait (half a second, 2 s, 8 s), five
-  tries at most.
+  connection breaks. Teumi asks again, as it asks a real provider: after half a
+  second, 2 s and 8 s, five tries at most. A client keeps the half it was sent, and
+  a step says that the answer broke off.
 - **`calls`**: `tool` is the name of a tool, `args` are its arguments. The most used:
   `read` (`path`), `write` (`path`, `content`, `overwrite`), `edit` (`path`,
   `old_string`, `new_string`, `replace_all`) and `bash` (`command`). A tool of an MCP

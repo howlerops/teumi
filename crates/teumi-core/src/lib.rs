@@ -493,8 +493,8 @@ pub trait ModelProvider: Send + Sync {
     /// on `tx` while the turn runs and still returns the complete
     /// `TurnResponse`. Default: run [`Self::turn`] and emit one `Text` delta
     /// (mock providers and any provider without an SSE implementation get
-    /// streaming-shaped behavior for free). No auto-retry — a retried stream
-    /// would re-emit deltas.
+    /// streaming-shaped behavior for free). It does not ask again when the
+    /// stream dies: the retry layer around it does, and says so to `tx`.
     async fn turn_streaming(
         &self,
         req: std::sync::Arc<TurnRequest>,
