@@ -18,6 +18,9 @@
 //!   `config_option_update`
 //! - two methods of Teumi's own, for a client that knows them: a word for the
 //!   prompt that is running, and a question beside it (see [`crate::acp_steer`])
+//! - a prompt of `/compact` or `/compact <focus>` → sums up the conversation so
+//!   far, as the same words do in the app, and says what came of it ([`COMPACT`]
+//!   in the capabilities says so)
 //! - `session/close` → stops the session's prompt and its MCP servers
 //! - `session/prompt` → runs the engine in the session. An unknown `sessionId` is a JSON-RPC error (-32602).
 //! - `session/cancel` (notification) → aborts the running prompt; the
@@ -75,6 +78,10 @@ use tokio::time::Instant;
 /// without it those writes stay refused. In those of the agent it says that
 /// there are such questions, and in a question that this is one.
 pub const INSTRUCTION_WRITE: &str = "com.howlerops.teumi/instructionWrite";
+
+/// In the capabilities' `_meta`: a prompt of `/compact` sums up the conversation.
+/// Without it such a prompt goes to the model as any other text.
+pub const COMPACT: &str = "com.howlerops.teumi/compact";
 
 /// Events from the engine/UI layer that become ACP `session/update`
 /// notifications.
@@ -151,7 +158,7 @@ pub fn initialize_result() -> Value {
             // stdio is a must and has no field.
             "mcpCapabilities": {"http": true, "sse": true},
             "sessionCapabilities": {"close": {}},
-            "_meta": {INSTRUCTION_WRITE: true, STEER: true, SIDE_QUESTION: true}
+            "_meta": {INSTRUCTION_WRITE: true, STEER: true, SIDE_QUESTION: true, COMPACT: true}
         },
         "authMethods": []
     })
@@ -312,6 +319,13 @@ pub fn session_new_cwd(params: &Value) -> Option<std::path::PathBuf> {
         .get("cwd")
         .and_then(|v| v.as_str())
         .map(std::path::PathBuf::from)
+}
+
+/// What a prompt of `/compact` wants kept in detail, empty when it says nothing
+/// of that. `None` for any other prompt.
+fn compact_focus(prompt: &str) -> Option<&str> {
+    let rest = prompt.trim().strip_prefix("/compact")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
 /// The effective session cwd: the editor-supplied value when present and a
@@ -1066,8 +1080,15 @@ struct Running {
     words: Words,
 }
 
-/// A finished run: (run id, engine outcome).
-type Done = (u64, teumi_core::Result<teumi_core::RunSummary>);
+/// What a prompt came to.
+enum Outcome {
+    Ran(teumi_core::RunSummary),
+    /// It was `/compact`: what to tell of it.
+    Compacted(String),
+}
+
+/// A finished run: (run id, outcome).
+type Done = (u64, teumi_core::Result<Outcome>);
 
 /// The loop's state. Owns the single stdout queue and all session bookkeeping.
 struct Server {
@@ -1317,13 +1338,23 @@ impl Server {
         if self.running.is_some() {
             return self.reply_err(id, -32000, "a prompt is already running");
         }
+        let focus = pictures.is_empty().then(|| compact_focus(&task)).flatten();
+        if focus.is_some() && !session.said {
+            let note = "nothing to compact: nothing was said yet";
+            let note = chunk_notification(&session_id, "agent_message_chunk", note);
+            self.reply(note.to_string());
+            return self.reply(json_response(id, json!({"stopReason": "end_turn"})));
+        }
         acp_servers::again(&session.servers, session.engine.tools.mcp());
         let plan = std::mem::take(&mut session.plan);
         let tools = ToolCallIds::telling(Steps::of(&session.engine), plan);
         let words = Words::default();
         let count = pictures.len();
         let (id_of_session, engine) = (session.id, session.engine.clone());
-        let (run, handle) = self.start(id_of_session, engine, &words, task, pictures);
+        let (run, handle) = match focus {
+            Some(focus) => self.compact(id_of_session, engine, focus.to_string()),
+            None => self.start(id_of_session, engine, &words, task, pictures),
+        };
         self.running = Some(Running {
             run,
             session_id,
@@ -1353,6 +1384,26 @@ impl Server {
         let done = self.done.clone();
         let handle = tokio::spawn(async move {
             let outcome = engine.run_task_in(session, &task, pictures).await;
+            let _ = done.send((run, outcome.map(Outcome::Ran)));
+        });
+        (run, handle)
+    }
+
+    /// Sums up the conversation so far. It takes the place of a run, so no
+    /// prompt gets between, and a cancel stops it with nothing changed.
+    fn compact(
+        &self,
+        session: SessionId,
+        engine: teumi_core::Engine,
+        focus: String,
+    ) -> (u64, tokio::task::JoinHandle<()>) {
+        let run = self.hub.next_run_id();
+        self.hub.begin_run(run, engine.config.working_dir.clone());
+        let done = self.done.clone();
+        let handle = tokio::spawn(async move {
+            let focus = Some(focus.as_str()).filter(|focus| !focus.is_empty());
+            let outcome = engine.compact_session(session, focus).await;
+            let outcome = outcome.map(|outcome| Outcome::Compacted(outcome.note));
             let _ = done.send((run, outcome));
         });
         (run, handle)
@@ -1502,9 +1553,13 @@ impl Server {
         }
         self.became(running.words.taken(), DELIVERED);
         self.hub.end_run();
-        if let Ok(summary) = &outcome {
+        if let Ok(outcome) = &outcome {
             let pictures = std::mem::take(&mut running.pictures);
-            if let Some(note) = acp_prompt::unseen(pictures, &summary.models_used) {
+            let note = match outcome {
+                Outcome::Ran(summary) => acp_prompt::unseen(pictures, &summary.models_used),
+                Outcome::Compacted(note) => Some(note.clone()),
+            };
+            if let Some(note) = note {
                 let kind = "agent_message_chunk";
                 let note = chunk_notification(&running.session_id, kind, &note);
                 self.reply(note.to_string());
@@ -1524,7 +1579,11 @@ impl Server {
             // The turn ends as any other, and the text says that it waits for
             // the user. ACP has no stop reason for a stuck agent or the spend
             // cap, and clients show its `max_tokens` as a failed turn.
-            if let Some(note) = teumi_view::stop_note(summary.stop_label, summary.turns) {
+            let stopped = match outcome {
+                Outcome::Ran(run) => teumi_view::stop_note(run.stop_label, run.turns),
+                Outcome::Compacted(_) => None,
+            };
+            if let Some(note) = stopped {
                 let note = format!("\n\n{note}");
                 let note = chunk_notification(&running.session_id, "agent_message_chunk", &note);
                 self.reply(note.to_string());
@@ -1709,6 +1768,7 @@ fn json_error(id: Option<Value>, code: i64, message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    mod compact;
     mod settings;
     mod steer;
     mod waits;

@@ -7,21 +7,21 @@ use std::path::Path;
 const STEER_METHOD: &str = "_com.howlerops.teumi/steer";
 const SIDE_METHOD: &str = "_com.howlerops.teumi/sideQuestion";
 
-fn steer(id: u64, session: &str, text: &str) -> Value {
+pub(super) fn steer(id: u64, session: &str, text: &str) -> Value {
     let mut word = prompt(id, session, text);
     word["method"] = json!(STEER_METHOD);
     word
 }
 
 /// What the test sees of the server's run: its requests and its log.
-struct Seen {
-    provider: Arc<MockProvider>,
+pub(super) struct Seen {
+    pub(super) provider: Arc<MockProvider>,
     store: Arc<InMemoryStore>,
 }
 
 impl Seen {
     /// The words of the user that are saved in `session`, in order.
-    async fn said(&self, session: &str) -> Vec<String> {
+    pub(super) async fn said(&self, session: &str) -> Vec<String> {
         use teumi_core::SessionStore as _;
         let events = self.store.load(session.parse().unwrap()).await.unwrap();
         let text = |event: &SessionEvent| match event {
@@ -39,7 +39,11 @@ impl Seen {
     }
 }
 
-fn serve_steered(provider: MockProvider, dir: &Path, max_turns: Option<u32>) -> (Harness, Seen) {
+pub(super) fn serve_steered(
+    provider: MockProvider,
+    dir: &Path,
+    max_turns: Option<u32>,
+) -> (Harness, Seen) {
     let seen = Seen {
         provider: Arc::new(provider),
         store: Arc::default(),
