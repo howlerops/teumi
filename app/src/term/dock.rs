@@ -431,6 +431,13 @@ pub fn typing_box(
     (rows, typing)
 }
 
+/// The line where the commands would be when none fits the word.
+fn no_command(draft: &str, cols: usize) -> Vec<Row> {
+    let text = format!("No command fits {draft}. /help lists them all.");
+    let rows = vec![row([t(clip_text(&text, cols.saturating_sub(6).max(8))).muted()])];
+    boxed(rows, Ink::Muted, cols.saturating_sub(2)).into_iter().map(|row| row.pad(1)).collect()
+}
+
 /// The commands or files that fit what is typed.
 fn menu(items: &suggest::Items, nav: &NavView, draft: &str, cols: usize) -> Vec<Row> {
     let inner = cols.saturating_sub(6).max(8);
@@ -579,6 +586,12 @@ pub fn dock(
         chat && !scene.nav.slash_hidden && !items.names.is_empty() && e.search.is_none();
     if menu_shown {
         out.add(menu(&items, &scene.nav, e.text(), cols));
+    } else if chat
+        && !scene.nav.slash_hidden
+        && e.search.is_none()
+        && crate::slash::fits_none(e.text())
+    {
+        out.add(no_command(e.text(), cols));
     }
     // The box keeps three lines, and a part of the window is the talk's.
     let used = out.rows.len();

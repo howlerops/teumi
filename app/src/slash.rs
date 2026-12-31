@@ -255,13 +255,30 @@ pub fn all_with(commands: &[CommandWire]) -> Vec<Entry> {
     out
 }
 
+/// The other words that run a command: the shared table's, and those of the
+/// app's own commands.
+fn aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "usage" => &["cost"],
+        "todo" => &["todos"],
+        _ => slash_lookup(name).map(|spec| spec.aliases).unwrap_or_default(),
+    }
+}
+
 /// The suggestions for the composer text: none unless the text is a slash
-/// word with no arguments yet. Prefix matches, in table order.
+/// word with no arguments yet.
 pub fn suggestions_for(text: &str) -> Vec<Entry> {
     suggestions_with(text, &project_commands())
 }
 
-/// [`suggestions_for`] for an explicit project command list.
+/// From how many letters on the descriptions are searched too.
+const SEARCH_FROM: usize = 3;
+
+/// [`suggestions_for`] for an explicit project command list: the commands
+/// whose name starts with the word, then those with another name that does.
+/// When there is none, those that have it inside the name or that say it in
+/// their description: a person who types `/token` or `/permissions` does not
+/// know what it is called here.
 pub fn suggestions_with(text: &str, commands: &[CommandWire]) -> Vec<Entry> {
     let Some(rest) = text.strip_prefix('/') else {
         return Vec::new();
@@ -269,9 +286,30 @@ pub fn suggestions_with(text: &str, commands: &[CommandWire]) -> Vec<Entry> {
     if rest.chars().any(char::is_whitespace) {
         return Vec::new();
     }
-    // Prefix matches over the merged list, in its order: a name shows once.
     let token = rest.to_lowercase();
-    all_with(commands).into_iter().filter(|e| e.name.starts_with(&token)).collect()
+    let all = all_with(commands);
+    let named = |e: &&Entry| e.name.to_lowercase().starts_with(&token);
+    let also = |e: &&Entry| !named(e) && aliases(&e.name).iter().any(|a| a.starts_with(&token));
+    let mut found: Vec<Entry> = all.iter().filter(named).cloned().collect();
+    found.extend(all.iter().filter(also).cloned());
+    if found.is_empty() && token.chars().count() >= SEARCH_FROM {
+        let says = |e: &&Entry| {
+            let about = e.about.to_lowercase();
+            e.name.to_lowercase().contains(&token)
+                || about.split(|c: char| !c.is_alphanumeric()).any(|word| word.starts_with(&token))
+        };
+        found.extend(all.iter().filter(says).cloned());
+    }
+    found
+}
+
+/// Whether the text is a slash word that no command fits, by its name, by
+/// another one or by what it does. A path such as `/etc/hosts` is not a word.
+pub fn fits_none(text: &str) -> bool {
+    let word = text.strip_prefix('/').unwrap_or_default();
+    word.chars().count() >= SEARCH_FROM
+        && word.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        && suggestions_for(text).is_empty()
 }
 
 /// True when the text is exactly a command word (Enter then runs it
@@ -288,7 +326,14 @@ pub fn is_exact_with(text: &str, commands: &[CommandWire]) -> bool {
     };
     let is_project = commands.iter().any(|c| c.name == word);
     let word = word.to_lowercase();
-    slash_lookup(&word).is_some() || local_entries().iter().any(|l| l.name == word) || is_project
+    let own = |e: &Entry| e.name == word || aliases(&e.name).contains(&word.as_str());
+    slash_lookup(&word).is_some() || local_entries().iter().any(own) || is_project
+}
+
+/// How a command is written and what it does, in one line.
+pub fn how(name: &str) -> String {
+    let entry = all().into_iter().find(|entry| entry.name == name);
+    entry.map(|entry| format!("{}: {}", entry.usage, entry.about)).unwrap_or_default()
 }
 
 /// The composer text that completes `name`: the word, with a trailing space
@@ -928,9 +973,26 @@ mod tests {
     fn typing_co_suggests_compact_and_completion_keeps_the_word() {
         let names: Vec<String> =
             suggestions_for("/co").iter().map(|e| e.name.to_string()).collect();
-        assert_eq!(names, vec!["compact", "copy", "context"]);
+        // The names first, then /review (code-review) and /usage (cost).
+        assert_eq!(names, vec!["compact", "copy", "context", "review", "usage"]);
         assert_eq!(complete_text("model"), "/model ");
         assert_eq!(complete_text("help"), "/help");
+    }
+
+    #[test]
+    fn a_command_is_found_by_another_name_and_by_what_it_does() {
+        let found = |text: &str| -> Vec<String> {
+            suggestions_with(text, &[]).iter().map(|e| e.name.to_string()).collect()
+        };
+        assert_eq!(found("/und"), ["rewind"]);
+        assert_eq!(found("/cos"), ["usage"]);
+        assert!(is_exact("/cost") && is_exact("/undo"));
+        assert_eq!(found("/permissions"), ["mode"]);
+        assert!(found("/token").contains(&"usage".to_string()));
+        assert!(found("/workflow").iter().all(|name| name == "workflow"), "a name is enough");
+        assert!(fits_none("/zzzz") && !fits_none("/zz") && !fits_none("/etc/hosts"));
+        // Too short to search, and nothing at all.
+        assert!(found("/zz").is_empty() && found("/zzzz").is_empty());
     }
 
     #[test]

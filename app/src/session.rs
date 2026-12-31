@@ -965,6 +965,11 @@ fn apply(client: &RemoteClient, action: UiAction) {
             // refusal (a portal tunnel's non-owner) shows as the error line.
             let shown = !client.state().show_reasoning;
             client.set_show_reasoning(shown);
+            client.note_local(if shown {
+                "what the model thinks shows, where the model tells it"
+            } else {
+                "what the model thinks is hidden"
+            });
             client.set_reasoning_summary(shown)
         }
         UiAction::Compact(focus) => client.compact(&focus),
@@ -1137,6 +1142,11 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.note_local(HANDOFF_WORKING);
             client.handoff(s, focus)
         }),
+        // Asked how it is written, before there is a session to ask.
+        UiAction::Timer(rounds, text) if text.is_empty() && client.state().session_id.is_none() => {
+            client.note_local(crate::slash::how(if rounds { "loop" } else { "schedule" }));
+            Ok(())
+        }
         UiAction::Timer(rounds, text) => with_session(client, |s| client.timer(s, rounds, text)),
         UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
         UiAction::Cloud(text) => client.cloud(client.state().session_id, text),

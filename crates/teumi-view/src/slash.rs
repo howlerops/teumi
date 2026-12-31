@@ -51,14 +51,14 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "mode",
         usage: "/mode [ask|yolo|deny]",
-        about: "approval gate for tool runs (default ask)",
+        about: "what it may do: ask you first, work without asking, or only read (permissions)",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "sandbox",
         usage: "/sandbox [off|seatbelt|bwrap]",
-        about: "filesystem sandbox policy for future turns",
+        about: "keep commands inside this folder (seatbelt on a Mac, bwrap on Linux), or off",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -72,7 +72,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "sessions",
         usage: "/sessions",
-        about: "open the session list",
+        about: "your earlier chats",
         aliases: &[],
         scope: Scope::Client,
     },
@@ -107,35 +107,35 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "fork",
         usage: "/fork [turn]",
-        about: "branch the session log after a turn (default: the tip); the original is untouched",
+        about: "copy this chat, whole or up to one of your messages; /sessions has the copy, and you stay in this one",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "tasks",
         usage: "/tasks",
-        about: "background commands and worktree tasks: output, stop, merge",
+        about: "commands in the background, and work in its own copy of the folder: output, stop, merge",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "helpers",
         usage: "/helpers",
-        about: "every sub-agent: what each does now, its time and tokens; pick one for its steps",
+        about: "every helper: what it does now, its time and tokens; pick one for its steps",
         aliases: &["subagents"],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "worktree",
-        usage: "/worktree",
-        about: "list delegate worktrees",
+        usage: "/worktree [title]",
+        about: "have a task done in its own copy of the folder; bare lists them, like /tasks",
         aliases: &["worktrees"],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "compact",
         usage: "/compact [focus]",
-        about: "compact this session's context now; a focus says what to keep in detail",
+        about: "make room: sum up the older messages now; a focus says what to keep in detail",
         aliases: &["compress"],
         scope: Scope::Session,
     },
@@ -156,7 +156,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "autocompact",
         usage: "/autocompact [on|off|<percent>]",
-        about: "compact on its own once context reaches a percent of the window (default 80); bare shows it",
+        about: "make room by itself once the context reaches a percent of the window (default 80); bare shows it",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -170,28 +170,28 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "max-tokens",
         usage: "/max-tokens [tokens]",
-        about: "context limit for future turns, e.g. 500k or 1m; bare shows it",
+        about: "how much context to use from the next message on, like 500k or 1m; bare shows it",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "effort",
-        usage: "/effort <low|medium|high|xhigh|max|off>",
-        about: "reasoning effort for future turns; off uses the provider default",
+        usage: "/effort [low|medium|high|xhigh|max|off]",
+        about: "how hard it thinks, from the next message; off leaves it to the model",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "reasoning",
         usage: "/reasoning",
-        about: "toggle streamed-reasoning display",
+        about: "show or hide what the model thinks",
         aliases: &["thinking"],
         scope: Scope::Client,
     },
     SlashSpec {
         name: "goal",
         usage: "/goal [condition]",
-        about: "stop condition for long runs",
+        about: "what must be true at the end: every message works toward it; bare takes it off",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -205,21 +205,21 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "plan",
         usage: "/plan [task]",
-        about: "switch to the plan phase (read-only); with a task, plan it now",
+        about: "plan first and change nothing until you say so; with a task, plan it now",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "build",
         usage: "/build",
-        about: "switch to the build phase (edits allowed) for future runs",
+        about: "stop planning: it may change files again",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "team",
         usage: "/team [N] <task>",
-        about: "split the task across N parallel workers (default 3, max 5), merge, verify, fix",
+        about: "split the task across N workers at once (default 3, max 5), then merge, check and fix; commits to your branch",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -338,14 +338,14 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "agent",
         usage: "/agent [name]",
-        about: "switch persona (picker)",
+        about: "work as another persona, like a reviewer or a planner; bare lists them",
         aliases: &["persona", "agents"],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "style",
         usage: "/style [name]",
-        about: "how answers are written: concise, explanatory, learning or your own (picker)",
+        about: "how answers are written: concise, explanatory, learning or your own; bare lists them",
         aliases: &["output-style"],
         scope: Scope::Session,
     },
@@ -380,14 +380,14 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "allow",
         usage: "/allow [tool]",
-        about: "allow a tool (picker)",
+        about: "a tool that never has to ask, by its name; bare lists them",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "deny",
         usage: "/deny [tool]",
-        about: "deny a tool (picker)",
+        about: "a tool it may never use, by its name; bare lists them",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -407,36 +407,36 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "remote-control",
-        usage: "/remote-control [bridge-url]",
-        about: "open a live tunnel other devices can watch and drive",
+        usage: "/remote-control <bridge-url>",
+        about: "watch and drive this chat from another device, through a bridge",
         aliases: &["rc"],
         scope: Scope::Server,
     },
     SlashSpec {
         name: "automations",
         usage: "/automations",
-        about: "list scheduled automations",
+        about: "what Teumi runs by itself, every so often",
         aliases: &[],
         scope: Scope::Server,
     },
     SlashSpec {
         name: "auth",
         usage: "/auth",
-        about: "provider credentials and sign-in status",
+        about: "your AI accounts: a subscription or an API key",
         aliases: &["login"],
         scope: Scope::Client,
     },
     SlashSpec {
         name: "settings",
         usage: "/settings",
-        about: "open the settings view",
+        about: "everything you can set, in one list",
         aliases: &[],
         scope: Scope::Client,
     },
     SlashSpec {
         name: "help",
         usage: "/help",
-        about: "list the slash commands",
+        about: "the keys and all commands",
         aliases: &["?"],
         scope: Scope::Client,
     },
@@ -470,8 +470,8 @@ pub const APP_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "theme",
-        usage: "/theme [name]",
-        about: "pick a theme: oculus dark, oculus light or system",
+        usage: "/theme [dark|light|system]",
+        about: "dark, light or the terminal's own; bare picks",
         aliases: &[],
         scope: Scope::Client,
     },
@@ -530,7 +530,7 @@ pub fn suggestions(token: &str) -> Vec<&'static str> {
 // ---------------------------------------------------------------------------
 
 /// The suffix `/plan <task>` appends to the task.
-pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
+pub use teumi_types::PLAN_SUFFIX;
 
 /// `/plan <task>`: the task with the plan-first suffix.
 pub fn plan_task(task: &str) -> String {
@@ -670,7 +670,7 @@ mod tests {
         assert!(model.usage.contains("/model"));
         let lines = slash_help_lines();
         assert_eq!(lines.len(), SLASH_COMMANDS.len());
-        assert!(lines.iter().any(|l| l.contains("picker")));
+        assert!(lines.iter().any(|l| l.contains("opens the picker")));
     }
 
     #[test]
@@ -765,7 +765,7 @@ mod tests {
             ("trim", "/trim [on|off]", Scope::Session),
             (
                 "effort",
-                "/effort <low|medium|high|xhigh|max|off>",
+                "/effort [low|medium|high|xhigh|max|off]",
                 Scope::Session,
             ),
             ("plan", "/plan [task]", Scope::Session),
@@ -837,6 +837,10 @@ mod tests {
         assert_eq!(
             plan_task("add tests"),
             "add tests\n\n(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)"
+        );
+        assert_eq!(
+            teumi_types::typed_task(&plan_task("add tests")),
+            "add tests"
         );
         assert_eq!(skill_slug("  a -- b  "), "a-b");
         assert_eq!(skill_slug(&"x".repeat(80)).len(), 48);

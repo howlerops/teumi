@@ -492,7 +492,5 @@ fn ctrl_a_without_agents_does_nothing() {
 /// The `/compact` suggestion row: its command and description on one line
 /// (the terminal aligns them in two columns).
 fn compact_row(screen: &str) -> bool {
-    screen
-        .lines()
-        .any(|l| l.contains("/compact") && l.to_lowercase().contains("compact this session"))
+    screen.lines().any(|l| l.contains("/compact") && l.to_lowercase().contains("make room: sum up"))
 }
