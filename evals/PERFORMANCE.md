@@ -230,11 +230,16 @@ Steps are for the 42 open chats. The eight kept-apart ones were all right at onc
 - **Writes refused for files the model had seen (fixed).** `head -40 src/*.js` showed a file whole and still didn't count as reading it, so the write was refused
   and a read came first: two steps for nothing. What was printed decides now, not how the command is written. We know this cause from one chat; the
   other failed steps are not looked into yet.
-- **Two minutes on a hung test (left alone).** `sometimes-fails` took 179 s against 48 s and is almost half of the gap in minutes: new tests ran against the old
-  code, hung without using the CPU, and came back at the normal limit of 120 s. Giving a silent command back sooner would also hit commands that wait
-  for the network, so that is a choice and not a fix.
+- **Two minutes on a hung test (fixed).** `sometimes-fails` took 179 s against 48 s: new tests ran against the old code, hung without using the CPU, and came back
+  at the normal limit of 120 s. A command that prints nothing, uses no CPU, has no connection and is no client of a daemon comes back after 30 s now.
+- **A renamed test counted as deleted (fixed).** Two of the four looks at shortcuts asked about files that only had another name.
 - **Small steps in a rename (left alone).** 15 steps against 6 in `rename-twice`: one `replace` for each spelling, where omp ran one `perl` line for all. The
   result was right with both. One chat is too little to change a tool for.
+
+**Where the extra minutes went** (242 s over the 42 open chats, read from the logs): 131 s in `sometimes-fails`, most of it the hung test; about 117 s in the
+checks Teumi adds when it has already answered; about 25 s for refused writes and the reads after them. In all else Teumi was about 31 s faster, and a
+model turn took as long as omp's (3.2 s and 3.3 s). The checks came 60 times (52 looks at the task, 70 s; 4 spec checks, 40 s; 4 looks at shortcuts, 9 s) and found
+one fault, a wrong line number in `which-commit`. On long tasks they have earned their time (see [spec-derived checks](#spec-derived-checks-verify-spec_checks)).
 
 **Why it is there.** Every measure above sends one request and looks at the end. Daily use is several short messages: a correction, a rule that has to
 hold, a question that must change nothing, a stop, a file the user edits in between. Nothing had ever scored a planned second message.
