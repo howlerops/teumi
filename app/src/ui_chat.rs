@@ -599,7 +599,10 @@ pub fn dock(
         let actions = actions.clone();
         move || approval_sheet(model, actions.clone())
     }))
-    .child(crate::ui_form::sheet(nav, actions.clone()))
+    .child(when(move || nav.with(|n| n.questions.is_some()), {
+        let actions = actions.clone();
+        move || crate::ui_form::sheet(nav, actions.clone())
+    }))
     // The answers change the plan, so the questions come first.
     .child(when(move || model.with(|m| m.plan.is_some()) && !crate::ui_form::open(nav), {
         let actions = actions.clone();
@@ -1053,7 +1056,9 @@ pub fn transcript_px(
     if approval {
         reserve += APPROVAL_H;
     }
-    if plan_lines > 0 || model.with(|m| m.plan.is_some()) {
+    reserve += crate::ui_form::form_px(nav);
+    let plan = plan_lines > 0 || model.with(|m| m.plan.is_some());
+    if plan && !crate::ui_form::open(nav) {
         reserve += PLAN_BASE_H + plan_lines as f32 * 20.0;
     }
     (window - reserve).max(MIN_TRANSCRIPT_H)

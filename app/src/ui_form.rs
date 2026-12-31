@@ -13,9 +13,19 @@ use crate::chat::{token_ink, UiAction};
 use crate::nav::NavView;
 use crate::ui::{self, tok, Size, Variant};
 
-/// The questions scroll past this height, so that a phone keeps the answer
-/// above and the controls below in sight.
+/// The questions scroll past this height, and on a short window sooner, so
+/// that the answer above and the controls below stay in sight.
 const MOST: f32 = 360.0;
+const LEAST: f32 = 120.0;
+/// What the window needs beside them: the bar, a sliver of the answer, the
+/// card's own parts and the message box.
+const AROUND: f32 = 440.0;
+/// The card without its questions: with tabs, and with one title.
+const CARD_TABS_H: f32 = 183.0;
+const CARD_TITLE_H: f32 = 152.0;
+const ROW_H: f32 = 44.0;
+const LINE_H: f32 = 24.0;
+const GAP: f32 = 8.0;
 const LATER_LABEL: &str = "Not now";
 const OPEN_LABEL: &str = "Open the form";
 
@@ -33,6 +43,42 @@ fn ask<T: Default>(nav: Signal<NavView>, read: impl Fn(&Questions) -> T) -> T {
 /// Whether a form waits and is open.
 pub fn open(nav: Signal<NavView>) -> bool {
     ask(nav, |form| !form.folded)
+}
+
+/// How tall the questions of the open set are drawn, in a window of `size`
+/// (width, height). The transcript gives way by hand (`transcript_px`), so the
+/// height is said and not left to the content.
+fn questions_px(form: &Questions, size: (f32, f32)) -> f32 {
+    let cols = ((size.0.min(ui::LIST_WIDTH) - 80.0) / 8.2).max(12.0) as usize;
+    let more = |text: &str| (text.chars().count().div_ceil(cols).max(1) - 1) as f32 * LINE_H;
+    let field = |at: usize| {
+        let options = form.options(at);
+        let mut tall = LINE_H + more(&form.label(at)) + GAP + ROW_H;
+        if !options.is_empty() {
+            let rows: f32 = options.iter().map(|option| ROW_H + 4.0 + more(option)).sum();
+            tall += rows - 4.0 + GAP;
+            tall += form.about(at).map_or(0.0, |about| LINE_H + more(&about) + GAP);
+        }
+        tall + form.wrong(at).map_or(0.0, |_| LINE_H + GAP)
+    };
+    let fields = form.in_set(form.set().unwrap_or(0));
+    let gaps = fields.len().saturating_sub(1) as f32 * 2.0 * GAP;
+    let tall = fields.map(field).sum::<f32>() + gaps;
+    tall.min((size.1 - AROUND).clamp(LEAST, MOST))
+}
+
+fn window_size() -> (f32, f32) {
+    let size = window();
+    (size.width.into(), size.height.into())
+}
+
+/// The height the form takes in the dock.
+pub fn form_px(nav: Signal<NavView>) -> f32 {
+    ask(nav, |form| match (form.folded, form.sets() > 1) {
+        (true, _) => ROW_H + GAP,
+        (_, true) => CARD_TABS_H + questions_px(form, window_size()),
+        (_, false) => CARD_TITLE_H + questions_px(form, window_size()),
+    })
 }
 
 /// The form, or the control that brings it back.
@@ -100,14 +146,9 @@ fn card(nav: Signal<NavView>, form: &Arc<Questions>, actions: Actions) -> impl I
         ));
     }
     let (later, done) = (actions.clone(), actions);
-    ui::card_list(
-        view()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(ui::GUTTER))
-            .child(head)
-            .child(scroll().max_h(px(MOST)).child(sets)),
-    )
+    ui::card_list(view().flex_col().gap(px(12.0)).p(px(ui::GUTTER)).child(head).child(
+        scroll().h(move || px(ask(nav, |form| questions_px(form, window_size())))).child(sets),
+    ))
     .child(ui::card_footer(
         view()
             .flex_row()
@@ -218,4 +259,23 @@ fn choice(
                 .bg(move || token_ink(if dot() { "primary" } else { "background" })),
         )
         .child(ui::body(option).flex_1())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_questions_leave_room_for_what_is_around_them() {
+        let forms = r#"[{"type":"form","title":"a","fields":[
+              {"name":"env","kind":"select","options":["dev","prod"]},{"name":"n","kind":"text"}]},
+            {"type":"form","title":"b","fields":[{"name":"n","kind":"text"}]}]"#;
+        let mut form = Questions::of(&teumi_view::gen_ui::read(forms).unwrap()).unwrap();
+        let first = questions_px(&form, (390.0, 844.0));
+        assert!((260.0..290.0).contains(&first), "{first}");
+        form.step(Step::Set(1));
+        assert!(questions_px(&form, (390.0, 844.0)) < 100.0);
+        form.step(Step::Set(-1));
+        assert_eq!(questions_px(&form, (390.0, 500.0)), LEAST);
+    }
 }

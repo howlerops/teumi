@@ -40,3 +40,10 @@ jobs:
           "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
           echo "NODE_PATH=$RUNNER_TEMP/playwright/node_modules" >> "$GITHUB_ENV"
       - run: node diag.mjs
+      - run: SHOTS=42,44 node shots.mjs "$RUNNER_TEMP/shots"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web-pictures
+          path: ${{ runner.temp }}/shots
+          retention-days: 7
