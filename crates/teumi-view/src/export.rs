@@ -159,9 +159,7 @@ pub fn export_markdown(title: &str, id: &str, entries: &[TranscriptEntry]) -> St
                 });
                 ("Teumi", rows.collect::<Vec<_>>().join("\n"))
             }
-            TranscriptEntry::GenerativeUi { ui } => {
-                ("Teumi", fenced("text", &crate::render_ascii(ui)))
-            }
+            TranscriptEntry::GenerativeUi { ui } => ("Teumi", crate::gen_ui::markdown(ui)),
             TranscriptEntry::Review {
                 summary, findings, ..
             } => (

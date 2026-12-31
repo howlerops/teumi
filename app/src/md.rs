@@ -334,6 +334,15 @@ fn is_delimiter(cells: &[String]) -> bool {
         })
 }
 
+/// Whether a cell is a number, with its sign, unit mark or thousands: `1,234`,
+/// `-3.5`, `12%`, `$0.04`.
+pub(crate) fn is_number(cell: &str) -> bool {
+    let digits = cell.trim().trim_start_matches(['+', '-', '\u{2212}', '$', '\u{20ac}', '~', '<']);
+    let digits = digits.trim_end_matches('%').trim_end();
+    digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+}
+
 /// The columns a cell's spans take.
 fn span_len(spans: &[Span]) -> usize {
     spans.iter().map(|s| columns(&s.text)).sum()
@@ -407,6 +416,22 @@ fn table(rows: &[&str], width: usize) -> Vec<MdLine> {
             narrow[col] = narrow[col].max(longest_word(cell));
         }
     }
+    // Numbers stand under each other by their last digit, and so does a
+    // column that is marked so (`---:`).
+    let words = |cell: &[Span]| cell.iter().map(|s| s.text.as_str()).collect::<String>();
+    let ends: Vec<bool> = (0..columns)
+        .map(|col| {
+            if let Some(mark) = parsed.get(1).filter(|_| delimiter).and_then(|r| r.get(col)) {
+                if mark.contains(':') {
+                    return mark.ends_with(':') && !mark.starts_with(':');
+                }
+            }
+            let rows = body.iter().filter(|(i, _)| !(delimiter && *i == 0));
+            let cells = rows.filter_map(|(_, r)| r.get(col)).map(|cell| words(cell));
+            let mut cells = cells.filter(|cell| !cell.is_empty()).peekable();
+            cells.peek().is_some() && cells.all(|cell| is_number(&cell))
+        })
+        .collect();
     let Some(widths) = column_widths(&natural, &narrow, width) else {
         return records(&body, delimiter, columns, width);
     };
@@ -445,10 +470,15 @@ fn table(rows: &[&str], width: usize) -> Vec<MdLine> {
                     spans.push(Span::new(SpanKind::Plain, " \u{2502} "));
                 }
                 let part = cols[col].get(k).cloned().unwrap_or_default();
-                let used = span_len(&part);
-                spans.extend(part);
-                if col + 1 < widths.len() {
-                    spans.push(Span::new(SpanKind::Plain, " ".repeat(width - used)));
+                let free = " ".repeat(width.saturating_sub(span_len(&part)));
+                if ends[col] {
+                    spans.push(Span::new(SpanKind::Plain, free));
+                    spans.extend(part);
+                } else {
+                    spans.extend(part);
+                    if col + 1 < widths.len() {
+                        spans.push(Span::new(SpanKind::Plain, free));
+                    }
                 }
             }
             out.push(MdLine::new(LineKind::Body, merge(spans)));
@@ -790,7 +820,12 @@ mod tests {
         let rule = format!("{}\u{253c}{}", "\u{2500}".repeat(7), "\u{2500}".repeat(6));
         assert_eq!(
             texts(&lines),
-            ["Name   \u{2502} Size", rule.as_str(), "a      \u{2502} 10 KB", "longer \u{2502} 1",]
+            [
+                "Name   \u{2502}  Size",
+                rule.as_str(),
+                "a      \u{2502} 10 KB",
+                "longer \u{2502}     1",
+            ]
         );
         assert_eq!(lines[0].spans[0].kind, SpanKind::Bold);
         assert_eq!(lines[1].kind, LineKind::Rule);
@@ -862,6 +897,20 @@ mod tests {
             .filter(|(_, c)| matches!(c, '\u{2502}' | '\u{253c}'))
             .map(|(i, _)| line[..i].chars().count())
             .collect()
+    }
+
+    #[test]
+    fn numbers_stand_under_each_other_by_their_last_digit() {
+        let texts = |text: &str| -> Vec<String> {
+            render_width(text, 60).iter().map(|line| line.text()).collect()
+        };
+        let out = texts(
+            "| crate | lines | v |\n|---|---|---|\n| core | 48,210 | 1.2.3 |\n| mcp | 7 | 2 |",
+        );
+        assert!(out[0].contains(" lines") && out[2].contains("48,210"), "{out:?}");
+        assert!(out[3].contains("\u{2502}      7 \u{2502}"), "{out:?}");
+        let out = texts("| a | b |\n|---:|:---|\n| x | 1 |\n| long | 22 |");
+        assert!(out[2].starts_with("   x \u{2502} 1"), "{out:?}");
     }
 
     #[test]

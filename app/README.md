@@ -277,7 +277,10 @@ above the message box instead: the step that goes on, or how it ended.
 
 Answers (terminal): links and files that exist open with a click (or as the
 terminal opens links); code is coloured; a `teumi-ui` block (the
-`generative-ui` skill) is drawn as a bar, line or share chart, a table or a form.
+`generative-ui` skill) is drawn as a bar, line or share chart, a table or a form,
+on the web too (`src/ui_draw.rs`). While one arrives there is a word in its place.
+A file from `/export`, `teumi "<task>"` and an ACP client that does not draw
+such blocks (docs/CONFIG.md) get them as markdown, number for number.
 
 Keys (the same on web, where the router sees DOM keys): Enter sends;
 Ctrl+J and a line ending in `\` always add a line (the `\` is replaced by

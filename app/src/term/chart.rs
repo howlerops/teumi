@@ -2,7 +2,10 @@
 //! terminal's own characters: bars to an eighth of a column, lines in
 //! braille, shares as one bar with its legend, tables and forms.
 
-use teumi_view::gen_ui::{ChartKind, GenField, GenFieldKind, GenPoint, GenUi};
+use teumi_view::gen_ui::{
+    field_label as label, number, percents, scale, ChartKind, GenField, GenFieldKind, GenPoint,
+    GenUi,
+};
 
 use super::ink::Ink;
 use super::row::{clip_text, gap, row, t, width, wrapped, Row, Run};
@@ -20,13 +23,16 @@ pub fn rows(ui: &GenUi, cols: usize) -> Vec<Row> {
     match ui {
         GenUi::Chart { title, kind, points } => {
             let mut out = titled(title.as_deref(), cols);
-            let points: Vec<&GenPoint> = points.iter().filter(|p| p.value.is_finite()).collect();
             let wide = cols.min(CHART_MAX);
-            out.extend(match kind {
+            let parts = percents(points).filter(|_| *kind == ChartKind::Pie);
+            let points: Vec<&GenPoint> = points.iter().collect();
+            out.extend(match (kind, parts) {
                 _ if points.is_empty() => vec![row([t("No numbers to draw").muted()])],
-                ChartKind::Line if points.len() > 1 => line(&points, wide),
-                ChartKind::Pie if points.iter().all(|p| p.value >= 0.0) => shares(&points, wide),
-                _ => bars(&points, wide),
+                (ChartKind::Line, _) if points.len() > 1 => line(&points, wide),
+                // With more parts than colours, each gets a bar of its own.
+                (_, Some(parts)) if parts.len() <= PARTS.len() => shares(&points, &parts, wide),
+                (_, Some(parts)) => bars(&points, wide, Some(&parts)),
+                _ => bars(&points, wide, None),
             });
             out
         }
@@ -40,9 +46,9 @@ pub fn rows(ui: &GenUi, cols: usize) -> Vec<Row> {
             for field in fields {
                 out.extend(wrapped(&form_field(field), cols, 2));
             }
+            let Some(example) = fields.first().map(label) else { return out };
             out.push(gap());
             let ask = t("Answer below, one line each, like ").muted();
-            let example = fields.first().map(label).unwrap_or_default();
             out.extend(wrapped(&[ask, t(format!("{example}: \u{2026}"))], cols, 0));
             out
         }
@@ -54,33 +60,6 @@ fn titled(title: Option<&str>, cols: usize) -> Vec<Row> {
         .filter(|title| !title.is_empty())
         .map(|title| wrapped(&[t(teumi_view::terminal_text(title)).bold()], cols, 0))
         .unwrap_or_default()
-}
-
-/// A number as a person writes it: `1,234.5`, `42`, `0.03`.
-pub fn number(value: f64) -> String {
-    let places = match value.abs() {
-        v if v == v.trunc() || v >= 1000.0 => 0,
-        v if v >= 10.0 => 1,
-        _ => 2,
-    };
-    let text = format!("{:.places$}", value.abs());
-    let (whole, part) = text.split_once('.').unwrap_or((&text, ""));
-    let mut out = String::new();
-    for (at, digit) in whole.chars().enumerate() {
-        if at > 0 && (whole.len() - at) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    let part = part.trim_end_matches('0');
-    if !part.is_empty() {
-        out.push('.');
-        out.push_str(part);
-    }
-    if value < 0.0 && out != "0" {
-        out.insert(0, '\u{2212}');
-    }
-    out
 }
 
 /// A bar of `share` (0 to 1) of `cols` columns, to an eighth of one.
@@ -96,17 +75,56 @@ fn bar(share: f64, cols: usize) -> String {
     out
 }
 
+/// The names, at most a third of the line each; more, up to half of it, when
+/// names that are cut would read the same. The end tells such names apart
+/// (`crates/teumi-core/src/a.rs`, `.../b.rs`), so the cut is before it.
 fn labels(points: &[&GenPoint], cols: usize) -> (Vec<String>, usize) {
-    let most = (cols / 3).max(6);
-    let names: Vec<String> =
-        points.iter().map(|p| clip_text(&teumi_view::terminal_text(&p.label), most)).collect();
+    let full: Vec<String> =
+        points.iter().map(|p| teumi_view::terminal_text(&p.label).replace('\n', " ")).collect();
+    let cut = |most: usize, clip: fn(&str, usize) -> String| -> Vec<String> {
+        full.iter().map(|name| clip(name, most)).collect()
+    };
+    let apart = |names: &[String]| {
+        let shown: std::collections::HashSet<&String> = names.iter().collect();
+        shown.len() == full.iter().collect::<std::collections::HashSet<_>>().len()
+    };
+    let mut names = cut((cols / 3).max(6), clip_text);
+    if !apart(&names) {
+        names = cut((cols / 2).max(6), clip_middle);
+    }
     let wide = names.iter().map(|name| width(name)).max().unwrap_or(0);
     (names, wide)
 }
 
-fn bars(points: &[&GenPoint], cols: usize) -> Vec<Row> {
+/// `text` in at most `most` columns, with its start and its end.
+fn clip_middle(text: &str, most: usize) -> String {
+    if width(text) <= most {
+        return text.to_string();
+    }
+    let tail = most.saturating_sub(1) * 2 / 3;
+    let mut from = text.len();
+    for (at, _) in text.char_indices().rev() {
+        if width(&text[at..]) > tail {
+            break;
+        }
+        from = at;
+    }
+    let end = &text[from..];
+    // The head brings the dots along.
+    format!("{}{end}", clip_text(text, most - width(end)))
+}
+
+/// `parts`: what each is of the whole, in percent.
+fn bars(points: &[&GenPoint], cols: usize, parts: Option<&[f64]>) -> Vec<Row> {
     let (names, wide) = labels(points, cols);
-    let values: Vec<String> = points.iter().map(|p| number(p.value)).collect();
+    let values: Vec<String> = points
+        .iter()
+        .enumerate()
+        .map(|(at, p)| match parts {
+            Some(parts) => format!("{:.0}%  {}", parts[at], number(p.value)),
+            None => number(p.value),
+        })
+        .collect();
     let digits = values.iter().map(|v| width(v)).max().unwrap_or(0);
     let most = points.iter().map(|p| p.value.abs()).fold(0.0, f64::max);
     let room = cols.saturating_sub(wide + digits + 3).max(4);
@@ -126,56 +144,34 @@ fn bars(points: &[&GenPoint], cols: usize) -> Vec<Row> {
         .collect()
 }
 
-fn shares(points: &[&GenPoint], cols: usize) -> Vec<Row> {
-    let total: f64 = points.iter().map(|p| p.value).sum();
-    if total <= 0.0 {
-        return bars(points, cols);
-    }
-    let ink = |at: usize| PARTS[at.min(PARTS.len() - 1)];
+fn shares(points: &[&GenPoint], parts: &[f64], cols: usize) -> Vec<Row> {
     // Every part gets its share of the bar, the last one what is left.
     let mut strip: Vec<Run> = Vec::new();
     let (mut sum, mut drawn) = (0.0, 0);
-    for (at, point) in points.iter().enumerate() {
-        sum += point.value;
-        let to = (sum / total * cols as f64).round() as usize;
-        strip.push(t("\u{2588}".repeat(to.saturating_sub(drawn))).ink(ink(at)));
+    for (part, ink) in parts.iter().zip(PARTS) {
+        sum += part;
+        let to = (sum / 100.0 * cols as f64).round() as usize;
+        strip.push(t("\u{2588}".repeat(to.saturating_sub(drawn))).ink(ink));
         drawn = drawn.max(to);
     }
     let (names, wide) = labels(points, cols);
     let mut out = vec![row(strip), gap()];
-    out.extend(names.into_iter().zip(points).enumerate().map(|(at, (name, point))| {
-        row([
-            t("\u{25a0} ").ink(ink(at)),
-            t(format!("{name}{}", " ".repeat(wide - width(&name)))),
-            t(format!("  {:>3.0}%", point.value / total * 100.0)),
-            t(format!("  {}", number(point.value))).muted(),
-        ])
-    }));
+    out.extend(names.into_iter().zip(points).zip(parts.iter().zip(PARTS)).map(
+        |((name, point), (part, ink))| {
+            row([
+                t("\u{25a0} ").ink(ink),
+                t(format!("{name}{}", " ".repeat(wide - width(&name)))),
+                t(format!("  {part:>3.0}%")),
+                t(format!("  {}", number(point.value))).muted(),
+            ])
+        },
+    ));
     out
-}
-
-/// Ends for a scale that holds `low` to `high`, round like its middle.
-fn scale(low: f64, high: f64) -> (f64, f64) {
-    let least = ((high - low) / 2.0).max(high.abs().max(1.0) * 1e-6);
-    let mut unit = 10f64.powf(least.log10().floor());
-    loop {
-        for step in [1.0, 2.0, 2.5, 5.0].map(|n| n * unit) {
-            let from = (low / step).floor() * step;
-            if from + 2.0 * step >= high - step * 1e-9 {
-                return (from, from + 2.0 * step);
-            }
-        }
-        unit *= 10.0;
-    }
 }
 
 fn line(points: &[&GenPoint], cols: usize) -> Vec<Row> {
     let values: Vec<f64> = points.iter().map(|p| p.value).collect();
-    let high = values.iter().copied().fold(f64::MIN, f64::max);
-    let low = values.iter().copied().fold(f64::MAX, f64::min);
-    // From zero, unless the values are far from it.
-    let low = if low > 0.0 && low < high * 0.6 { 0.0 } else { low };
-    let (low, high) = scale(low, high);
+    let (low, high) = scale(&values);
     let span = high - low;
     let marks = [number(high), number(low + span / 2.0), number(low)];
     let gutter = marks.iter().map(|m| width(m)).max().unwrap_or(0);
@@ -263,18 +259,26 @@ fn table(columns: &[String], cells: &[Vec<String>], cols: usize) -> Vec<Row> {
             cells.iter().map(|c| c.replace('|', "\u{2502}").replace('\n', " ")).collect();
         format!("| {} |\n", cells.join(" | "))
     };
-    let mut text = line(columns);
-    text.push_str(&format!("|{}\n", "---|".repeat(columns.len().max(1))));
-    for row in cells {
-        let mut row = row.clone();
-        row.resize(columns.len(), String::new());
-        text.push_str(&line(&row));
+    // A row may hold more cells than there are names: they show, too.
+    let wide = cells.iter().map(Vec::len).max().unwrap_or(0).max(columns.len());
+    let full = |row: &[String]| {
+        let mut row = row.to_vec();
+        row.resize(wide, String::new());
+        line(&row)
+    };
+    if wide == 0 {
+        return vec![row([t("An empty table").muted()])];
     }
-    super::rich::rows(&text, cols, None)
-}
-
-fn label(field: &GenField) -> String {
-    field.label.clone().unwrap_or_else(|| field.name.clone())
+    let mut text = full(columns);
+    text.push_str(&format!("|{}\n", "---|".repeat(wide)));
+    for row in cells {
+        text.push_str(&full(row));
+    }
+    let mut out = super::rich::rows(&text, cols, None);
+    if cells.is_empty() {
+        out.push(row([t("No rows").muted()]));
+    }
+    out
 }
 
 fn form_field(field: &GenField) -> Vec<Run> {
@@ -343,28 +347,35 @@ mod tests {
     }
 
     #[test]
-    fn a_scale_has_round_ends_and_a_round_middle() {
-        assert_eq!(scale(0.0, 9.3), (0.0, 10.0));
-        assert_eq!(scale(0.0, 40.0), (0.0, 40.0));
-        assert_eq!(scale(95.0, 100.0), (95.0, 100.0));
-        for (low, high) in [(7.0, 7.0), (0.0, 0.0), (-3.0, 12.0), (0.001, 0.0042), (1e9, 3e9)] {
-            let (from, to) = scale(low, high);
-            assert!(from <= low && to >= high && to > from, "{low}..{high}: {from}..{to}");
-        }
+    fn many_parts_are_bars_and_long_names_keep_what_tells_them_apart() {
+        let parts: Vec<(String, f64)> = (0..9).map(|n| (format!("part {n}"), 10.0)).collect();
+        let parts: Vec<(&str, f64)> = parts.iter().map(|(name, v)| (name.as_str(), *v)).collect();
+        let out = chart(ChartKind::Pie, &parts);
+        assert_eq!(out.len(), 10, "{out:?}");
+        assert!(out[9].contains("part 8") && out[9].ends_with("11%  10"), "{out:?}");
+        let out = chart(
+            ChartKind::Bar,
+            &[("crates/teumi-core/src/one.rs", 2.0), ("crates/teumi-core/src/two.rs", 1.0)],
+        );
+        assert!(out[1].contains("one.rs") && out[2].contains("two.rs"), "{out:?}");
+        assert!(out.iter().all(|line| width(line) <= 30), "{out:?}");
     }
 
     #[test]
-    fn numbers_read_as_people_write_them() {
-        for (value, text) in [
-            (1234567.0, "1,234,567"),
-            (42.0, "42"),
-            (0.034, "0.03"),
-            (12.34, "12.3"),
-            (-5.5, "\u{2212}5.5"),
-            (999.0, "999"),
-        ] {
-            assert_eq!(number(value), text);
-        }
+    fn a_table_drops_no_cell_and_says_when_it_is_empty() {
+        let table = |columns: &[&str], cells: &[&[&str]]| -> Vec<String> {
+            let own = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect();
+            let rows = cells.iter().map(|row| own(row)).collect();
+            super::rows(&GenUi::Table { title: None, columns: own(columns), rows }, 40)
+                .iter()
+                .map(Row::text)
+                .collect()
+        };
+        let out = table(&["a"], &[&["1", "2"]]);
+        assert!(out[2].contains('1') && out[2].contains('2'), "{out:?}");
+        assert!(table(&[], &[&["x"]]).iter().any(|line| line.contains('x')));
+        assert_eq!(table(&["a", "b"], &[]).last().map(String::as_str), Some("No rows"));
+        assert_eq!(table(&[], &[]), ["An empty table"]);
     }
 
     #[test]

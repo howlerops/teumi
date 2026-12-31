@@ -39,6 +39,8 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/playwright" playwright@1.63.0
           "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium
           echo "NODE_PATH=$RUNNER_TEMP/playwright/node_modules" >> "$GITHUB_ENV"
+      - run: node web-test.js
+        continue-on-error: true
       - run: SHOTS=40,41,42,43 node shots.mjs "$RUNNER_TEMP/shots"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
