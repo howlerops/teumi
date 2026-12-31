@@ -352,7 +352,7 @@ session; put the keys in this file to keep them.
 | `threshold_frac` | float | `0.8` | Compact when the estimated context exceeds this fraction of the input window. Must be greater than 0 and less than 1. |
 | `min_interval_turns` | integer | `4` | Minimum number of turns between two automatic compactions. |
 | `tail_messages` | integer | `6` | Number of most recent messages kept verbatim after compaction. |
-| `summary_max_bytes` | integer | `8192` | Size limit for the summary text. What you wrote yourself is kept word for word beside it, up to 24,000 bytes, the newest messages first. |
+| `summary_max_bytes` | integer | `8192` | Size limit for the summary text. What you wrote yourself is kept word for word beside it, up to 24,000 bytes, the newest messages first. After a `/compact`, a message over 4,000 bytes that came before it keeps its first and last 1,000 bytes, and stands whole in `<session>.texts/` beside the session's log. |
 | `bitmap_compaction` | bool | `true` | When `false`, keeps the summary text only and drops the bitmap attachment. |
 
 ## [cache]

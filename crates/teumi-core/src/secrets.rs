@@ -334,6 +334,23 @@ impl SessionStore for CleanStore {
         self.inner.create_session_as(id, title).await
     }
 
+    fn keep_texts(
+        &self,
+        id: SessionId,
+        texts: &[(String, String)],
+    ) -> Result<Option<std::path::PathBuf>> {
+        let clean = |text: &String| {
+            self.secrets
+                .clean_text(text)
+                .unwrap_or_else(|| text.clone())
+        };
+        let texts: Vec<(String, String)> = texts
+            .iter()
+            .map(|(name, text)| (name.clone(), clean(text)))
+            .collect();
+        self.inner.keep_texts(id, &texts)
+    }
+
     async fn append(&self, id: SessionId, event: &SessionEvent) -> Result<()> {
         let clean = self.secrets.clean_event(event);
         self.inner.append(id, clean.as_ref().unwrap_or(event)).await

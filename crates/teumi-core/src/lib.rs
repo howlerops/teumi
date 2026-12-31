@@ -627,6 +627,16 @@ pub trait SessionStore: Send + Sync {
         let _ = (id, messages);
         Ok(())
     }
+    /// Keeps `texts` (file name, content) in a folder beside the session, for
+    /// the model to read, and says where. Default: not kept.
+    fn keep_texts(
+        &self,
+        id: SessionId,
+        texts: &[(String, String)],
+    ) -> Result<Option<std::path::PathBuf>> {
+        let _ = (id, texts);
+        Ok(None)
+    }
     /// Number of parsed events in a session, cheaply. Default: a full
     /// `load` (correct everywhere). Stores with an on-disk log override
     /// this when callers ask repeatedly — the engine's checkpoint path

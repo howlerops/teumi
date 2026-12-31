@@ -234,6 +234,14 @@ impl SessionStore for BroadcastingStore {
         self.inner.saved_waiting(id)
     }
 
+    fn keep_texts(
+        &self,
+        id: SessionId,
+        texts: &[(String, String)],
+    ) -> teumi_core::Result<Option<std::path::PathBuf>> {
+        self.inner.keep_texts(id, texts)
+    }
+
     fn save_waiting(&self, id: SessionId, messages: &[String]) -> teumi_core::Result<()> {
         self.inner.save_waiting(id, messages)
     }
@@ -375,6 +383,14 @@ impl SessionStore for PinnedCreateStore {
 
     fn saved_waiting(&self, id: SessionId) -> Vec<String> {
         self.inner.saved_waiting(id)
+    }
+
+    fn keep_texts(
+        &self,
+        id: SessionId,
+        texts: &[(String, String)],
+    ) -> teumi_core::Result<Option<std::path::PathBuf>> {
+        self.inner.keep_texts(id, texts)
     }
 
     fn save_waiting(&self, id: SessionId, messages: &[String]) -> teumi_core::Result<()> {

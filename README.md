@@ -722,7 +722,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | Command | What it does |
   |---|---|
   | `/model opus`, Alt+P or F3 | switch this session's model by any part of its name; the picker opens when several match (Shift+S there saves a default) |
-  | `/compact [focus]` | compact now; the focus says what the summary keeps in detail |
+  | `/compact [focus]` | compact now; the focus says what the summary keeps in detail. A message of yours over 4,000 bytes, such as a pasted log, keeps its first and last 1,000; the agent can read the rest in a file |
   | `/retry` | go on with the last turn after it failed or was interrupted. In the terminal, Enter in an empty message box does the same after a turn that did not finish, unless you stopped it |
   | `/copy`, `/copy code` | the last answer, or its last code block, to the clipboard (over SSH through the terminal) |
   | `/export [file]` | save the session as Markdown; also `teumi sessions export <id>` |

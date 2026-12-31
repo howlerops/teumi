@@ -99,7 +99,9 @@ impl SessionEvent {
     pub fn is_log_only(&self) -> bool {
         matches!(
             self,
-            SessionEvent::ToolStarted { .. } | SessionEvent::CommandStarted { .. }
+            SessionEvent::ToolStarted { .. }
+                | SessionEvent::CommandStarted { .. }
+                | SessionEvent::LongMessagesCut { .. }
         )
     }
 
@@ -590,6 +592,14 @@ pub enum SessionEvent {
     /// fold it as one transcript note.
     OutputDropped {
         call_ids: Vec<String>,
+    },
+    /// The user had the chat summed up (`/compact`, additive): long messages
+    /// of theirs before this, mostly pasted, are cut in the middle in what
+    /// the model reads. `folder` has each of them whole, when they could be
+    /// kept. The log and the clients keep them as they are.
+    LongMessagesCut {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        folder: Option<String>,
     },
     /// What a finished run changed on disk, taken together (additive): each
     /// file it touched as the run found it against what it holds at the end.

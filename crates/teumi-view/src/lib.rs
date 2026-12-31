@@ -1445,7 +1445,9 @@ impl ReplayFolder {
                 });
             }
             // For whoever continues the log, not for whoever reads it.
-            SessionEvent::ToolStarted { .. } | SessionEvent::CommandStarted { .. } => {}
+            SessionEvent::ToolStarted { .. }
+            | SessionEvent::CommandStarted { .. }
+            | SessionEvent::LongMessagesCut { .. } => {}
             SessionEvent::Steered {} => {
                 self.flush_tools();
                 self.entries.push(TranscriptEntry::Steered);
