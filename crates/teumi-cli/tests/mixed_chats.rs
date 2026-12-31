@@ -49,7 +49,7 @@ enum Step {
     Edit,
     /// A file written whole.
     Rewrite,
-    /// The user changes that file in an editor.
+    /// The user changes that file in an editor, and `AGENTS.md`.
     ByHand,
     /// The connection breaks in the middle of an answer.
     Break,
@@ -101,6 +101,11 @@ struct Chat {
     before: Option<Value>,
     /// `/compact` or `/rewind` came since: the conversation may be another.
     rebuilt: bool,
+    /// The system prompt lacks what the user wrote into `AGENTS.md`.
+    untold: bool,
+    /// The server started, or the chat was summed up, before these requests:
+    /// the first one from there on may tell what `AGENTS.md` holds by now.
+    reads_from: Vec<usize>,
     /// Words of commands that ran to their end, and of those cut off.
     ran: Vec<String>,
     cut: Vec<String>,
@@ -150,6 +155,8 @@ impl Chat {
             looked: 0,
             before: None,
             rebuilt: false,
+            untold: false,
+            reads_from: vec![0],
             ran: Vec::new(),
             cut: Vec::new(),
             notes: String::new(),
@@ -222,6 +229,7 @@ impl Chat {
             !state.model.is_empty() && last.iter().all(|text| on_screen(&state, text))
         });
         (self.server, self.app) = (server, app);
+        self.reads_from.push(self.rig.asked.lock().unwrap().len());
         // A new server asks for a read before it lets a file be written whole.
         self.notes.clear();
     }
@@ -256,6 +264,8 @@ impl Chat {
                 let line = format!("by hand {}\n", self.by_hand.len());
                 let now = self.rig.holds("notes.txt").unwrap();
                 self.rig.put("notes.txt", &(now + &line));
+                self.rig.put("AGENTS.md", &format!("Mind {line}"));
+                self.untold = true;
                 self.by_hand.push(line);
             }
             Break => {
@@ -290,6 +300,7 @@ impl Chat {
                 self.app.compact("").unwrap();
                 wait_for("the summary", || self.app.state().note_seq > notes);
                 self.rebuilt = true;
+                self.reads_from.push(self.rig.asked.lock().unwrap().len());
             }
             Rewind => self.rewind(dice),
             Die => self.die(),
@@ -354,19 +365,25 @@ impl Chat {
 
     fn check(&mut self) {
         let asked = self.rig.asked.lock().unwrap().clone();
-        for request in &asked[self.looked..] {
+        for (at, request) in asked.iter().enumerate().skip(self.looked) {
             // A title or a summary is asked for beside the conversation.
             if asks_for_summary(request) || request["tools"].as_array().is_none_or(Vec::is_empty) {
                 continue;
             }
             complete(request);
+            let starts = self.reads_from.len();
+            self.reads_from.retain(|from| *from > at);
+            let reads = self.reads_from.len() < starts;
             if let Some(before) = &self.before {
                 let of = |r: &Value| r["messages"].as_array().unwrap().clone();
                 let (old, new) = (of(before), of(request));
                 assert_eq!(before["tools"], request["tools"], "other tools");
-                assert_eq!(old[0], new[0], "another system prompt");
+                if old[0] != new[0] {
+                    assert!(self.untold && reads, "another system prompt");
+                    self.untold = false;
+                }
                 if !self.rebuilt {
-                    for (n, (old, new)) in old.iter().zip(&new).enumerate() {
+                    for (n, (old, new)) in old.iter().zip(&new).enumerate().skip(1) {
                         assert_eq!(old, new, "message {n} was sent as another one before");
                     }
                     assert!(old.len() <= new.len(), "messages are gone");
