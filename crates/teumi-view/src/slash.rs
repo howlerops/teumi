@@ -268,7 +268,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "handoff",
         usage: "/handoff [focus]",
-        about: "go on in a fresh session that starts from a summary of this one",
+        about: "go on in a fresh session that starts from a summary of this one; its loop or schedule goes along",
         aliases: &[],
         scope: Scope::Session,
     },

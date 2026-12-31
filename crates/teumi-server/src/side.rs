@@ -55,7 +55,8 @@ pub async fn recap(state: &Arc<ServerState>, id: SessionId) -> Result<Payload, S
 
 /// Make a fresh session that starts from a summary of this one, on the same
 /// model, effort and style, and in the stricter approval mode when the session
-/// was put in one. A `guest` (somebody not at this machine) gets one that asks.
+/// was put in one. Its loop or schedule goes along. A `guest` (somebody not at
+/// this machine) gets one that asks.
 pub async fn handoff(
     state: &Arc<ServerState>,
     id: SessionId,
@@ -123,9 +124,21 @@ pub async fn handoff(
     if guest {
         handle.hold_for_guest();
     }
+    let old = quoted(&old);
+    let mut text = format!("fresh session, with a summary of `{old}`");
+    // Last: whatever fails before leaves it running where it was.
+    match crate::wake::move_to(state, id, fresh, crate::wake::system_clock()) {
+        Ok(None) => {}
+        Ok(Some(wire)) if wire.rounds > 0 => text.push_str("; the loop goes on here"),
+        Ok(Some(_)) => text.push_str("; what was scheduled runs here"),
+        Err(error) => {
+            tracing::warn!(session = %fresh, %error, "a handoff leaves the wake behind");
+            text.push_str(&format!("; what was scheduled stays in `{old}`"));
+        }
+    }
     Ok(Payload::HandoffReady {
         session_id: fresh,
-        text: format!("fresh session, with a summary of `{}`", quoted(&old)),
+        text,
     })
 }
 

@@ -722,6 +722,11 @@ await scenario('P5', 'web push: a serve approval request reaches the subscribed 
     await l5.connect();
     const sid5 = await l5.newSession('e2e push');
     await l5.rc(sid5, pushB.ws); // the tunnel carries the Notify frames to the bridge
+    // The serve registers beside the tunnel; a push before that has no title.
+    await soft(s, waitUntil(async () => {
+      const r = await api(pushB.base, cookie5, 'GET', '/api/sessions');
+      return r.status === 200 && JSON.stringify(r.json).includes(sid5);
+    }, 40000, 'session in GET /api/sessions'), 'session never listed');
     const from = l5.frames.length;
     await l5.run('e2e push task', sid5);
     const req = await soft(s, l5.waitApproval(sid5, 60000,
