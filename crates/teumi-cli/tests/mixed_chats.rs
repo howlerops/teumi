@@ -330,6 +330,9 @@ impl Chat {
     /// the user has changed the file since, that must not go through, and it
     /// does so again from what the file holds now.
     fn rewrite(&mut self) {
+        if self.notes.is_empty() {
+            self.change_unread();
+        }
         let line = format!("by the model {}\n", self.n);
         let now = self.rig.holds("notes.txt").unwrap();
         let from = |seen: &str| calls(&[write("notes.txt", &format!("{seen}{line}"))]);
@@ -348,6 +351,27 @@ impl Chat {
         self.answered();
         self.notes = now + &line;
         assert_eq!(self.rig.holds("notes.txt").unwrap(), self.notes);
+    }
+
+    /// The model has seen `notes.txt` in a shell only, the user adds a line,
+    /// and the model changes another one. It has not seen the user's by that,
+    /// so it may not write the file whole.
+    fn change_unread(&mut self) {
+        let saw = self.rig.holds("notes.txt").unwrap();
+        self.send(|_| vec![command("head -n 99 notes.txt | cat"), answer("I see.")]);
+        self.answered();
+        let line = format!("by hand {}\n", self.by_hand.len());
+        self.rig.put("notes.txt", &format!("{saw}{line}"));
+        self.by_hand.push(line);
+        let args = json!({"path": "notes.txt", "old_string": "start", "new_string": "start."});
+        self.send(|_| vec![calls(&[("edit", args)]), answer("Changed.")]);
+        self.answered();
+        let now = self.rig.holds("notes.txt").unwrap();
+        assert!(now.starts_with("start."), "{now}");
+        self.send(|_| vec![calls(&[write("notes.txt", &saw)]), answer("I look again.")]);
+        self.answered();
+        let holds = self.rig.holds("notes.txt").unwrap();
+        assert_eq!(holds, now, "written over what the user wrote");
     }
 
     /// Back to before one of the last messages; the files stay.

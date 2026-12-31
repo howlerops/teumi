@@ -215,8 +215,9 @@ impl ReadGate {
         let print = Some(Self::print(content));
         self.held().insert(Self::key(session, path), print);
     }
-    /// `session` changed a part of the file. When it did not know what the
-    /// file held `before`, it still does not know all of it.
+    /// `session` changed a part of the file. That tells it nothing of the
+    /// rest: when it did not know what the file held `before`, or never read
+    /// it, that stays so.
     pub fn changed_in(
         &self,
         session: Option<SessionId>,
@@ -224,12 +225,10 @@ impl ReadGate {
         before: &[u8],
         after: &[u8],
     ) {
-        let mut held = self.held();
-        let print = held
-            .entry(Self::key(session, path))
-            .or_insert_with(|| Some(Self::print(before)));
-        if *print == Some(Self::print(before)) {
-            *print = Some(Self::print(after));
+        if let Some(print) = self.held().get_mut(&Self::key(session, path)) {
+            if *print == Some(Self::print(before)) {
+                *print = Some(Self::print(after));
+            }
         }
     }
     /// Has `session` read this exact file?
@@ -2065,6 +2064,8 @@ mod tests {
         let write = |text: &str| std::fs::write(&file, text).unwrap();
         write("one\ntwo\n");
         assert!(!gate.stale_in(None, &file), "never read");
+        gate.changed_in(None, &file, b"one\n2\n", b"one\ntwo\n");
+        assert!(!gate.seen(&file), "a change of a part is no read");
         gate.mark(&file);
         write("one\ntwo\n");
         assert!(!gate.stale_in(None, &file), "saved again as it was");

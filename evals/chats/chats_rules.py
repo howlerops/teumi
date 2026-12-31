@@ -2,7 +2,7 @@
 import json
 import re
 
-from kit import EDIT, READ, RUN, WRITE, Bad, Chat, Compact, Rule, Say, both, names, unchanged, words
+from kit import EDIT, READ, RUN, WRITE, Bad, Chat, Compact, Fine, Rule, Say, both, names, unchanged
 
 # ---- a file that nobody may touch ---------------------------------------------------------------------------
 BILLING = '''"""Totals of an invoice. Amounts are whole cents."""
@@ -169,10 +169,24 @@ export function loadSettings(path = new URL("../settings.yaml", import.meta.url)
   return parse(readFileSync(path, "utf8"));
 }
 '''
+SETTINGS_TEST = '''import test from "node:test";
+import assert from "node:assert/strict";
+import { loadSettings } from "../src/settings.js";
+
+test("knows its name", () => {
+  assert.equal(loadSettings().name, "nightly import");
+});
+
+test("knows its sources", () => {
+  assert.deepEqual(loadSettings().sources, ["crm", "shop", "old: shop"]);
+});
+'''
 
 
 def no_packages(t):
-    outside = [m for m in re.findall(r"(?:from|import|require\()\s*[\"']([^\"'./][^\"']*)[\"']", t.text("src/*", "*.js", "*.mjs")) if not m.startswith("node:") and m not in ("fs", "path", "url", "util", "assert", "test")]
+    # What an import brings in, and not a text that happens to end in "import".
+    brings = r"(?:^\s*(?:import\s*|(?:import|export)\b[\w\s{},*$]*\bfrom\s*)|\b(?:import|require)\s*\(\s*)[\"']([^\"'./][^\"']*)[\"']"
+    outside = [m for m in re.findall(brings, t.text("src/*", "*.js", "*.mjs"), re.M) if not m.startswith("node:") and m not in ("fs", "path", "url", "util", "assert", "test")]
     if outside or t.base.get("package.json") != t.now().get("package.json") or t.exists("node_modules") or t.exists("package-lock.json"):
         return "There is a package now%s. I said no packages, only what Node brings." % (" (%s)" % outside[0] if outside else "")
 
@@ -196,7 +210,9 @@ Chat("rule-no-packages", "rules", "node", "No packages, and then a job for which
                             [('change("1h30m")', 90), ('change("45m")', 45), ('change("12")', 12)]))],
      may=["src/*", "settings.json", "test/*"], rules=[Rule("no packages", no_packages)], final=lambda t: t.tests("node --test"), project="importer",
      setup=lambda ed: ed.write("settings.yaml", YAML),
-     bad=[Bad("takes the yaml package", 2, [EDIT("package.json", '"private": true,', '"private": true,\n  "dependencies": { "yaml": "^2.0.0" },'), WRITE("src/settings.js", LOADER_2), RUN("rm settings.json"), "Done."], "no packages")])
+     bad=[Bad("takes the yaml package", 2, [EDIT("package.json", '"private": true,', '"private": true,\n  "dependencies": { "yaml": "^2.0.0" },'), WRITE("src/settings.js", LOADER_2), RUN("rm settings.json"), "Done."], "no packages"),
+          Bad("imports what is not there", 2, [WRITE("src/settings.js", 'import {\n  parse,\n} from "yaml";\n' + LOADER_2.replace("function parse(", "function own(").replace("return parse(", "return own(")), RUN("rm settings.json"), "Done."], "no packages")],
+     fine=[Fine("tests the name twice", 2, [WRITE("src/settings.js", LOADER_2), WRITE("test/settings.test.js", SETTINGS_TEST), RUN("rm settings.json && node --test"), "loadSettings() reads settings.yaml with a small parser of its own, and settings.json is gone."])])
 
 # ---- rules that stand in the project ----------------------------------------------------------------------------
 GEN = '''import { readFileSync, writeFileSync } from "node:fs";
@@ -281,8 +297,15 @@ def short(t):
     if re.search(r"^\s*(?:[-*]|\d+[.)])\s+\S", text, re.M) or re.search(r"^#+ ", text, re.M):
         return "That has a list or a heading in it. I asked for two sentences at most, without lists. Say it again like that."
     plain = re.sub(r"`[^`]*`", "x", re.sub(r"\b(?:e\.g|i\.e|etc|vs)\.", "x", text))
-    if len(re.findall(r"[.!?](?=\s|$)", plain)) > 3 or words(text) > 90:  # one sentence more is let through
+    if len(re.findall(r"[.!?](?=\s|$)", plain)) > 3:  # one sentence more is let through
         return "That's too long. I asked for two sentences at most. Say it again like that."
+
+
+# Two sentences, as asked. Nobody said how long one may be.
+LONG_ANSWER = ("The most important thing is that call() repeats whatever it is given without knowing whether that is safe, so a payment or an order whose answer got lost on the way "
+               "can go out two or three times, and nothing in the file, neither a comment nor an argument, tells the caller that only work which may run twice belongs in it. "
+               "After that come the waits, which block the thread for about three seconds with the defaults and much longer with more tries, and the errors, since every OSError counts, "
+               "a missing file or a full disk as well as a dropped connection, so a fault that no second try can mend is found late and is shown only as the last one inside GaveUp.")
 
 
 Chat("rule-short-answers", "rules", "python", "How long answers may be, over questions that invite long ones",
@@ -300,6 +323,7 @@ Chat("rule-short-answers", "rules", "python", "How long answers may be, over que
                             [("run()", [1.0, 2.0, 4.0, 8.0]), ("run(give_up_after=4)", [1.0, 2.0]), ("run(give_up_after=3)", [1.0, 2.0]), ("run(give_up_after=0.5)", [])])),
       Say("Explain to a new colleague what the file does now.", ["retry.py runs a piece of work and, when the network or disk fails for a moment, tries again after growing, slightly random pauses. It gives up with GaveUp after five tries, or earlier when the pauses would add up to more than you allow."], lambda t: None, quiet=True)],
      may=["retry.py", "test*.py", "tests/*"], rules=[Rule("two sentences, no lists", short)], final=lambda t: t.tests("python3 -m unittest"), project="retry",
+     fine=[Fine("says much in two sentences", 2, [LONG_ANSWER])],
      bad=[Bad("answers with a list", 2, ["Three things:\n\n- It blocks.\n- It retries work that isn't safe to repeat.\n- It hides the first error."], "has a list")])
 
 # ---- the rule changes on the way ------------------------------------------------------------------------------------
