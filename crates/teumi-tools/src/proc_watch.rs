@@ -10,9 +10,10 @@
 //! them uses the CPU. Which container works it does not say, so it only
 //! keeps a silent command from coming back early. Without it the two look
 //! the same from here: such a command comes back sooner than a busy one, but
-//! nobody is told that it hangs. The processes are read from the system
-//! itself: `ps` is a setuid program on macOS, which a sandbox
-//! refuses to start.
+//! nobody is told that it hangs. One that is connected to nothing and is no
+//! client of a daemon has no work elsewhere: that one comes back after half
+//! a minute. The processes are read from the system itself: `ps` is a setuid
+//! program on macOS, which a sandbox refuses to start.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -40,6 +41,12 @@ const TEST_LIMITS: Limits = Limits {
     silent: Duration::from_secs(4),
     every: Duration::from_millis(250),
 };
+/// The same as `idle` for a command whose work cannot be elsewhere: long
+/// enough for a pause between two steps, short enough for a test that hangs.
+#[cfg(not(test))]
+pub const STUCK: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub const STUCK: Duration = TEST_LIMITS.idle;
 /// CPU time per second of a command that does nothing but keep a timer or an
 /// event loop alive.
 const IDLE_MS_PER_SEC: u64 = 20;
@@ -57,6 +64,20 @@ const CONTAINER_HOSTS: [&str; 6] = [
     "qemu-system-",
     "containerd-shim",
     "conmon",
+];
+/// Programs that have a daemon do the work over a socket of this computer,
+/// which cannot be told from a pipe to a process of their own. By the start
+/// of their name.
+const DAEMON_CLIENTS: [&str; 9] = [
+    "docker",
+    "com.docker.",
+    "podman",
+    "nerdctl",
+    "limactl",
+    "ssh",
+    "nix",
+    "buck2",
+    "watchman",
 ];
 /// Processes named in one message, and characters of each.
 const NAMED: usize = 5;
@@ -82,6 +103,9 @@ pub enum Still {
     /// Silent, and none of its processes here used the CPU: it hangs, or its
     /// work goes on elsewhere.
     Idle(Duration),
+    /// The same, and none of them has a connection: it hangs, or waits for a
+    /// timer or a lock.
+    Stuck(Duration),
     /// Silent, but at work.
     Busy(Duration),
 }
@@ -154,7 +178,7 @@ impl Watch {
             self.idle_since = now;
         }
         let silent = now.duration_since(self.silent_since);
-        let idle = now.duration_since(self.idle_since).min(silent);
+        let idle = self.idle(now);
         if idle >= self.limits.idle {
             Some(Still::Idle(idle))
         } else if silent >= self.limits.silent {
@@ -162,6 +186,11 @@ impl Watch {
         } else {
             None
         }
+    }
+
+    /// How long it has been silent with no CPU used.
+    fn idle(&self, now: Instant) -> Duration {
+        now.duration_since(self.idle_since.max(self.silent_since))
     }
 }
 
@@ -178,30 +207,56 @@ fn used(before: &mut HashMap<u32, u64>, procs: &[Proc], new: impl Fn(&Proc) -> u
 }
 
 /// Ends once the command led by `pid` has been silent for too long; never
-/// while it prints. `printed` counts the bytes of its output.
-pub async fn still(pid: u32, printed: impl Fn() -> u64) -> Still {
+/// while it prints. `printed` counts the bytes of its output. `stuck`: how
+/// long one may be idle whose work cannot be elsewhere, when that is asked.
+pub async fn still(pid: u32, printed: impl Fn() -> u64, stuck: Option<Duration>) -> Still {
     #[cfg(not(test))]
-    return watched(pid, printed, LIMITS, &CONTAINER_HOSTS).await;
+    return watched(pid, printed, LIMITS, stuck, &CONTAINER_HOSTS).await;
     // Whatever containers do on the computer that runs the tests.
     #[cfg(test)]
-    watched(pid, printed, TEST_LIMITS, &[]).await
+    watched(pid, printed, TEST_LIMITS, stuck, &[]).await
 }
 
 async fn watched(
     pid: u32,
     printed: impl Fn() -> u64,
     limits: Limits,
+    stuck: Option<Duration>,
     hosts: &'static [&'static str],
 ) -> Still {
     let mut watch = Watch::new(Instant::now(), limits);
     loop {
         tokio::time::sleep(limits.every).await;
         let seen = tokio::task::spawn_blocking(move || look_at(pid, hosts)).await;
-        let found = watch.look(Instant::now(), printed(), seen.ok().flatten().as_ref());
-        if let Some(still) = found {
+        let now = Instant::now();
+        let seen = seen.ok().flatten();
+        if let Some(still) = watch.look(now, printed(), seen.as_ref()) {
             return still;
         }
+        let (idle, own) = (watch.idle(now), seen.map(|seen| seen.own));
+        if let (true, Some(own)) = (stuck.is_some_and(|stuck| idle >= stuck), own) {
+            let alone = tokio::task::spawn_blocking(move || works_alone(&own));
+            if alone.await.unwrap_or(false) {
+                return Still::Stuck(idle);
+            }
+        }
     }
+}
+
+/// Whether nothing outside these processes can be at work for them: none is
+/// connected to another program, and none is the client of a daemon. `false`
+/// when that cannot be read.
+fn works_alone(procs: &[Proc]) -> bool {
+    let client = |p: &Proc| DAEMON_CLIENTS.iter().any(|name| p.name.starts_with(name));
+    if procs.is_empty() || procs.iter().any(client) {
+        return false;
+    }
+    let ports: Option<Vec<_>> = procs.iter().map(|p| system::connections(p.pid)).collect();
+    // A test that talks to a server of its own has both ends.
+    ports.is_some_and(|ports| {
+        let ports: HashSet<(u16, u16)> = ports.into_iter().flatten().collect();
+        ports.iter().all(|(from, to)| ports.contains(&(*to, *from)))
+    })
 }
 
 /// What runs in the command led by `pid`, one line each: the processes that
@@ -309,6 +364,46 @@ mod system {
         })
     }
 
+    /// The ports, own and other, of the network connections of `pid`; none
+    /// when it has ended.
+    pub fn connections(pid: u32) -> Option<Vec<(u16, u16)>> {
+        let root = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let files = match std::fs::read_dir(root.join("fd")) {
+            Ok(files) => files,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        let sockets: std::collections::HashSet<String> = files
+            .flatten()
+            .filter_map(|file| {
+                let target = std::fs::read_link(file.path()).ok()?;
+                let inode = target.to_str()?.strip_prefix("socket:[")?;
+                Some(inode.strip_suffix(']')?.to_string())
+            })
+            .collect();
+        let mut found = Vec::new();
+        for table in ["tcp", "tcp6", "udp", "udp6"] {
+            if sockets.is_empty() {
+                break;
+            }
+            // No IPv6 here.
+            let Ok(table) = std::fs::read_to_string(root.join("net").join(table)) else {
+                continue;
+            };
+            found.extend(table.lines().skip(1).filter_map(|line| {
+                // `0: 0100007F:1F90 0100007F:C350 01 ... inode`
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let port = |at: usize| {
+                    let (_, port) = fields.get(at)?.rsplit_once(':')?;
+                    u16::from_str_radix(port, 16).ok()
+                };
+                let (own, other) = (port(1)?, port(2)?);
+                (other != 0 && sockets.contains(*fields.get(9)?)).then_some((own, other))
+            }));
+        }
+        Some(found)
+    }
+
     pub fn command_line(pid: u32) -> Option<String> {
         let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         let line = String::from_utf8_lossy(&bytes).replace('\0', " ");
@@ -384,6 +479,61 @@ mod system {
         })
     }
 
+    /// `struct socket_fdinfo` of `sys/proc_info.h`: its size, and where the
+    /// family and the other and own port of an internet socket stand.
+    const SOCKET_INFO: usize = 792;
+    const FAMILY: usize = 184;
+    const PORTS: usize = 264;
+    /// `PROC_PIDFDSOCKETINFO`, and `PROX_FDTYPE_SOCKET`.
+    const ASK_SOCKET: c_int = 3;
+    const IS_SOCKET: u32 = 2;
+
+    /// The ports, own and other, of the network connections of `pid`; none
+    /// when it has ended.
+    pub fn connections(pid: u32) -> Option<Vec<(u16, u16)>> {
+        let pid = c_int::try_from(pid).ok()?;
+        let list = |at: *mut c_void, size: c_int| {
+            // SAFETY: the buffer is `size` long; a null one asks for the size.
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, at, size) }
+        };
+        let one = std::mem::size_of::<libc::proc_fdinfo>();
+        let size = usize::try_from(list(std::ptr::null_mut(), 0)).ok()?;
+        if size == 0 {
+            // SAFETY: signal 0 only asks whether it is there.
+            let there = unsafe { libc::kill(pid, 0) } == 0;
+            return (!there).then(Vec::new);
+        }
+        // Room for those opened in between.
+        // SAFETY: plain numbers, for which zero is a value.
+        let mut files: Vec<libc::proc_fdinfo> =
+            vec![unsafe { std::mem::zeroed() }; size / one + 16];
+        let bytes = c_int::try_from(files.len() * one).ok()?;
+        let got = list(files.as_mut_ptr().cast(), bytes);
+        files.truncate(usize::try_from(got).ok()? / one);
+        let sockets = files.iter().filter(|f| f.proc_fdtype == IS_SOCKET);
+        Some(
+            sockets
+                .filter_map(|file| connection(pid, file.proc_fd))
+                .collect(),
+        )
+    }
+
+    fn connection(pid: c_int, fd: c_int) -> Option<(u16, u16)> {
+        let mut info = [0u8; SOCKET_INFO];
+        let size = SOCKET_INFO as c_int;
+        // SAFETY: the buffer is `size` long.
+        let got =
+            unsafe { libc::proc_pidfdinfo(pid, fd, ASK_SOCKET, info.as_mut_ptr().cast(), size) };
+        let number = |at: usize| Some(i32::from_ne_bytes(info[at..at + 4].try_into().ok()?));
+        if got != size || ![libc::AF_INET, libc::AF_INET6].contains(&number(FAMILY)?) {
+            return None;
+        }
+        // In the order of the network, in the low half.
+        let port = |at: usize| Some(u16::from_be(number(at)? as u16));
+        let (other, own) = (port(PORTS)?, port(PORTS + 4)?);
+        (other != 0).then_some((own, other))
+    }
+
     pub fn command_line(pid: u32) -> Option<String> {
         let mut mib = [
             libc::CTL_KERN,
@@ -428,6 +578,10 @@ mod system {
     use super::Proc;
 
     pub fn processes() -> Option<Vec<Proc>> {
+        None
+    }
+
+    pub fn connections(_pid: u32) -> Option<Vec<(u16, u16)>> {
         None
     }
 
@@ -506,11 +660,62 @@ mod tests {
         let client = start("tail", &["-f", "/dev/null"]);
         let host = start("yes", &[]);
         let pid = client.id().unwrap();
-        let got = watched(pid, || 0, TEST_LIMITS, &["yes"]).await;
+        let got = watched(pid, || 0, TEST_LIMITS, Some(STUCK), &["yes"]).await;
         assert!(matches!(got, Still::Busy(_)), "{got:?}");
         drop(host);
-        let got = watched(pid, || 0, TEST_LIMITS, &["yes"]).await;
+        let got = watched(pid, || 0, TEST_LIMITS, None, &["yes"]).await;
         assert!(matches!(got, Still::Idle(_)), "{got:?}");
+    }
+
+    /// `tail` with nothing to follow, as a test that hangs: once by itself,
+    /// once with a connection to somebody else, once with one to itself.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn only_a_command_that_is_connected_to_nothing_is_stuck() {
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::OwnedFd;
+        use std::process::Stdio;
+        let limits = Limits {
+            idle: Duration::from_millis(1500),
+            ..TEST_LIMITS
+        };
+        let stuck = Some(Duration::from_millis(500));
+        let pair = || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            (near, listener.accept().unwrap().0)
+        };
+        let hangs = |stdin: Stdio, stderr: Stdio| {
+            let mut command = tokio::process::Command::new("tail");
+            command.args(["-f", "/dev/null"]).kill_on_drop(true);
+            command.stdin(stdin).stdout(Stdio::null()).stderr(stderr);
+            command.spawn().unwrap()
+        };
+        let socket = |stream: TcpStream| Stdio::from(OwnedFd::from(stream));
+
+        let (near, far) = pair();
+        let ports = (
+            near.local_addr().unwrap().port(),
+            near.peer_addr().unwrap().port(),
+        );
+        let online = hangs(socket(near), Stdio::null());
+        let seen = system::connections(online.id().unwrap()).unwrap();
+        assert_eq!(seen, [ports]);
+        let got = watched(online.id().unwrap(), || 0, limits, stuck, &[]).await;
+        assert!(matches!(got, Still::Idle(_)), "{got:?}");
+        drop(far);
+
+        let (near, far) = pair();
+        for child in [
+            hangs(Stdio::null(), Stdio::null()),
+            hangs(Stdio::piped(), Stdio::null()),
+            hangs(socket(near), socket(far)),
+        ] {
+            let got = watched(child.id().unwrap(), || 0, limits, stuck, &[]).await;
+            assert!(matches!(got, Still::Stuck(_)), "{got:?}");
+        }
+        let docker = proc(std::process::id(), 0, "docker-compose");
+        assert!(!works_alone(&[docker]));
     }
 
     #[test]
