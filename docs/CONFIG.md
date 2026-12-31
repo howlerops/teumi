@@ -302,11 +302,14 @@ total across sessions.
 
 ## [review]
 
-The end-of-run review. `review_model` and `[roles] critic` (see above) pick the
-reviewer model; this section picks what kind of review runs. Off by default.
+The review of a plan before the work, and of the change after it. `review_model` and
+`[roles] critic` (see above) pick the reviewer model; this section picks what kind of
+review runs. The one of a plan is on for tasks that are not simple, the one of a change
+is off by default.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
+| `plan` | string | `auto` | The [review of a plan](#review-of-a-plan) before anything is built from it. `"auto"`: only of a plan that is not simple. `"always"`: of each plan. `"off"`: only when you type `/review plan`. |
 | `independent` | boolean | `false` | A run that changed files ends with ONE fresh-context review by a separate agent. It gets the original task, the full diff of the run (including a pair-mode partner's edits to the working tree) and the text of the spec files the task or diff names (`SPEC.md`, `MIGRATION.md`, ...; 6 KB each, 16 KB in all) plus the doc comment at the top of each changed file. Its tools are `read`, `grep`, `glob` and a `bash` that runs only test, build and read-only commands, so it can run the tests but not change files. It runs on `review_model` (or `[roles] critic`) when set, else on the lead model. Its findings go back to the lead as one message, the lead fixes them and the run continues. While it is on, the same-context self-check at finish is skipped. The review is skipped when the run changed no files or the diff is empty, and it respects the token budget (it needs at least 8k tokens left), the turn cap and the cost cap. Its cost shows in the usage table as `review (model)`. |
 | `independent` (modes) | string | | Besides `true` and `false`, the review can be gated so it only costs tokens when it is likely to find something. `"delegated"`: only when a delegate call (the pair partner or any sub-agent) changed files; the review sees just those files' diff plus their doc comments and referenced spec files, with a smaller budget (60k tokens, 8 turns). `"spec"`: only when the task text cites a spec or contract (a `*.md` file name, or the words spec, contract, invariant) or a changed file's top doc comment states rules (must, never, ties, order, ...) or names a spec file. `"auto"`: spec, or delegated, or the diff touches more than `min_files` files. In every gated mode a change of at most `skip_max_lines` changed lines is not reviewed once a test or build command passed after it. A gate that stays closed means no review at all, even when `model` is set. |
 | `model` | string | lead model | Reviewer model. A model id (`provider::model` names the provider), or `"partner"`: in pair mode the partner's cheaper model, otherwise the lead model. Overrides the top-level `review_model`. The usage table shows `review (model)`. |
@@ -316,6 +319,49 @@ reviewer model; this section picks what kind of review runs. Off by default.
 
 Without `independent`, `review_model` keeps its older meaning: one tool-less
 call on the diff.
+
+### Review of a plan
+
+Three readers look at the plan side by side, each in a fresh context and with one
+question: does it do what was asked, does it fit the code that is there, and are its
+order and its proofs right. They can read and search, nothing else, and each names at
+most three points. What they say goes to the agent as a claim. It checks each point and
+updates the plan itself, and asks you what only you can answer.
+
+- With `/plan` this happens before you are asked to say yes, so the plan you approve,
+  the to-do list, `/handoff` and a session opened again all have the updated one.
+- Without it, it happens when the agent writes a plan of its own, before the first
+  change.
+- A plan is simple when it has at most three steps and names at most three files. That
+  is read off the plan, so it costs no call to a model.
+- Each plan is reviewed once. After your answers or your changes to it, `/review plan`
+  looks again, with a few words on what to look at if you like.
+- It costs three short runs, at most 60k tokens each (cache reads count a tenth), on
+  `review_model`, `[roles] critic` or else the lead model. The usage table shows them as
+  `review (model)`.
+
+## Goals
+
+`/goal <what is to be true>` in a chat, or `teumi --goal "<what is to be true>" "<task>"`,
+works until it is true. When the agent stops before that, it is sent on with the steps
+of its plan that are still open. When it says that the goal is met, the usual checks at
+the end of the work run first. Then a reviewer in a fresh context, with `read`, `grep`,
+`glob` and a `bash` for tests and read-only commands, looks for itself, and what it finds
+open goes back to the agent.
+
+The work ends when
+
+- the reviewer agrees. The goal is then taken off the session;
+- the agent says that only you can go on, and with what;
+- ten rounds are up (`TEUMI_GOAL_MAX_ITERATIONS`), or three in a row changed no file;
+- a limit is reached that holds for any run: turns, tokens, spend, the check for an
+  agent that is stuck, or your Esc.
+
+Except for the first, the goal stays: write what to do and the work goes on. It is kept
+with the session, so it holds after `/compact`, in a session opened again and after
+`/handoff`. A question in between ("Which files changed?") is answered without it. A
+fork and a sub-agent have none. In the plan phase it waits until the plan is approved.
+Bare `/goal` shows it, `/goal off` ends it.
 
 ## [verify]
 
@@ -926,6 +972,19 @@ clear what became of it:
   the side before, as `[{"question": "...", "answer": "..."}]`. It costs one request
   to the model.
 
+#### A goal, and the review of a plan
+
+A prompt of `/goal` and what is to be true works until it is (see [Goals](#goals)), and
+one of `/review plan` has the plan read and updated (see
+[Review of a plan](#review-of-a-plan)). `/goal` alone says which goal is set, and
+`/goal off` ends it, both without a model. Teumi's answer to `initialize` has
+`com.howlerops.teumi/goal` and `com.howlerops.teumi/reviewPlan` in
+`agentCapabilities._meta` when it knows them.
+
+A goal is one prompt, however many rounds it takes, and `session/cancel` stops it. How
+it ended is told as the last text of the answer, with the stop reason `end_turn`. The
+goal is saved with the session. The updated plan comes as any other `plan` update.
+
 #### Summing up a long conversation
 
 A prompt of `/compact`, or `/compact` and what to keep in detail, sums up the
@@ -1241,7 +1300,7 @@ here is not read by `teumi`.
 | `TEUMI_COMPRESS_OUTPUT` | `0`, `false`, `off` or `no` turns off trimming of command output; any other value turns it on. Overrides `[tools] compress_output`. |
 | `TEUMI_MAX_TOTAL_TOKENS` | Overrides `max_total_tokens`. |
 | `TEUMI_APPROVAL_TIMEOUT_SECS` | `teumi serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. In `teumi acp` only for changes to `AGENTS.md` and `CLAUDE.md`. The tool result then says "approval request timed out (no answer from the user)". |
-| `TEUMI_GOAL_MAX_ITERATIONS` | Iteration cap for `--goal` runs. Default `10`. A non-numeric value is ignored. |
+| `TEUMI_GOAL_MAX_ITERATIONS` | The most rounds a run spends on a goal (`/goal`, `--goal`). Default `10`. A non-numeric value is ignored. |
 | `TEUMI_EGRESS_FILTERED` | `1` or `true`: this machine reaches the internet only through a filter that decides by host name, such as a cloud workspace's, and names may resolve to a placeholder address. `webfetch` then does not look at the address that a name resolves to. It still refuses private and loopback addresses in a URL, `localhost`, and local names (`.internal`, `.local`, `.lan`, a name with no dot), and does not follow redirects. Off by default, and for the environment only: no config file sets it. Do not set it on a machine without such a filter. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |

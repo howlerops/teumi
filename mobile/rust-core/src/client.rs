@@ -1242,8 +1242,8 @@ impl RemoteClient {
         })
     }
 
-    /// Standing goal prepended to submitted tasks (`--goal`, `/goal`). An
-    /// empty string clears it (the server treats it as no goal).
+    /// The goal the session works toward from its next message on (`--goal`).
+    /// An empty string takes it off (`/goal off`).
     pub fn set_goal(&self, goal: impl Into<String>) -> Result<(), ClientError> {
         self.set_config(ConfigPatch {
             goal: Some(goal.into()),
@@ -2965,6 +2965,10 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
         vm.secrets = secrets.clone();
     }
     if let Some(goal) = &patch.goal {
+        // One that is met says so in the conversation; `/goal off` here.
+        if goal.is_empty() && !vm.goal.is_empty() && !vm.running {
+            vm.last_note = Some(teumi_types::goal::CLEARED.into());
+        }
         vm.goal = goal.clone();
     }
     if let Some(persona) = &patch.persona {

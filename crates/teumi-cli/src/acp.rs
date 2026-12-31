@@ -68,6 +68,7 @@ use teumi_core::instructions::ProposedWrite;
 use teumi_core::{
     ApprovalDenial, Attachment, Role, SessionEvent, SessionId, StreamDelta, ToolActivity, ToolCall,
 };
+use teumi_types::goal::GoalCommand;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -82,6 +83,10 @@ pub const INSTRUCTION_WRITE: &str = "com.howlerops.teumi/instructionWrite";
 /// In the capabilities' `_meta`: a prompt of `/compact` sums up the conversation.
 /// Without it such a prompt goes to the model as any other text.
 pub const COMPACT: &str = "com.howlerops.teumi/compact";
+/// The same: a prompt of `/goal` and what is to be true works until it is.
+pub const GOAL: &str = "com.howlerops.teumi/goal";
+/// The same: a prompt of `/review plan` has the plan read and updated.
+pub const REVIEW_PLAN: &str = "com.howlerops.teumi/reviewPlan";
 
 /// Events from the engine/UI layer that become ACP `session/update`
 /// notifications.
@@ -158,7 +163,8 @@ pub fn initialize_result() -> Value {
             // stdio is a must and has no field.
             "mcpCapabilities": {"http": true, "sse": true},
             "sessionCapabilities": {"close": {}},
-            "_meta": {INSTRUCTION_WRITE: true, STEER: true, SIDE_QUESTION: true, COMPACT: true}
+            "_meta": {INSTRUCTION_WRITE: true, STEER: true, SIDE_QUESTION: true, COMPACT: true, GOAL: true,
+                REVIEW_PLAN: true}
         },
         "authMethods": []
     })
@@ -834,7 +840,7 @@ pub fn replay_lines(events: &[SessionEvent], session_id: &str, steps: Steps) -> 
             SessionEvent::Message { message, .. } if message.role == Role::Assistant => {
                 before.clear();
                 if !message.content.is_empty() {
-                    let said = text(&message.content);
+                    let said = text(&teumi_types::goal::without_claim(&message.content));
                     lines.push(told_again(session_id, "agent_message_chunk", n, said));
                 }
                 for call in &message.tool_calls {
@@ -1338,6 +1344,23 @@ impl Server {
         if self.running.is_some() {
             return self.reply_err(id, -32000, "a prompt is already running");
         }
+        // Which goal is set, and its end, are the session's to say.
+        let store = &session.engine.store;
+        let told = match teumi_types::goal::parse_command(&task) {
+            Some(GoalCommand::Show) => Some(teumi_types::goal::shown(
+                store.saved_goal(session.id).as_deref(),
+            )),
+            Some(GoalCommand::Clear) => match store.save_goal(session.id, None) {
+                Ok(()) => Some(teumi_types::goal::CLEARED.to_string()),
+                Err(error) => return self.reply_err(id, -32000, &error.to_string()),
+            },
+            _ => None,
+        };
+        if let Some(note) = told {
+            let note = chunk_notification(&session_id, "agent_message_chunk", &note);
+            self.reply(note.to_string());
+            return self.reply(json_response(id, json!({"stopReason": "end_turn"})));
+        }
         let focus = pictures.is_empty().then(|| compact_focus(&task)).flatten();
         if focus.is_some() && !session.said {
             let note = "nothing to compact: nothing was said yet";
@@ -1580,7 +1603,10 @@ impl Server {
             // the user. ACP has no stop reason for a stuck agent or the spend
             // cap, and clients show its `max_tokens` as a failed turn.
             let stopped = match outcome {
-                Outcome::Ran(run) => teumi_view::stop_note(run.stop_label, run.turns),
+                Outcome::Ran(run) => match &run.goal {
+                    Some(end) => Some(teumi_types::goal::end_note(end)),
+                    None => teumi_view::stop_note(run.stop_label, run.turns),
+                },
                 Outcome::Compacted(_) => None,
             };
             if let Some(note) = stopped {

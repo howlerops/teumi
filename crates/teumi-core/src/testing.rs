@@ -263,6 +263,7 @@ impl SessionStore for InMemoryStore {
             forked_from: None,
             approval_mode: None,
             model_pick: None,
+            goal: None,
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -287,6 +288,17 @@ impl SessionStore for InMemoryStore {
         if let Some(record) = lock(&self.sessions).get_mut(&id) {
             record.meta.approval_mode =
                 (mode != crate::ApprovalMode::ApproveAll).then(|| mode.word().to_string());
+        }
+        Ok(())
+    }
+
+    fn saved_goal(&self, id: SessionId) -> Option<String> {
+        lock(&self.sessions).get(&id)?.meta.goal.clone()
+    }
+
+    fn save_goal(&self, id: SessionId, goal: Option<String>) -> Result<()> {
+        if let Some(record) = lock(&self.sessions).get_mut(&id) {
+            record.meta.goal = goal;
         }
         Ok(())
     }

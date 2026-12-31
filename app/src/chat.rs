@@ -280,8 +280,11 @@ pub enum UiAction {
     SetKey(SecretKey),
     /// `/plan <task>`: switch to the plan phase, then submit the task.
     Plan(String),
-    /// `/goal <text>`: the stop condition for future turns; empty clears it.
+    /// The goal the session works toward (`--goal`); empty takes it off
+    /// (`/goal off`). `/goal <text>` is sent as a message, which starts it.
     SetGoal(String),
+    /// `/goal`: say which goal is set.
+    ShowGoal,
     /// `/agent <name>`: switch persona for future turns.
     SetPersona(String),
     /// Switch the output style; `default` clears it.

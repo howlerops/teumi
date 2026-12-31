@@ -581,6 +581,7 @@ impl Engine {
             usage: report.usage,
             models_used: Vec::new(),
             stop_label: "end_turn",
+            goal: None,
         })
     }
 }

@@ -721,9 +721,8 @@ struct Cli {
     /// memory root is derived as <this dir's parent>/memory.
     #[arg(long, global = true)]
     sessions_dir: Option<PathBuf>,
-    /// Natural-language stop condition: keep the run going (same session,
-    /// iterative submissions) until the model reports the goal met or a
-    /// cap trips. Pairs with a task argument.
+    /// What is to be true at the end: the run goes on until the agent says so
+    /// and a reviewer in a fresh context agrees, or a limit is reached.
     #[arg(long, global = true)]
     goal: Option<String>,
 
@@ -1537,7 +1536,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let mcp = spawn_mcp_servers(&cfg, &working_dir).await;
-    let agent = build_agent_with(
+    let mut agent = build_agent_with(
         &cli,
         &cfg,
         interactive,
@@ -1603,57 +1602,23 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 .join(", ")
         );
     }
-    let summary = if let Some(goal) = cli.goal.clone() {
-        // Long-horizon run (Phase 14): iterate in one session until the
-        // natural-language stop condition is reported or a cap trips.
-        // Attachments are NOT plumbed through the goal loop yet — fail
-        // loudly instead of silently dropping them.
-        if !attachments.is_empty() {
-            anyhow::bail!("--attach is not supported with --goal yet — run the attachment task without --goal");
+    agent.engine.config.goal = cli.goal.clone().filter(|goal| !goal.trim().is_empty());
+    let done = match resume_session_id {
+        Some(session_id) => {
+            agent
+                .engine
+                .run_task_resuming_with_attachments(session_id, &task, attachments)
+                .await
         }
-        let max_iters = teumi_core::brand::env_var("TEUMI_GOAL_MAX_ITERATIONS")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(teumi_core::goal::DEFAULT_MAX_ITERATIONS);
-        let outcome = teumi_core::goal::run_goal_loop(
-            &agent.engine,
-            resume_session_id,
-            &task,
-            &goal,
-            max_iters,
-        )
-        .await;
-        teumi_tools::settle_background_delegates(CHILD_EXIT_GRACE).await;
-        let outcome = outcome?;
-        eprintln!(
-            "goal run: {} iteration(s) — {}",
-            outcome.iterations,
-            if outcome.goal_met {
-                "goal reported complete"
-            } else if outcome.summary.stuck() {
-                "stopped before the goal was reported (the agent is stuck)"
-            } else {
-                "stopped before the goal was reported (cap or budget)"
-            }
-        );
-        outcome.summary
-    } else {
-        let done = match resume_session_id {
-            Some(session_id) => {
-                agent
-                    .engine
-                    .run_task_resuming_with_attachments(session_id, &task, attachments)
-                    .await
-            }
-            None => {
-                agent
-                    .engine
-                    .run_task_with_attachments(&task, attachments)
-                    .await
-            }
-        };
-        teumi_tools::settle_background_delegates(CHILD_EXIT_GRACE).await;
-        done?
+        None => {
+            agent
+                .engine
+                .run_task_with_attachments(&task, attachments)
+                .await
+        }
     };
+    teumi_tools::settle_background_delegates(CHILD_EXIT_GRACE).await;
+    let summary = done?;
 
     // One load serves both stderr compaction progress and the usage table.
     let events = agent.store.load(summary.session_id).await?;
@@ -1666,6 +1631,11 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         );
     } else {
         println!("{}", summary.answer);
+    }
+    match &summary.goal {
+        Some(goal) if goal.is_over() => eprintln!("{}", teumi_types::goal::end_note(goal)),
+        Some(goal) => println!("\n[{}]", teumi_types::goal::end_note(goal)),
+        None => {}
     }
     // The answer already tells of a stop at the spend cap.
     let limit = teumi_view::limit_reached(summary.stop_label, summary.turns);
@@ -2169,6 +2139,15 @@ fn build_agent_opt(
             config::IndependentReview::Auto => Some(teumi_core::ReviewGate::Auto),
             _ => None,
         },
+        plan_review: cfg
+            .review
+            .as_ref()
+            .and_then(|r| r.plan)
+            .map_or(teumi_core::plan_review::PlanReview::Auto, |mode| mode.0),
+        goal: None,
+        goal_rounds: teumi_core::brand::env_var("TEUMI_GOAL_MAX_ITERATIONS")
+            .and_then(|rounds| rounds.parse().ok())
+            .unwrap_or(teumi_core::goal::DEFAULT_ROUNDS),
         review_min_files: cfg.review.as_ref().and_then(|r| r.min_files).unwrap_or(4),
         review_skip_max_lines: cfg
             .review

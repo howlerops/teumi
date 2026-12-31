@@ -229,6 +229,72 @@ impl Held {
     }
 }
 
+/// A sink that keeps back the line that claims a goal
+/// ([`teumi_types::goal::without_claim`]): it is for the harness. Only a line
+/// that may still become one waits.
+pub(crate) fn without_claim(sink: Arc<DeltaSink>) -> Arc<DeltaSink> {
+    let lines: Mutex<ClaimLine> = Mutex::default();
+    Arc::new(move |delta| {
+        let mut lines = lines.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = match &delta {
+            StreamDelta::Text(text) => lines.take(text),
+            StreamDelta::Retrying { .. } => {
+                *lines = ClaimLine::default();
+                String::new()
+            }
+            StreamDelta::Done | StreamDelta::ToolCallBegun { .. } => lines.end(),
+            _ => String::new(),
+        };
+        if !shown.is_empty() {
+            sink(StreamDelta::Text(shown));
+        }
+        if !matches!(delta, StreamDelta::Text(_)) {
+            sink(delta);
+        }
+    })
+}
+
+#[derive(Default)]
+struct ClaimLine {
+    /// The start of a line that may be a claim.
+    held: String,
+    /// The line that goes on is none.
+    plain: bool,
+}
+
+impl ClaimLine {
+    /// What of `text`, and of what was held, may be shown now.
+    fn take(&mut self, text: &str) -> String {
+        let mut out = String::new();
+        for part in text.split_inclusive('\n') {
+            if self.plain {
+                out.push_str(part);
+            } else {
+                self.held.push_str(part);
+                if !teumi_types::goal::may_claim(&self.held) {
+                    out.push_str(&std::mem::take(&mut self.held));
+                    self.plain = true;
+                }
+            }
+            if part.ends_with('\n') {
+                out.push_str(&self.end());
+                self.plain = false;
+            }
+        }
+        out
+    }
+
+    /// What was held, now that its line is whole.
+    fn end(&mut self) -> String {
+        let held = std::mem::take(&mut self.held);
+        let shown = teumi_types::goal::without_claim(&held);
+        match shown.is_empty() || shown == held || !held.ends_with('\n') {
+            true => shown,
+            false => shown + "\n",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +524,43 @@ mod tests {
             ..EngineConfig::default()
         };
         assert!(!allowed_for(&observed));
+    }
+
+    #[test]
+    fn the_line_that_claims_a_goal_is_not_streamed() {
+        let shown = |parts: &[&str]| {
+            let got: Arc<Mutex<String>> = Arc::default();
+            let kept = Arc::clone(&got);
+            let sink = without_claim(Arc::new(move |delta| {
+                if let StreamDelta::Text(text) = delta {
+                    kept.lock().unwrap().push_str(&text);
+                }
+            }));
+            for part in parts {
+                sink(StreamDelta::Text(part.to_string()));
+            }
+            sink(StreamDelta::Done);
+            let text = got.lock().unwrap().clone();
+            text
+        };
+        assert_eq!(shown(&["All done.\n", "GOAL COM", "PLETE"]), "All done.\n");
+        assert_eq!(shown(&["Done.\n**GOAL COMPLETE**\n"]), "Done.\n");
+        assert_eq!(
+            shown(&["GO", "AL is a word\n\nMore."]),
+            "GOAL is a word\n\nMore."
+        );
+        assert_eq!(
+            shown(&["I say GOAL COMPLETE", " later"]),
+            "I say GOAL COMPLETE later"
+        );
+        assert_eq!(
+            shown(&["No.\nGOAL BLOCKED: a", " key"]),
+            "No.\nI need you for this: a key"
+        );
+        assert_eq!(
+            shown(&["**Bold** and `code`\n- x"]),
+            "**Bold** and `code`\n- x"
+        );
     }
 }
 

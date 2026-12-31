@@ -255,6 +255,19 @@ pub fn top_doc_comment(content: &str, max: usize) -> String {
     cap_bytes(out.trim_end(), max)
 }
 
+/// `text` cut to `max` bytes, with a mark where it was cut.
+pub(crate) fn cut_bytes(text: &str, max: usize) -> String {
+    cap_bytes(text, max)
+}
+
+/// The lines of a reply that begin with `mark`, without it.
+pub(crate) fn bullet_lines(reply: &str, mark: &str) -> Vec<String> {
+    let lines = reply.lines().map(str::trim);
+    let marked = lines.filter_map(|line| line.strip_prefix(mark)?.strip_prefix(' '));
+    let texts = marked.map(|line| cap_bytes(line.trim(), 600));
+    texts.filter(|line| !line.is_empty()).collect()
+}
+
 fn cap_bytes(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
@@ -770,12 +783,24 @@ fn new_file_diff(path: &str, text: &str) -> String {
     out
 }
 
+/// A command that ran, as evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RanCommand {
+    pub command: String,
+    pub ok: bool,
+    /// No file changed since.
+    pub current: bool,
+}
+
 /// What the engine saw during one run, for the claim checks (H4b). Gathered
 /// from tool calls the engine already dispatches; never persisted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunFacts {
     /// Bash command strings that actually executed this run.
     pub commands: Vec<String>,
+    /// The same with how each ended and whether the files are still as they
+    /// were then: what the reviewer of a goal is shown.
+    pub ran: Vec<RanCommand>,
     /// Whether a `verify` run happened (model-issued or the finish gate's).
     pub verify_ran: bool,
     /// Outcome of the last verify run; `None` when none ran.
@@ -1545,6 +1570,7 @@ mod tests {
             commands: commands.iter().map(|c| c.to_string()).collect(),
             verify_ran: verify.is_some(),
             verify_passed: verify,
+            ran: Vec::new(),
         }
     }
 

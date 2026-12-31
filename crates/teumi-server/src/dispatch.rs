@@ -20,12 +20,11 @@ use teumi_protocol::{
     ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
     SessionMetaWire, PROTOCOL_VERSION,
 };
+use teumi_types::APPROVED_PLAN_TASK;
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
-use crate::hub::{
-    session_title, task_with_goal, RunFuture, RunStarter, SessionHub, NO_PLAN_PENDING,
-};
+use crate::hub::{session_title, RunFuture, RunStarter, SessionHub, NO_PLAN_PENDING};
 use crate::pairing;
 
 /// Everything a connection's frames need.
@@ -2321,8 +2320,8 @@ fn plan_decision_task(
 ) -> Result<String, &'static str> {
     let note = note.filter(|text| !text.trim().is_empty());
     match (decision, note) {
-        (PlanDecision::Approve, Some(note)) => Ok(format!("Execute the approved plan.\n{note}")),
-        (PlanDecision::Approve, None) => Ok("Execute the approved plan.".to_string()),
+        (PlanDecision::Approve, Some(note)) => Ok(format!("{APPROVED_PLAN_TASK}\n{note}")),
+        (PlanDecision::Approve, None) => Ok(APPROVED_PLAN_TASK.to_string()),
         (PlanDecision::Revise, Some(note)) => Ok(note),
         (PlanDecision::Revise, None) => Err("revising a plan needs a note"),
     }
@@ -2364,9 +2363,8 @@ pub(crate) async fn start_task(
     state.hub.start_run(id, run)
 }
 
-/// Build the run that continues a known session with `task`. Sets the
-/// adoption pin, then wraps the task with the standing goal, exactly as a
-/// Submit to a known session always has. `has_events` picks resume (the
+/// Build the run that continues a known session with `task`, and set the
+/// adoption pin. The session's goal is the engine's to read. `has_events` picks resume (the
 /// log has events) over a fresh run in an empty `new_session` shell.
 fn resume_run(
     handle: &crate::hub::SessionHandle,
@@ -2381,20 +2379,14 @@ fn resume_run(
     handle.set_adoption(!has_events);
     let id = handle.id;
     let engine = handle.engine_cell().clone();
-    let goal = handle_goal(handle);
-    let full_task = task_with_goal(&goal, &task);
     if has_events {
         Box::pin(async move {
             engine
-                .run_task_resuming_with_attachments(id, &full_task, attachments)
+                .run_task_resuming_with_attachments(id, &task, attachments)
                 .await
         })
     } else {
-        Box::pin(async move {
-            engine
-                .run_task_with_attachments(&full_task, attachments)
-                .await
-        })
+        Box::pin(async move { engine.run_task_with_attachments(&task, attachments).await })
     }
 }
 
@@ -3201,11 +3193,6 @@ pub(crate) async fn name_new_session(state: &Arc<ServerState>, id: SessionId, ta
             tracing::warn!(session = %id, error = %e, "could not name the session");
         }
     }
-}
-
-/// Read the handle's standing goal label.
-fn handle_goal(handle: &crate::hub::SessionHandle) -> String {
-    handle.live_state().goal
 }
 
 /// Attach: subscribe first (buffering live frames), then snapshot, then
@@ -5543,6 +5530,7 @@ mod tests {
                 usage: Default::default(),
                 models_used: vec![],
                 stop_label: "end_turn",
+                goal: None,
             })
         })
     }
@@ -6063,6 +6051,7 @@ mod tests {
                 usage: Default::default(),
                 models_used: vec![],
                 stop_label: "end_turn",
+                goal: None,
             })
         })
     }

@@ -121,6 +121,18 @@ about again), and commits past the hooks:
 
 A sub-agent's task is a prompt too: give it a run of its own.
 
+The readers of a [plan](CONFIG.md#review-of-a-plan) and the reviewer of a
+[goal](CONFIG.md#goals) find nothing wrong, unless the script has a run for them: the
+prompt of the first ends with `What is wrong with this plan?`, that of the second with
+`Is the goal met?`. All three readers of a plan play the same run. What the model does
+about their findings is a run as well, with one of these as its `prompt`:
+
+- `Plan review:` after the readers found something. The run updates the plan.
+- `Goal check: not met yet.` after the reviewer found something open.
+- `Goal not reported as met:` after a turn that did not end with `GOAL COMPLETE`.
+
+Without such a run the model says its last `text` once more.
+
 After a run Teumi sometimes asks the model to look over its work. It then says its
 last `text` once more. A client gets a `text` of one short line only once: as an answer
 to that look it says no more than that all is well.

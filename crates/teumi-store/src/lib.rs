@@ -250,6 +250,7 @@ impl Inner {
             forked_from: None,
             approval_mode: Some(ApprovalMode::Ask.word().to_string()),
             model_pick: None,
+            goal: None,
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -334,6 +335,7 @@ impl Inner {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
+            meta.goal = disk.goal;
             // A rename or pin from another process stands.
             meta.title = disk.title;
             meta.pinned = disk.pinned;
@@ -513,6 +515,7 @@ impl Inner {
             forked_from: None,
             approval_mode: self.new_session_mode.clone(),
             model_pick: None,
+            goal: None,
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -656,6 +659,7 @@ impl Inner {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
+            meta.goal = disk.goal;
             // A fork sets its own title just before this; a rename or pin
             // from another process stands too.
             meta.title = disk.title;
@@ -762,6 +766,7 @@ impl JsonlSessionStore {
             forked_from: None,
             approval_mode: None,
             model_pick: None,
+            goal: None,
             pinned: false,
             agent_of: None,
             taken_over: false,
@@ -911,6 +916,15 @@ impl SessionStore for JsonlSessionStore {
 
     fn save_model_pick(&self, id: SessionId, pick: Option<ModelPick>) -> Result<()> {
         self.inner.set_kept_sync(id, |meta| meta.model_pick = pick)
+    }
+
+    /// Read from the file, not the cache: another process may have set it.
+    fn saved_goal(&self, id: SessionId) -> Option<String> {
+        self.inner.read_meta(id).ok()?.goal
+    }
+
+    fn save_goal(&self, id: SessionId, goal: Option<String>) -> Result<()> {
+        self.inner.set_kept_sync(id, |meta| meta.goal = goal)
     }
 
     fn saved_waiting(&self, id: SessionId) -> Vec<String> {

@@ -190,8 +190,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "goal",
-        usage: "/goal [condition]",
-        about: "stop condition for long runs",
+        usage: "/goal [what is to be true | off]",
+        about: "work until it is true and a reviewer agrees; bare: which goal is set",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -295,8 +295,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "review",
-        usage: "/review [security] [pull request, branch or commit]",
-        about: "a reviewer in a fresh context ranks what is wrong; bare: the uncommitted changes, or the branch",
+        usage: "/review [plan | security] [pull request, branch or commit]",
+        about: "a reviewer in a fresh context ranks what is wrong; bare: the uncommitted changes, or the branch; plan: the plan is read and updated",
         aliases: &["code-review"],
         scope: Scope::Session,
     },
@@ -529,8 +529,7 @@ pub fn suggestions(token: &str) -> Vec<&'static str> {
 // byte-identical to the TUI's.
 // ---------------------------------------------------------------------------
 
-/// The suffix `/plan <task>` appends to the task.
-pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
+pub use teumi_types::PLAN_SUFFIX;
 
 /// `/plan <task>`: the task with the plan-first suffix.
 pub fn plan_task(task: &str) -> String {

@@ -783,6 +783,7 @@ mod tests {
                 usage: Default::default(),
                 models_used: vec![],
                 stop_label: "end_turn",
+                goal: None,
             })
         })
     }

@@ -170,7 +170,6 @@ teumi "summarize the spec" --attach spec.pdf --attach notes.md
 
 Images (png/jpg/gif/webp) are sent as image content. Text and PDF files are
 inlined as documents. PDF extraction uses `pdftotext` (`brew install poppler`).
-`--attach` is not yet supported together with `--goal`.
 
 ## Upgrade
 
@@ -427,7 +426,7 @@ described in [docs/CONFIG.md](docs/CONFIG.md).
 | `--yolo` / `--approve-all` | short for `--approval-mode yolo`: a yolo you chose, so it also covers remote clients and editors | none |
 | `--allow <tool>` / `--deny <tool>` | per-run tool permissions, repeatable. Deny is checked first | none |
 | `--agent <name>` | run as a persona from `[agents.*]` (prompt, model, tool lists) | none |
-| `--goal "<condition>"` | keep iterating in one session until the model reports the goal met or a cap trips. Iteration cap from `TEUMI_GOAL_MAX_ITERATIONS` | cap 10 |
+| `--goal "<what is to be true>"` | go on until it is true: the agent says so, and a reviewer in a fresh context agrees (see [Goals](docs/CONFIG.md#goals)). At most `TEUMI_GOAL_MAX_ITERATIONS` rounds | 10 rounds |
 | `--sandbox <off\|seatbelt\|bubblewrap>` | OS sandbox for mutating tool subprocesses. `seatbelt` is macOS, `bubblewrap` is Linux | `off` |
 | `--max-cost <usd>` | USD spend cap for the run, enforced per turn from catalog prices | unlimited |
 | `--resume[=<uuid>]` | continue a session. Bare `--resume` picks the most recent one | none |
@@ -740,7 +739,9 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | `/recap` | where the conversation stands, in one sentence |
   | `/pause` | hold the agent and its sub-agents before their next step; again lets them go on |
+  | `/review plan [what to look at]` | three readers in fresh contexts look at the plan side by side, and the agent updates it. This happens by itself for a plan that is not simple (`[review] plan`) |
   | `/review [security] [what]` | a reviewer in a fresh context reads the uncommitted changes, or a pull request, branch or commit, and its findings join the conversation, numbered, worst first: say which to fix |
+  | `/goal <what is to be true>` | work until it is true: the agent does not stop before it says so and a reviewer in a fresh context agrees, or it needs you, or ten rounds are up. The goal stays with the session until then. Bare `/goal` shows it, `/goal off` ends it |
   | `/guided-goal [idea]` | not sure how to word it? The agent asks a few short questions and puts a `/goal` or `/loop` command into the message box, for you to read and send |
   | `/diff [what]` | read the same change here: `]` and `[` jump between files, `n` pins a note on a line, `s` sends the notes to the agent |
   | `/simplify [what]` | make the changed code smaller and clearer without changing what it does |

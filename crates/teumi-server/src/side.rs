@@ -90,11 +90,22 @@ pub async fn handoff(
     let fresh = state.store.create_session(&title).await.map_err(plain)?.id;
     state.store.append(fresh, &summary).await.map_err(plain)?;
     let handle = crate::dispatch::ensure_session_for(state, fresh);
+    // The summary tells of the plan. The list with its open steps goes along.
+    let log = state.store.load(id).await.map_err(plain)?;
+    let plan = teumi_types::branch::live_events(&log)
+        .iter()
+        .rev()
+        .find(|event| matches!(event, SessionEvent::Plan { .. }))
+        .cloned();
+    if let Some(plan) = plan {
+        state.store.append(fresh, &plan).await.map_err(plain)?;
+    }
     let config = &engine.config;
     let pick = state.store.saved_model_pick(id);
     let patch = ConfigPatch {
         model: pick.as_ref().map(|pick| pick.model.clone()),
         provider: pick.map(|pick| pick.provider),
+        goal: state.store.saved_goal(id),
         style: config.style.as_ref().map(|style| style.name.clone()),
         effort: config.effort,
         approval_mode: state

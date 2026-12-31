@@ -509,6 +509,7 @@ mod tests {
             place: Some(crate::RunPlace {
                 prompt: format!("use {VALUE}").into(),
                 turns: 0,
+                sent_on: None,
             }),
         };
         provider.turn(Arc::new(req)).await.unwrap();

@@ -837,11 +837,32 @@ pub async fn review_child(
     persona: &crate::PersonaSpec,
     budget_tokens: u64,
 ) -> Result<ExploreReport> {
-    let label = child_label("reviewer", None, "independent review");
-    let tools: Vec<String> = crate::review::INDEPENDENT_REVIEWER_TOOLS
-        .iter()
-        .map(|t| t.to_string())
-        .collect();
+    let tools = &crate::review::INDEPENDENT_REVIEWER_TOOLS;
+    reader_child(
+        owner,
+        parent,
+        "independent review",
+        prompt,
+        persona,
+        tools,
+        budget_tokens,
+    )
+    .await
+}
+
+/// A reader in a fresh context: a child on `persona` with `tools`, of which
+/// `bash` is the guarded one. `about` is what its row says it does.
+pub(crate) async fn reader_child(
+    owner: ChildOwner,
+    parent: &Engine,
+    about: &str,
+    prompt: &str,
+    persona: &crate::PersonaSpec,
+    tools: &[&str],
+    budget_tokens: u64,
+) -> Result<ExploreReport> {
+    let label = child_label("reviewer", None, about);
+    let tools: Vec<String> = tools.iter().map(|tool| tool.to_string()).collect();
     delegate_owned_inner(
         owner.review_only(),
         Some(&label),

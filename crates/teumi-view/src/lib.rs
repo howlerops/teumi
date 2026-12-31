@@ -349,6 +349,12 @@ pub fn harness_note_rows(text: &str) -> Vec<String> {
         "verification kept failing, escalated for one re-check".to_string()
     } else if trimmed.starts_with("An independent review") {
         "review found issues, the model is fixing them".to_string()
+    } else if trimmed.starts_with(teumi_types::PLAN_REVIEW_PREFIX) {
+        "plan review: readers found something, the plan is being updated".to_string()
+    } else if trimmed.starts_with(teumi_types::goal::GOAL_GO_ON) {
+        "goal: not met yet, the agent goes on".to_string()
+    } else if trimmed.starts_with(teumi_types::goal::GOAL_OPEN) {
+        "goal: the reviewer found something open, the agent goes on".to_string()
     } else if trimmed.starts_with(teumi_types::RETRY_PREFIX) {
         "retrying the last turn".to_string()
     } else {
@@ -361,11 +367,13 @@ pub fn harness_note_rows(text: &str) -> Vec<String> {
         }
     };
     let mut rows = vec![format!("{HARNESS_NOTE_MARK}{label}")];
-    if trimmed.starts_with("An independent review") {
+    let lists = trimmed.starts_with("An independent review")
+        || trimmed.starts_with(teumi_types::PLAN_REVIEW_PREFIX);
+    if lists {
         rows.extend(
             trimmed
                 .lines()
-                .filter(|line| line.starts_with("- "))
+                .filter(|line| line.starts_with("- ") || line.starts_with("? "))
                 .map(|line| format!("  {line}")),
         );
     }
@@ -1344,7 +1352,8 @@ impl ReplayFolder {
                         // Generative-UI split: ```teumi-ui blocks become
                         // native-widget entries; the surrounding prose
                         // stays as assistant text.
-                        for segment in gen_ui::split_generative_ui(&message.content) {
+                        let said = teumi_types::goal::without_claim(&message.content);
+                        for segment in gen_ui::split_generative_ui(&said) {
                             match segment {
                                 gen_ui::GenSegment::Text(text) => {
                                     self.entries.push(TranscriptEntry::Assistant { text });

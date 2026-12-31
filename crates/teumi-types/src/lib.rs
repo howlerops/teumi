@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod branch;
 pub mod brand;
 pub mod closing;
+pub mod goal;
 pub mod instances;
 pub mod model_names;
 pub mod remember;
@@ -354,6 +355,10 @@ pub struct SessionMeta {
     /// again goes on with that model. Absent while it follows the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_pick: Option<ModelPick>,
+    /// What the session works toward (`/goal`), until it is met or taken off
+    /// (additive). A fork starts without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     /// The user pinned the session (additive): clients list it first and the
     /// clean-up of old sessions leaves it alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1053,6 +1058,15 @@ pub fn is_plan_note(text: &str) -> bool {
     PLAN_NOTE_PREFIXES.iter().any(|p| text.starts_with(p))
 }
 
+/// How a message or note of the review of a plan begins.
+pub const PLAN_REVIEW_PREFIX: &str = "Plan review:";
+
+/// The task that a yes to a plan starts. What the user adds follows it.
+pub const APPROVED_PLAN_TASK: &str = "Execute the approved plan.";
+
+/// The suffix `/plan <task>` appends to the task.
+pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
+
 /// How the task that `/retry` sends begins. Clients show it as a harness
 /// note, not as the user's words.
 pub const RETRY_PREFIX: &str = "[retry]";
@@ -1092,6 +1106,9 @@ pub struct RunSummary {
     /// Why the run ended, as in its last `TurnTrace`: `end_turn`, a limit
     /// (`max_turns`, `budget_exhausted`, `spend_cap`) or `stuck`.
     pub stop_label: &'static str,
+    /// How the work toward the session's goal stands; `None` without a goal,
+    /// and when a limit ended the run.
+    pub goal: Option<goal::GoalEnd>,
 }
 
 impl RunSummary {

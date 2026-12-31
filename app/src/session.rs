@@ -1099,6 +1099,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
             Err(error) => Err(error),
         },
         UiAction::SetGoal(goal) => client.set_goal(goal),
+        UiAction::ShowGoal => {
+            client.note_local(teumi_types::goal::shown(Some(&client.state().goal)));
+            Ok(())
+        }
         UiAction::SetPersona(name) => client.set_persona(name),
         UiAction::SetStyle(name) => client.set_style(name),
         UiAction::ListSkills => client.request_skills(),

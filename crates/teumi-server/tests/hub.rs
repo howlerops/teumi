@@ -310,6 +310,7 @@ async fn approval_gate_round_trip_and_sticky_allow_rest() {
                 usage: Default::default(),
                 models_used: vec![],
                 stop_label: "end_turn",
+                goal: None,
             })
         }),
     )
@@ -404,6 +405,7 @@ async fn interrupt_unblocks_a_parked_approver_and_aborts_the_run() {
                 usage: Default::default(),
                 models_used: vec![],
                 stop_label: "end_turn",
+                goal: None,
             })
         }),
     )
@@ -846,6 +848,7 @@ fn parked_run(id: SessionId) -> teumi_server::RunFuture {
             usage: Default::default(),
             models_used: vec![],
             stop_label: "end_turn",
+            goal: None,
         })
     })
 }
@@ -865,6 +868,7 @@ fn completing_run(
             usage: Default::default(),
             models_used: vec![],
             stop_label: "end_turn",
+            goal: None,
         })
     })
 }
