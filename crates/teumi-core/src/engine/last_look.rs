@@ -54,6 +54,7 @@ impl Engine {
             || self.tools.get("verify").is_some()
             || one_small_write(&task, state);
         let corners = self.config.catch_corners;
+        let may_have_written = state.mutated_this_run;
         // It reads the files the run changed.
         let looked = tokio::task::spawn_blocking(move || {
             let changed = crate::rewind::changed_since_last_prompt(&events, &dir);
@@ -75,7 +76,19 @@ impl Engine {
                 true => crate::corners::find(&events, &dir, &facts.commands),
                 false => Vec::new(),
             };
-            Some((size, doubts, shortcuts))
+            // What it cannot judge is asked about as ever: settings, and a
+            // change that is not in the project's files or that git does not
+            // tell of.
+            let unseen =
+                may_have_written && changed.is_empty() && crate::git_head::git_dir(&dir).is_none();
+            let judged = !unseen
+                && changed.iter().all(|(path, ..)| doubts::can_judge(path))
+                && !facts
+                    .commands
+                    .iter()
+                    .any(|c| doubts::changes_system(c, &dir));
+            let found = !doubts.is_empty() || !shortcuts.is_empty();
+            (judged || found).then_some((size, doubts, shortcuts))
         });
         let Some((size, doubts, shortcuts)) = looked.await.ok().flatten() else {
             return Ok(false);

@@ -252,3 +252,21 @@ async fn a_large_job_and_a_spec_keep_their_checks() {
         assert!(asked[0].contains("re-check the ORIGINAL"), "{asked:#?}");
     }
 }
+
+/// Nor does it say that all is well where it cannot see it.
+#[tokio::test]
+async fn settings_and_the_system_are_asked_about_as_ever() {
+    let conf = || Write("app.toml", "port = 8080\n");
+    let note = || Write("notes.md", "The port is 8080.\n");
+    let serve = || Run("cp app.conf /etc/nginx/conf.d/app.conf && nginx -s reload");
+    for (acts, generic) in [
+        (vec![conf(), note(), Say("Done."), OK], true),
+        (vec![note(), serve(), Say("Done."), OK], true),
+        (vec![note(), note(), Say("Done.")], false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, asked) = job(dir.path(), "Set the port", &acts).await;
+        assert_eq!(asked.len(), usize::from(generic), "{asked:#?}");
+        assert!(asked.iter().all(|a| a.contains("re-check the ORIGINAL")));
+    }
+}

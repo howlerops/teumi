@@ -48,6 +48,52 @@ const RUNS: &[&str] = &[
     "mvn", "gradle", "gradlew",
 ];
 
+/// Programs that change a service, a database or the system.
+const SETS_UP: &[&str] = &[
+    "systemctl",
+    "service",
+    "launchctl",
+    "apt",
+    "apt-get",
+    "dnf",
+    "yum",
+    "apk",
+    "brew",
+    "pip",
+    "pip3",
+    "crontab",
+    "useradd",
+    "usermod",
+    "passwd",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "terraform",
+    "psql",
+    "mysql",
+    "sqlite3",
+    "redis-cli",
+    "ssh",
+    "scp",
+    "rsync",
+    "nginx",
+];
+/// Where such things are kept.
+const OUTSIDE: &[&str] = &[
+    "/etc/",
+    "/usr/",
+    "/opt/",
+    "/srv/",
+    "/root/",
+    "/home/",
+    "/Users/",
+    "/var/lib/",
+    "/var/www/",
+    "~/",
+    "$HOME",
+];
+
 /// One file of the run: its path, what it held before and what it holds now
 /// (`None`: it is gone).
 pub(crate) type Changed = (String, String, Option<String>);
@@ -204,6 +250,29 @@ fn not_tried(work: &Work) -> Option<String> {
     Some(format!(
         "Nothing was run since `{first}`{more} changed. Try the change out."
     ))
+}
+
+/// Whether a look without a model can say that a changed file is well: code is
+/// tried out, and a text is read. A setting that is off by a word shows only
+/// where it is used.
+pub(crate) fn can_judge(path: &str) -> bool {
+    let name = Path::new(path).extension().and_then(|e| e.to_str());
+    let text = [
+        "md", "rst", "txt", "adoc", "html", "css", "svg", "csv", "tsv",
+    ];
+    corners::is_code(path) || name.is_some_and(|e| text.contains(&&*e.to_ascii_lowercase()))
+}
+
+/// Whether a command may change the computer around the project.
+pub(crate) fn changes_system(command: &str, dir: &Path) -> bool {
+    if !review::bash_may_mutate(command) {
+        return false;
+    }
+    let sets_up = |words: &Vec<&str>| SETS_UP.contains(&review::program(words[0]));
+    let its_own = dir.to_string_lossy();
+    let others = command.replace(&*its_own, "").replace("/usr/bin/", "");
+    review::command_segments(command).iter().any(sets_up)
+        || OUTSIDE.iter().any(|place| others.contains(place))
 }
 
 /// Whether the request goes by a spec. A document that the job itself wrote,
