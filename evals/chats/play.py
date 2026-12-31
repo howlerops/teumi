@@ -47,6 +47,9 @@ class Puppet:
     def reopen(self):
         pass
 
+    def mode(self, name):
+        pass
+
     def usage(self):
         return None
 
@@ -124,6 +127,9 @@ def scenes(chat, driver, root, seen, row, tell):
             continue
         if isinstance(step, kit.Reopen):
             driver.reopen()
+            continue
+        if isinstance(step, kit.Mode):
+            driver.mode(step.name)
             continue
         n += 1
         text, tries, found = step.text, 0, []

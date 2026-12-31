@@ -226,6 +226,7 @@ price. Eight more chats are kept out of this repository, and nobody tunes on the
 - All 50 get through Teumi (with the `/compact` over ACP of #182) and omp 19.8.2 on Linux with a stand-in model that plays the right answers (`chats.py rehearse`).
 - The spend stop, a used-up plan, a refused key, a program that breaks and going on later work with pretend agents (`test_chats.py`), and the first two with the real programs too.
 - Twelve chats at a time, four at once, went through both programs with nothing mixed up between them.
+- Three more chats try plan mode, on Teumi only (`--only modes`, [how](chats/README.md#plan-mode)). They are in no other run, so the figures here stay comparable. Not run with a real model yet.
 
 **What it can't show.** With 42 chats each, a gap of 7 or fewer in "right at once" can be luck. Price, minutes and corrections say more, sooner. How to read a
 run is in the [README](chats/README.md#how-to-read-it). Its scores and those of the long benchmark can't be added up.
