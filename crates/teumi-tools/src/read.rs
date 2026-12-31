@@ -106,12 +106,6 @@ impl Tool for ReadTool {
             }
         };
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-        // Read-before-edit gate (Phase 13): a successful read unlocks the
-        // file for edit/write in this session.
-        if let Some(engine) = &ctx.engine {
-            engine.tools.read_gate.mark_in(ctx.session_id, &path);
-        }
-
         // Blocking on purpose: the engine runs this tool on a thread that may
         // block (`teumi_core::fsguard`).
         use std::io::Read as _;
@@ -124,6 +118,15 @@ impl Tool for ReadTool {
             ));
         }
         let truncated = buf.len() as u64 > MAX_INPUT_BYTES;
+        // Read-before-edit gate (Phase 13): a successful read unlocks the
+        // file for edit/write in this session.
+        if let Some(engine) = &ctx.engine {
+            let gate = &engine.tools.read_gate;
+            match truncated {
+                true => gate.mark_in(ctx.session_id, &path),
+                false => gate.saw_in(ctx.session_id, &path, &buf),
+            }
+        }
         if truncated {
             buf.truncate(MAX_INPUT_BYTES as usize);
         }

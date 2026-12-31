@@ -2500,6 +2500,10 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 wait_ms,
                 reason,
             } => {
+                // The answer starts over: the half that was shown is no part
+                // of it.
+                vm.streaming_text.clear();
+                vm.streaming_reasoning.clear();
                 vm.retry = Some(crate::view::RetryNotice {
                     retry,
                     wait_ms,
@@ -4436,10 +4440,17 @@ mod tests {
         let state = client.state();
         assert!(state.running, "a retry means the run is live");
         assert_eq!(state.running_label, "retrying (1), waiting 1s");
+        // Half an answer came, and then the connection broke again.
+        let half = |seq| {
+            let text = "half an".to_string();
+            fold_frame(&client.shared, frame(seq, WireDelta::Text { text }));
+        };
+        half(2);
+        assert_eq!(client.state().streaming_text, "half an");
         fold_frame(
             &client.shared,
             frame(
-                2,
+                3,
                 WireDelta::Retrying {
                     retry: 2,
                     wait_ms: 2_000,
@@ -4451,10 +4462,11 @@ mod tests {
             client.state().running_label,
             "retrying (2), waiting 2s: anthropic rate limited (429)"
         );
+        assert_eq!(client.state().streaming_text, "", "the answer starts over");
         fold_frame(
             &client.shared,
             frame(
-                3,
+                4,
                 WireDelta::Text {
                     text: "hello".into(),
                 },

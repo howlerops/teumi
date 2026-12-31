@@ -51,9 +51,7 @@ async fn turn_unobserved(
     provider: &Arc<dyn ModelProvider>,
     request: Arc<TurnRequest>,
 ) -> Result<TurnResponse> {
-    // The receiver is closed before the call instead of drained after it:
-    // a closed receiver tells the retry layer that no delta is observed, so
-    // it may replay a stream that died part way (RetryingProvider).
+    // The receiver is closed before the call: nothing piles up in it.
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
     drop(rx);
     provider.turn_streaming(request, tx).await

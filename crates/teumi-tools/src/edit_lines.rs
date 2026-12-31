@@ -137,8 +137,8 @@ impl Tool for EditLinesTool {
         };
 
         // Read-before-edit gate (Phase 13), as in `edit`.
+        let gate_key = resolve_path(&ctx.working_dir, raw_path);
         if let Some(engine) = &ctx.engine {
-            let gate_key = resolve_path(&ctx.working_dir, raw_path);
             if gate_key.is_file() && !engine.tools.read_gate.seen_in(ctx.session_id, &gate_key) {
                 return Ok(tool_err(
                     NAME,
@@ -260,6 +260,11 @@ impl Tool for EditLinesTool {
                 format!("cannot write {}: {e}", path.display()),
                 MAX_BYTES,
             ));
+        }
+        if let Some(engine) = &ctx.engine {
+            let (before, after) = (content.as_bytes(), updated.as_bytes());
+            let gate = &engine.tools.read_gate;
+            gate.changed_in(ctx.session_id, &gate_key, before, after);
         }
         // Live LSP (Phase 14), as in `edit`: skipped while the sandbox is on.
         if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {

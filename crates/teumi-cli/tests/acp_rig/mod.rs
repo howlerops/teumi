@@ -48,6 +48,37 @@ pub fn calls(calls: &[(&str, Value)]) -> Value {
     json!({"role": "assistant", "content": null, "tool_calls": calls.collect::<Vec<_>>()})
 }
 
+/// A turn whose connection breaks after `half` of its text.
+pub fn breaks_off(half: &str) -> Value {
+    json!({"breaks_off": half})
+}
+
+fn break_off(stream: &mut impl Write, half: &str) -> std::io::Result<()> {
+    let delta = json!({"choices": [{"index": 0, "delta": {"content": half}}]});
+    let event = format!("data: {delta}\n\n");
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+         transfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{event}\r\n",
+        event.len()
+    )
+}
+
+/// What the model says when it is asked to sum a conversation up.
+pub const SUMMARY: &str = "TASK: the work so far. DECISIONS: none. EDITS: none. OPEN ITEMS: none.";
+
+/// Whether a request is for a summary, after the conversation or of its text.
+pub fn asks_for_summary(request: &Value) -> bool {
+    let messages = request["messages"].as_array();
+    let ends = messages.and_then(|m| Some([m.first()?, m.last()?]));
+    let parts = |m: &Value| {
+        m["content"]
+            .to_string()
+            .contains("OPEN ITEMS: unfinished work")
+    };
+    ends.is_some_and(|[system, last]| parts(last) || (system["role"] == "system" && parts(system)))
+}
+
 pub fn write(path: &str, content: &str) -> (&'static str, Value) {
     let args = json!({"path": path, "content": content, "overwrite": true});
     ("write", args)
@@ -86,9 +117,17 @@ impl Rig {
                     continue;
                 }
                 let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let sums_up = asks_for_summary(&body);
                 log.lock().unwrap().push(body);
-                let turn = left.lock().unwrap().pop_front();
+                let turn = match sums_up {
+                    true => Some(json!({"role": "assistant", "content": SUMMARY})),
+                    false => left.lock().unwrap().pop_front(),
+                };
                 let turn = turn.unwrap_or(json!({"role": "assistant", "content": "done"}));
+                if let Some(half) = turn["breaks_off"].as_str() {
+                    let _ = break_off(&mut stream, half);
+                    continue;
+                }
                 let stop = match turn["tool_calls"].is_array() {
                     true => "tool_calls",
                     false => "stop",
@@ -157,6 +196,17 @@ impl Rig {
 
     /// `teumi acp`, not started yet.
     pub fn command(&self, args: &[&str]) -> Command {
+        let mut command = self.program();
+        command
+            .arg("acp")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        command
+    }
+
+    /// Teumi in this rig's surroundings, without a word of what it is to do.
+    pub fn program(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_teumi"));
         // Nothing of the machine's own: no real key can be read or used.
         command.env_clear();
@@ -170,10 +220,8 @@ impl Rig {
             .env("HOME", self.dir.path().join("home"))
             .env("ZAI_API_KEY", "made-up")
             .env("ZAI_BASE_URL", &self.models)
-            .arg("acp")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(Stdio::null());
         command
     }

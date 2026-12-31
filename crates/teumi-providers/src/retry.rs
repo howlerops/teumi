@@ -153,7 +153,7 @@ fn http_status(message: &str) -> Option<u16> {
     digits.parse::<u16>().ok()
 }
 
-/// HTTP statuses replayed on a stream that has emitted nothing yet. Same
+/// HTTP statuses replayed on a stream. Same
 /// predicate as [`is_retryable`], so replay does not depend on transport mode.
 fn is_stream_replayable_status(err: &Error) -> bool {
     match err {
@@ -265,53 +265,28 @@ impl ModelProvider for RetryingProvider {
         req: std::sync::Arc<TurnRequest>,
         tx: tokio::sync::mpsc::UnboundedSender<teumi_core::StreamDelta>,
     ) -> Result<TurnResponse> {
-        // Streaming replays a turn ONLY when nothing observable was
-        // emitted: deltas already sent to the sink cannot be replayed
-        // (duplication), but a transport death or a 429/500/502/503/529
-        // BEFORE any output is safe and uses the same attempt budget +
-        // backoff (Retry-After aware) as `turn` — the empty-completion
-        // safety net providers like oh-my-pi ship.
-        // The one exception: a caller that closed its receiver before
-        // the call (the engine's `turn_unobserved`) reads no delta at all,
-        // so nothing can be duplicated and a death mid-stream is replayed
-        // too. A closed receiver is how a caller says "deltas discarded".
+        // A stream that dies, or that the provider refuses for now, is asked
+        // for again whole, with the same attempt budget and backoff
+        // (Retry-After aware) as `turn`. Nothing of the lost one is kept: no
+        // tool has run on it but the engine's early reads, which change
+        // nothing, and the response is only that of the attempt that ended
+        // well. What it had shown is void with the `Retrying` notice, which
+        // tells every consumer to drop it. Without this a break in a long
+        // job ended it, and it waited for somebody to notice.
         // (Without this override the trait default silently degrades
         // every streaming turn to one blocking non-streaming call.)
-        use std::sync::atomic::{AtomicBool, Ordering};
         let attempts = self.cfg.max_attempts.max(1);
         for attempt in 1..=attempts {
             let is_last = attempt == attempts;
             // Shared by Arc: no attempt ever deep-clones the request.
-            let call_req = Arc::clone(&req);
-            let (fwd_tx, mut fwd_rx) =
-                tokio::sync::mpsc::unbounded_channel::<teumi_core::StreamDelta>();
-            let emitted = std::sync::Arc::new(AtomicBool::new(false));
-            let flag = std::sync::Arc::clone(&emitted);
-            let sink = tx.clone();
-            // Live forwarding keeps the caller's stream real-time; the
-            // flag records whether anything observable was sent. Relies on
-            // the provider dropping its tx when the call returns.
-            let forwarder = tokio::spawn(async move {
-                while let Some(delta) = fwd_rx.recv().await {
-                    // That a call was begun is no output: nothing of it runs
-                    // or is kept, so the turn can still be sent again.
-                    if !matches!(delta, teumi_core::StreamDelta::ToolCallBegun { .. }) {
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                    let _ = sink.send(delta);
-                }
-            });
-            let result = self.inner.turn_streaming(call_req, fwd_tx).await;
-            // fwd_tx was consumed by the call; awaiting the forwarder
-            // flushes any tail deltas before we decide on a replay.
-            let _ = forwarder.await;
-            let nothing_emitted = !emitted.load(Ordering::Relaxed);
-            let deltas_discarded = tx.is_closed();
+            let result = self
+                .inner
+                .turn_streaming(Arc::clone(&req), tx.clone())
+                .await;
             match result {
                 Ok(response) => return Ok(response),
                 Err(err)
                     if !is_last
-                        && (nothing_emitted || deltas_discarded)
                         && (is_transport_death(&err) || is_stream_replayable_status(&err)) =>
                 {
                     let wait =
@@ -321,18 +296,14 @@ impl ModelProvider for RetryingProvider {
                         attempt,
                         backoff_ms = wait.as_millis() as u64,
                         error = %err,
-                        "provider failed with no observed output; replaying"
+                        "provider stream failed; asking again"
                     );
-                    // Straight to the caller, not through the forwarder:
-                    // the notice is not model output, so the next attempt
-                    // still counts as having emitted nothing.
                     let _ = tx.send(teumi_core::StreamDelta::Retrying {
                         retry: attempt,
                         wait_ms: wait.as_millis() as u64,
                         reason: retry_reason(&err),
                     });
                     (self.delay)(wait).await;
-                    continue;
                 }
                 Err(err) => return Err(err),
             }
@@ -343,8 +314,8 @@ impl ModelProvider for RetryingProvider {
 
 /// A transport-class provider error ("connection error:", "timeout:",
 /// "request failed:"): the request or stream died at the transport layer.
-/// Used for the nothing-emitted streaming replay — semantic failures
-/// (HTTP 4xx, malformed payloads, incomplete streams) fail fast instead.
+/// Used for the streaming replay — semantic failures (HTTP 4xx, malformed
+/// payloads, incomplete streams) fail fast instead.
 /// Why a retried attempt failed, in a few words for the status line:
 /// `anthropic rate limited (429)`, `zai server error (503)`, `openai
 /// timed out`. The full message stays in the log and, when the retries
@@ -521,104 +492,93 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "no replay budget spent");
     }
 
-    #[tokio::test]
-    async fn stream_death_after_output_is_replayed_when_deltas_are_discarded() {
-        struct DiesMidStreamOnce {
-            calls: Arc<AtomicUsize>,
+    /// Shows a word on every attempt, and fails the first ones.
+    struct BreaksOff {
+        calls: AtomicUsize,
+        breaks: usize,
+        error: &'static str,
+    }
+
+    #[async_trait]
+    impl ModelProvider for BreaksOff {
+        fn id(&self) -> &str {
+            "breaks-off"
         }
-        #[async_trait]
-        impl ModelProvider for DiesMidStreamOnce {
-            fn id(&self) -> &str {
-                "dies-mid-stream-once"
-            }
-            async fn turn(&self, _req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
-                unreachable!()
-            }
-            async fn turn_streaming(
-                &self,
-                _req: std::sync::Arc<TurnRequest>,
-                tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
-            ) -> Result<TurnResponse> {
-                let _ = tx.send(StreamDelta::Text("partial ".into()));
-                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(provider_err("connection error: connection reset"));
-                }
-                Ok(TurnResponse {
-                    text: "whole".into(),
-                    tool_calls: Vec::new(),
-                    usage: Usage::default(),
-                    stop_reason: StopReason::EndTurn,
-                    provider_blocks: Vec::new(),
-                })
-            }
+
+        async fn turn(&self, _req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
+            unreachable!("streaming path under test")
         }
-        let calls = Arc::new(AtomicUsize::new(0));
-        let provider = RetryingProvider::new(Arc::new(DiesMidStreamOnce {
-            calls: Arc::clone(&calls),
-        }))
-        .with_delay_fn(noop_delay());
-        // The receiver is dropped before the call: nobody reads the deltas.
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        drop(rx);
-        let response = provider
-            .turn_streaming(stream_request(), tx)
-            .await
-            .expect("a discarded stream is replayed after a mid-stream death");
-        assert_eq!(response.text, "whole");
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "exactly one replay");
+
+        async fn turn_streaming(
+            &self,
+            _req: std::sync::Arc<TurnRequest>,
+            tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+        ) -> Result<TurnResponse> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(StreamDelta::Text(format!("try {n}")));
+            if n < self.breaks {
+                return Err(provider_err(self.error));
+            }
+            Ok(TurnResponse {
+                text: format!("try {n}"),
+                tool_calls: Vec::new(),
+                usage: Usage::default(),
+                stop_reason: StopReason::EndTurn,
+                provider_blocks: Vec::new(),
+            })
+        }
+    }
+
+    /// The answer, and what a consumer sees of it: a notice voids what stands
+    /// before it.
+    async fn break_off(breaks: usize, error: &'static str) -> (Result<TurnResponse>, Vec<String>) {
+        let inner = BreaksOff {
+            calls: AtomicUsize::new(0),
+            breaks,
+            error,
+        };
+        let provider = RetryingProvider::new(Arc::new(inner)).with_delay_fn(noop_delay());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let answer = provider.turn_streaming(stream_request(), tx).await;
+        let mut seen = Vec::new();
+        while let Ok(delta) = rx.try_recv() {
+            seen.push(match delta {
+                StreamDelta::Text(text) => text,
+                StreamDelta::Retrying { retry, .. } => format!("again {retry}"),
+                other => format!("{other:?}"),
+            });
+        }
+        (answer, seen)
     }
 
     #[tokio::test]
-    async fn stream_death_after_output_is_not_replayed() {
-        struct DiedMidStream;
-        #[async_trait]
-        impl ModelProvider for DiedMidStream {
-            fn id(&self) -> &str {
-                "died-mid-stream"
-            }
-            async fn turn(&self, _req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
-                unreachable!()
-            }
-            async fn turn_streaming(
-                &self,
-                _req: std::sync::Arc<TurnRequest>,
-                tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
-            ) -> Result<TurnResponse> {
-                let _ = tx.send(StreamDelta::Text("partial ".into()));
-                Err(provider_err("connection error: connection reset"))
-            }
+    async fn a_stream_that_breaks_off_is_asked_for_again() {
+        for error in [
+            "connection error: connection reset",
+            "request failed: error decoding response body",
+            "timeout: no data for 300 s",
+            "HTTP 529: overloaded",
+        ] {
+            let (answer, seen) = break_off(2, error).await;
+            assert_eq!(answer.unwrap().text, "try 2", "{error}");
+            assert_eq!(seen, ["try 0", "again 1", "try 1", "again 2", "try 2"]);
         }
-        let provider = RetryingProvider::new(Arc::new(DiedMidStream)).with_delay_fn(noop_delay());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let err = provider
-            .turn_streaming(
-                Arc::new(TurnRequest {
-                    model: "m".into(),
-                    system: String::new(),
-                    messages: vec![Message::user("hi")],
-                    tools: vec![],
-                    max_tokens: 16,
-                    effort: None,
-                    reasoning_summary: false,
-                    uncached_tail: 0,
-                    place: None,
-                }),
-                tx,
-            )
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("connection reset"), "{err}");
-        let mut texts = Vec::new();
-        while let Ok(delta) = rx.try_recv() {
-            if let StreamDelta::Text(t) = delta {
-                texts.push(t);
-            }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_keeps_breaking_off_ends_the_turn() {
+        let (answer, seen) = break_off(9, "connection error: connection reset").await;
+        assert!(answer.unwrap_err().to_string().contains("connection reset"));
+        assert_eq!(seen.len(), 9, "five attempts, four notices: {seen:?}");
+        assert_eq!(seen.last().unwrap(), "try 4", "no notice after the last");
+        for error in [
+            "HTTP 400 Bad Request: x",
+            "incomplete stream: ended before [DONE]",
+        ] {
+            let (answer, seen) = break_off(1, error).await;
+            assert!(answer.is_err());
+            assert_eq!(seen, ["try 0"], "{error} is not asked for again");
         }
-        assert_eq!(
-            texts,
-            vec!["partial "],
-            "emitted content preserved, no replay"
-        );
     }
 
     /// Streaming stub that fails with a scripted error before emitting
@@ -737,41 +697,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "4xx fails fast");
     }
 
-    #[tokio::test]
-    async fn streamed_429_after_output_is_not_replayed() {
-        struct EmitThen429;
-        #[async_trait]
-        impl ModelProvider for EmitThen429 {
-            fn id(&self) -> &str {
-                "emit-then-429"
-            }
-            async fn turn(&self, _req: std::sync::Arc<TurnRequest>) -> Result<TurnResponse> {
-                unreachable!()
-            }
-            async fn turn_streaming(
-                &self,
-                _req: std::sync::Arc<TurnRequest>,
-                tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
-            ) -> Result<TurnResponse> {
-                let _ = tx.send(StreamDelta::Text("partial ".into()));
-                Err(provider_err("HTTP 429 Too Many Requests: slow down"))
-            }
-        }
-        let provider = RetryingProvider::new(Arc::new(EmitThen429)).with_delay_fn(noop_delay());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let err = provider
-            .turn_streaming(stream_request(), tx)
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("HTTP 429"), "{err}");
-        let mut texts = Vec::new();
-        while let Ok(StreamDelta::Text(t)) = rx.try_recv() {
-            texts.push(t);
-        }
-        assert_eq!(texts, vec!["partial "], "no replay once output was sent");
-    }
-
-    /// That a call was begun is told, and is no output.
+    /// That a call was begun is told.
     #[tokio::test]
     async fn a_stream_that_dies_in_a_tool_call_is_sent_again() {
         struct DiesInCall(AtomicUsize);

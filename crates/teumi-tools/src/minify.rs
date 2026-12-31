@@ -110,7 +110,8 @@ impl Tool for ReadMinifiedTool {
         };
         // The gate treats a minified read as a read: it unlocks edit/write.
         if let Some(engine) = &ctx.engine {
-            engine.tools.read_gate.mark_in(ctx.session_id, &path);
+            let gate = &engine.tools.read_gate;
+            gate.saw_in(ctx.session_id, &path, content.as_bytes());
         }
 
         // Prefer the exact syntax-aware skeleton when a grammar is bundled

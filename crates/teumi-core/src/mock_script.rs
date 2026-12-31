@@ -263,6 +263,7 @@ impl ModelProvider for ScriptedModel {
         }
         let response = self.turn(request).await?;
         let _ = tx.send(StreamDelta::Text(response.text.clone()));
+        let _ = tx.send(StreamDelta::Done);
         Ok(response)
     }
 }
