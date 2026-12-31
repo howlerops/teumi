@@ -313,7 +313,11 @@ async function main() {
       // and the credentials key entry. Each state opens from a fresh page.
       {
         const site = await T.startSite(await T.freePort(), T.newSiteState('off'));
-        const ws = await T.startWsServer({ providers: PROVIDERS, sessions: LOCAL_SESSIONS });
+        const ws = await T.startWsServer({
+          providers: PROVIDERS, sessions: LOCAL_SESSIONS,
+          live: { wake: { next_at_unix: 4102444800, every_minutes: 10, prompt: 'check the build', at: '17:30', rounds: 25, round: 2 } },
+          automations: [{ name: 'nightly', prompt: 'run the tests and say what broke', interval_minutes: 60 }],
+        });
         try {
           const { ctx, page } = await context(null, site);
           const query = `?url=${encodeURIComponent(ws.url)}&session=${T.SESSION}`;
@@ -339,7 +343,7 @@ async function main() {
             ['24-models', async () => { await settings(); await T.tapLabel(page, 'model'); await waitFor('filter'); }],
             ['25-agent-picker', async () => { await command('/agent'); await waitFor('no persona'); }],
             ['26-help-commands', async () => { await T.tapLabel(page, 'help'); await T.tapLabel(page, 'Commands'); await waitFor('commands: 1-'); }],
-            ['27-tasks', async () => { await command('/tasks'); await waitFor('new task'); }],
+            ['27-tasks', async () => { await command('/tasks'); await waitFor('nightly'); }],
             ['28-task-form', async () => { await command('/tasks'); await waitFor('new task'); await T.tapLabel(page, 'new task'); await waitFor('cancel'); }],
             ['29-automation-form', async () => { await command('/automations'); await waitFor('new automation'); await T.tapLabel(page, 'new automation'); await waitFor('cancel'); }],
             ['30-credentials-key', async () => { await command('/auth'); await waitFor('OpenAI'); await T.tapLabel(page, 'OpenAI'); await waitFor('paste an API key'); }],
