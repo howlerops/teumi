@@ -182,6 +182,41 @@ async fn a_handoff_takes_the_phase_and_the_plan_along() {
 
 /// A subtask works while the session is idle, may ask the user, and its
 /// result is in the conversation for the next message.
+/// What was scheduled runs in the chat one goes on in, and nowhere else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handoff_takes_the_schedule_along() {
+    let (server, mut client, session, _model) =
+        started(vec![text_turn("started"), text_turn("GOAL: start")]).await;
+    client
+        .send(Payload::Timer {
+            session_id: session,
+            rounds: false,
+            text: "daily 9:00 look at the build".into(),
+        })
+        .await;
+    let hub = &server.server.state.hub;
+    let wake = |id| hub.handle(&id).unwrap().live_state().wake;
+    client
+        .recv_until(|p| matches!(p, Payload::Note { .. }))
+        .await;
+    let before = wake(session).expect("scheduled");
+    client
+        .send(Payload::Handoff {
+            session_id: session,
+            focus: None,
+        })
+        .await;
+    let ready = client
+        .recv_until(|p| matches!(p, Payload::HandoffReady { .. } | Payload::Error { .. }))
+        .await;
+    let Payload::HandoffReady { session_id, text } = ready.payload else {
+        panic!("{:?}", ready.payload)
+    };
+    assert!(text.ends_with("; what was scheduled runs here"), "{text}");
+    assert_eq!(wake(session), None);
+    assert_eq!(wake(session_id), Some(before));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_subtask_asks_on_its_own_and_reports_into_the_conversation() {
     let (server, mut client, session, model) = started(vec![
