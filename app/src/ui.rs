@@ -559,13 +559,15 @@ pub fn static_row(content: impl IntoElement, trailing: Option<AnyElement>) -> Vi
 }
 
 /// A picker row: the current value carries `mark` (a dot) before its label,
-/// an unavailable row is dim, and the keyboard's selected row is tinted.
+/// an unavailable row is dim, and the keyboard's selected row is tinted. What
+/// the value means, where that is known, stands under it.
 pub fn choice_row(
     mark: &'static str,
     current: impl Fn() -> bool + 'static,
     selected: impl Fn() -> bool + 'static,
     dim: impl Fn() -> bool + 'static,
     label: impl IntoReactive<SharedString>,
+    about: impl Fn() -> String + Clone + 'static,
     press: impl Fn() + 'static,
 ) -> View {
     let marked = text(move || if current() { mark.to_string() } else { String::new() })
@@ -582,9 +584,15 @@ pub fn choice_row(
                 }
             },
         )
-        .flex_1()
         .truncate();
-    let content = view().flex_row().items_center().gap(px(8.0)).flex_1().child(marked).child(title);
+    let told = about.clone();
+    let words = view()
+        .flex_col()
+        .gap(px(2.0))
+        .flex_1()
+        .child(title)
+        .child(when(move || !told().is_empty(), move || caption(about.clone())));
+    let content = view().flex_row().items_center().gap(px(8.0)).flex_1().child(marked).child(words);
     row(content, None, press).style_when(selected, |s| s.bg(tok("accent")))
 }
 

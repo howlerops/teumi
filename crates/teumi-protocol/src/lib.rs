@@ -1861,6 +1861,32 @@ pub struct WakeWire {
     pub until: Option<String>,
 }
 
+impl WakeWire {
+    /// What it does, in one line: `loop, 2 of 10 rounds, every 5 min: check
+    /// the build`, `scheduled for Thu 17:30: tidy up`.
+    pub fn told(&self) -> String {
+        let every = self.every_minutes.map(|every| match every {
+            every if every % (24 * 60) == 0 => format!("every {} d", every / (24 * 60)),
+            every if every % 60 == 0 => format!("every {} h", every / 60),
+            every => format!("every {every} min"),
+        });
+        let line = |text: &str| teumi_view::short(&teumi_view::sanitize_display(text), 80);
+        let task = line(&self.prompt);
+        if self.rounds == 0 {
+            let every = every.map(|every| format!(", {every}")).unwrap_or_default();
+            return format!("scheduled for {}{every}: {task}", line(&self.at));
+        }
+        let mut out = format!("loop, {} of {} rounds", self.round, self.rounds);
+        if let Some(every) = every {
+            out.push_str(&format!(", {every}"));
+        }
+        if let Some(until) = &self.until {
+            out.push_str(&format!(", until `{}` succeeds", line(until)));
+        }
+        format!("{out}: {task}")
+    }
+}
+
 /// Why a `Notify` frame was sent (snake_case on the wire).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

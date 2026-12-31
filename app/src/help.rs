@@ -39,32 +39,18 @@ fn session_id() -> Uuid {
 pub fn bindings() -> Vec<Binding> {
     vec![
         Binding {
-            label: "a (automations)",
-            what: "opens the add form: name, prompt, interval minutes (tab next, enter save, esc cancel)",
+            label: "a (tasks)",
+            what: "opens the form for a new automation: name, prompt, interval in minutes (tab next, enter save, esc cancel)",
             key: Key::Char('a'),
             chord: false,
             alt: false,
             facts: || {
                 with(|f| {
-                    f.screen = Screen::Automations;
+                    f.screen = Screen::Tasks;
                 })
             },
             draft: "",
             expect: || Routed::Nav(NavStep::OpenForm(FormKind::Automation)),
-        },
-        Binding {
-            label: "d (automations)",
-            what: "asks to remove the selected automation (y removes, n keeps it)",
-            key: Key::Char('d'),
-            chord: false,
-            alt: false,
-            facts: || {
-                with(|f| {
-                    f.screen = Screen::Automations;
-                })
-            },
-            draft: "",
-            expect: || Routed::Nav(NavStep::AskRemove(0)),
         },
         Binding {
             label: "n (tasks)",
@@ -96,7 +82,7 @@ pub fn bindings() -> Vec<Binding> {
         },
         Binding {
             label: "x (tasks)",
-            what: "asks to stop the selected background command (y stops, n keeps it)",
+            what: "asks to stop the selected command, loop or schedule, or to remove the automation (y does it, n keeps it)",
             key: Key::Char('x'),
             chord: false,
             alt: false,
@@ -106,7 +92,7 @@ pub fn bindings() -> Vec<Binding> {
                 })
             },
             draft: "",
-            expect: || Routed::Nav(NavStep::AskStopJob(0)),
+            expect: || Routed::Nav(NavStep::AskStop(0)),
         },
         Binding {
             label: "enter (tasks)",
@@ -808,10 +794,9 @@ pub fn tab_lines(tab: HelpTab) -> Vec<String> {
         HelpTab::Commands => slash::help_lines(),
         HelpTab::Shortcuts => {
             // The list screens' keys come last, as they always have.
-            let (list_keys, keys): (Vec<Binding>, Vec<Binding>) =
-                bindings().into_iter().partition(|b| {
-                    matches!((b.facts)().screen, Screen::Automations | Screen::Tasks | Screen::Diff)
-                });
+            let (list_keys, keys): (Vec<Binding>, Vec<Binding>) = bindings()
+                .into_iter()
+                .partition(|b| matches!((b.facts)().screen, Screen::Tasks | Screen::Diff));
             let mut lines: Vec<String> =
                 keys.iter().map(|b| format!("{}   {}", b.label, b.what)).collect();
             lines.extend(HOST_BINDINGS.iter().map(|(label, what)| format!("{label}   {what}")));

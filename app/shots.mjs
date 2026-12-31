@@ -334,14 +334,14 @@ async function main() {
           const waitFor = (s) => page.waitForFunction((t) => document.body.innerText.includes(t), s, { timeout: T.TIMEOUT });
           const states = [
             ['21-settings-effort-picker', async () => { await settings(); await T.tapLabel(page, 'effort'); await waitFor('high'); }],
-            ['22-settings-mode-picker', async () => { await settings(); await T.tapLabel(page, 'approval mode'); await waitFor('yolo'); }],
+            ['22-settings-mode-picker', async () => { await settings(); await T.tapLabel(page, 'approval mode'); await waitFor('Plan first'); }],
             ['23-settings-theme-picker', async () => { await settings(); await T.tapLabel(page, 'theme'); await waitFor('oculus light'); }],
             ['24-models', async () => { await settings(); await T.tapLabel(page, 'model'); await waitFor('filter'); }],
             ['25-agent-picker', async () => { await command('/agent'); await waitFor('no persona'); }],
             ['26-help-commands', async () => { await T.tapLabel(page, 'help'); await T.tapLabel(page, 'Commands'); await waitFor('commands: 1-'); }],
             ['27-tasks', async () => { await command('/tasks'); await waitFor('new task'); }],
             ['28-task-form', async () => { await command('/tasks'); await waitFor('new task'); await T.tapLabel(page, 'new task'); await waitFor('cancel'); }],
-            ['29-automations', async () => { await command('/automations'); await waitFor('add'); }],
+            ['29-automation-form', async () => { await command('/automations'); await waitFor('new automation'); await T.tapLabel(page, 'new automation'); await waitFor('cancel'); }],
             ['30-credentials-key', async () => { await command('/auth'); await waitFor('OpenAI'); await T.tapLabel(page, 'OpenAI'); await waitFor('paste an API key'); }],
           ];
           for (const [name, run] of states) {

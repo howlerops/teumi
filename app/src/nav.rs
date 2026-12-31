@@ -19,8 +19,9 @@ use teumi_mobile_core::view::{
 };
 use teumi_mobile_core::view::{
     automation_interval_error, automation_row, merge_confirm_text, stop_job_confirm_text,
-    JobOutputView, AUTOMATION_FIELDS_NEEDED, AUTOMATION_INTERVAL_LABEL, AUTOMATION_NAME_LABEL,
-    AUTOMATION_PROMPT_LABEL, JOB_STOP_LABEL, TASK_MERGE_LABEL, TASK_TITLE_LABEL, TASK_TITLE_NEEDED,
+    stop_wake_confirm_text, JobOutputView, AUTOMATION_FIELDS_NEEDED, AUTOMATION_INTERVAL_LABEL,
+    AUTOMATION_NAME_LABEL, AUTOMATION_PROMPT_LABEL, DELETE_LABEL, JOB_STOP_LABEL, TASK_MERGE_LABEL,
+    TASK_TITLE_LABEL, TASK_TITLE_NEEDED,
 };
 use teumi_mobile_core::view::{
     cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
@@ -34,7 +35,7 @@ use teumi_mobile_core::{
     SETTING_EFFORT_LABEL, SETTING_MODEL_LABEL, SETTING_PHASE_LABEL, SETTING_PROVIDER_LABEL,
     SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
-use teumi_protocol::{AutomationWire, HouseRule, PageKind};
+use teumi_protocol::{HouseRule, PageKind};
 
 use crate::clock::Instant;
 
@@ -75,11 +76,10 @@ pub enum Screen {
     /// Credentials (`/auth`, the Settings auth row): the provider rows, the
     /// sign-in progress, and the masked key entry.
     Auth,
-    /// Scheduled automations (`/automations`): the list, the inline add form,
-    /// and the inline remove confirmation.
-    Automations,
-    /// Task sessions (`/tasks`, `/worktree`): the list, the inline create
-    /// form, attach, and the inline merge confirmation.
+    /// All that runs beside the chat (`/tasks`, `/automations`, bare
+    /// `/worktree`, `/loop` and `/schedule`): this chat's loop or schedule,
+    /// its background commands, the task sessions and the automations, with
+    /// what can be done to each, and the forms for a new one.
     Tasks,
     /// A change's diff (`/diff`), with notes to pin on its lines.
     Diff,
@@ -195,7 +195,7 @@ pub enum NavStep {
     AuthHide,
     /// The key entry was submitted: close it (the view has sent the key).
     AuthKeyDone,
-    /// `a` on an empty filter (Automations) or `n` (Tasks), or the add
+    /// `n` (a task) or `a` (an automation) on the tasks screen, or the add
     /// control: open the inline form for that kind.
     OpenForm(FormKind),
     /// A typed character into the open form's active field.
@@ -210,14 +210,16 @@ pub enum NavStep {
     FormSubmit,
     /// Esc in the open form (or its cancel control): close it.
     FormCancel,
-    /// `d` on an automation row (or its remove control): ask first (row index).
-    AskRemove(usize),
+    /// Bare `/loop` (true) or `/schedule`: this chat's own on the tasks
+    /// screen, or how one is written when none is set.
+    ShowTimer(bool),
+    /// `x` on a tasks row (or its control): stop the command, the loop or the
+    /// schedule, or remove the automation. Asks first (row index).
+    AskStop(usize),
     /// `m` on a task row (or its merge control): ask first (row index).
     AskMerge(usize),
-    /// Ask to stop the background command of a tasks row.
-    AskStopJob(usize),
-    /// Select a background command's row and ask for its output.
-    ShowJob(usize),
+    /// Select a tasks row; of a background command, ask for its output.
+    ShowTask(usize),
     /// Open a picker over the screen beneath it (the bare command, or the
     /// Settings row).
     OpenPicker(PickerKind),
@@ -374,11 +376,42 @@ pub struct PickerRow {
     pub action: Option<UiAction>,
 }
 
+/// The mode picker's word for planning, as `/mode plan` takes it.
+const MODE_PLAN: &str = "plan";
+
+/// A picker row's label as its name and what that means. Both apps show the
+/// two apart.
+pub fn choice(kind: &str, label: &str) -> (String, String) {
+    let (name, about) = match (kind, label) {
+        (SETTING_APPROVAL_LABEL, "ask") => {
+            ("Ask me first", "before it edits files or runs commands")
+        }
+        (SETTING_APPROVAL_LABEL, "yolo") => ("Work without asking", "edits and commands go ahead"),
+        (SETTING_APPROVAL_LABEL, MODE_PLAN) => {
+            ("Plan first", "looks around, changes nothing until you say yes")
+        }
+        (SETTING_APPROVAL_LABEL, "deny") => ("Only read", "it changes nothing"),
+        (SETTING_SANDBOX_LABEL, "off") => ("Off", "commands can reach the whole computer"),
+        (SETTING_SANDBOX_LABEL, "seatbelt") => {
+            ("Seatbelt", "for a Mac: commands stay in this folder")
+        }
+        (SETTING_SANDBOX_LABEL, "bwrap") => {
+            ("Bubblewrap", "for Linux: commands stay in this folder")
+        }
+        (SETTING_THEME_LABEL, _) => (label, ""),
+        (RULES_TITLE, label) if label.starts_with("add ") => (label, ""),
+        _ => label.split_once(" - ").unwrap_or((label, "")),
+    };
+    (name.into(), about.into())
+}
+
 /// The values a picker marks as current: the snapshot's labels (approval
 /// mode, sandbox, effort), the host's theme and the persona names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PickerNow {
     pub mode: String,
+    /// It plans first, whatever the approval mode under it.
+    pub plans: bool,
     pub sandbox: String,
     pub effort: String,
     pub theme: Choice,
@@ -458,16 +491,19 @@ pub fn picker_rows(kind: PickerKind, now: &PickerNow) -> Vec<PickerRow> {
     };
     match kind {
         PickerKind::Mode => {
-            [ApprovalModeWire::Ask, ApprovalModeWire::ApproveAll, ApprovalModeWire::Deny]
-                .into_iter()
-                .map(|mode| {
-                    row(
-                        mode.label().to_string(),
-                        now.mode == mode.label(),
-                        UiAction::SetApprovalMode(mode),
-                    )
-                })
-                .collect()
+            // Planning is one of the ways it can work: any other one ends it.
+            let mode = |mode: ApprovalModeWire| {
+                let current = !now.plans && now.mode == mode.label();
+                row(mode.label().to_string(), current, UiAction::SetApprovalMode(mode))
+            };
+            let plan =
+                row(MODE_PLAN.to_string(), now.plans, UiAction::SetPhase(teumi_types::Phase::Plan));
+            vec![
+                mode(ApprovalModeWire::Ask),
+                mode(ApprovalModeWire::ApproveAll),
+                plan,
+                mode(ApprovalModeWire::Deny),
+            ]
         }
         PickerKind::Sandbox => {
             [SandboxPolicy::Off, SandboxPolicy::Seatbelt, SandboxPolicy::Bubblewrap]
@@ -701,14 +737,6 @@ pub struct FormView {
     pub error: Option<String>,
 }
 
-/// One automation row: its name (for the remove confirmation) and the
-/// shared row text.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AutomationRow {
-    pub name: String,
-    pub text: String,
-}
-
 /// What a row of the tasks screen stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TaskTarget {
@@ -717,7 +745,15 @@ pub enum TaskTarget {
     Session { id: Uuid, branch: String },
     /// A background shell command of this session: its id and command line.
     Job { id: String, command: String, running: bool },
+    /// This chat's `/loop` (true) or `/schedule`.
+    Timer(bool),
+    /// An automation, by its name.
+    Automation(String),
 }
+
+/// The titles of the groups on the tasks screen, in their order.
+const TASK_GROUPS: [&str; 3] =
+    ["In this chat", "In their own copy of the folder", "By itself, every so often"];
 
 /// One row of the tasks screen: a background command or a task session, and
 /// the shared row text.
@@ -736,8 +772,17 @@ impl TaskRow {
     pub fn tap_step(&self, i: usize) -> NavStep {
         match self.target {
             TaskTarget::Session { id, .. } => NavStep::Attach(id),
-            TaskTarget::Job { .. } => NavStep::ShowJob(i),
+            _ => NavStep::ShowTask(i),
         }
+    }
+
+    /// The title of the group it is in.
+    pub fn group(&self) -> &'static str {
+        TASK_GROUPS[match self.target {
+            TaskTarget::Timer(_) | TaskTarget::Job { .. } => 0,
+            TaskTarget::Session { .. } => 1,
+            TaskTarget::Automation(_) => 2,
+        }]
     }
 
     /// The label of the row's control (web). A command that has ended has
@@ -746,6 +791,8 @@ impl TaskRow {
         match self.target {
             TaskTarget::Session { .. } => Some(TASK_MERGE_LABEL),
             TaskTarget::Job { running, .. } => running.then_some(JOB_STOP_LABEL),
+            TaskTarget::Timer(_) => Some(JOB_STOP_LABEL),
+            TaskTarget::Automation(_) => Some(DELETE_LABEL),
         }
     }
 }
@@ -971,10 +1018,6 @@ pub struct NavView {
     pub auth_shown: bool,
     /// The side panel is on (terminal).
     pub panel: bool,
-    /// The automation rows that match the filter, in the server's order.
-    pub automations: Vec<AutomationRow>,
-    /// Every automation the server listed (0 shows the empty state).
-    pub automations_total: usize,
     /// The task rows that match the filter, and every task's count.
     pub tasks: Vec<TaskRow>,
     pub tasks_total: usize,
@@ -1175,7 +1218,8 @@ pub struct Nav {
     auth_target: Option<String>,
     /// The first-run check ran (see [`Nav::first_run`]).
     first_run_done: bool,
-    automations: Vec<AutomationWire>,
+    /// Whether this chat has a `/loop` or a `/schedule`.
+    timer: bool,
     /// Sessions that carry a task branch (the Tasks screen's rows).
     tasks: Vec<TaskRow>,
     job_output: Option<JobOutputView>,
@@ -1212,6 +1256,8 @@ pub struct Nav {
     /// The snapshot's approval mode, sandbox and effort labels (the pickers
     /// mark them as current).
     mode_label: String,
+    /// It plans first.
+    plans: bool,
     sandbox_label: String,
     effort_label: String,
     /// The open picker's list, while one is on top.
@@ -1483,8 +1529,7 @@ impl Nav {
     /// the same in both targets.
     fn window_slots(&self) -> usize {
         use crate::screens::{
-            AUTH_SLOTS, AUTOMATION_SLOTS, CLOUD_REPO_SLOTS, MODEL_SLOTS, PORTAL_SLOTS,
-            SESSION_SLOTS, TASK_SLOTS,
+            AUTH_SLOTS, CLOUD_REPO_SLOTS, MODEL_SLOTS, PORTAL_SLOTS, SESSION_SLOTS, TASK_SLOTS,
         };
         match self.top() {
             _ if self.whole => usize::MAX,
@@ -1492,7 +1537,6 @@ impl Nav {
             Screen::Models => MODEL_SLOTS,
             Screen::Auth => AUTH_SLOTS,
             Screen::Portal => PORTAL_SLOTS,
-            Screen::Automations => AUTOMATION_SLOTS,
             Screen::Tasks => TASK_SLOTS,
             Screen::CloudRepos => CLOUD_REPO_SLOTS,
             // Settings and the pickers keep their own window
@@ -1526,8 +1570,9 @@ impl Nav {
     fn list_step(&self, step: NavStep) -> NavStep {
         let first = self.window_first();
         match step {
-            NavStep::AskRemove(i) => NavStep::AskRemove(i + first),
             NavStep::AskMerge(i) => NavStep::AskMerge(i + first),
+            NavStep::AskStop(i) => NavStep::AskStop(i + first),
+            NavStep::ShowTask(i) => NavStep::ShowTask(i + first),
             NavStep::AskDelete(i) => NavStep::AskDelete(i + first),
             NavStep::AskSettingRemove(i) => NavStep::AskSettingRemove(i + first),
             NavStep::AskAuthRemove(i) => NavStep::AskAuthRemove(i + first),
@@ -1579,6 +1624,7 @@ impl Nav {
             self.set_panel_row();
         }
         self.mode_label = snapshot.approval_mode_label.clone();
+        self.plans = snapshot.phase == teumi_types::Phase::Plan;
         self.sandbox_label = snapshot.sandbox.clone();
         self.effort_label = snapshot.effort_label.clone();
         self.auth = auth_rows(snapshot);
@@ -1608,7 +1654,7 @@ impl Nav {
         self.agents = snapshot.agents.clone();
         self.helpers = helper_rows(&snapshot.past_agents, &snapshot.agents);
         self.choose_helper();
-        self.automations = snapshot.automations.clone();
+        self.timer = snapshot.wake.is_some();
         self.last_note = snapshot.last_note.clone();
         self.personas = snapshot.personas.clone();
         self.persona = snapshot.persona.clone();
@@ -1622,9 +1668,14 @@ impl Nav {
         self.rewinds = snapshot.rewinds.clone();
         self.rewind_note = snapshot.rewind_note.clone();
         self.feedback = snapshot.feedback.clone();
-        // The core's rows (text and summary): this session's background
-        // commands, then the task sessions, whose branch comes from the
-        // session list.
+        // The core's rows (text and summary): this session's timer and
+        // background commands, then the task sessions, whose branch comes
+        // from the session list, then the automations.
+        let timer = snapshot.wake.iter().map(|wake| TaskRow {
+            target: TaskTarget::Timer(wake.rounds > 0),
+            text: wake.told(),
+            summary: String::new(),
+        });
         let jobs = snapshot.job_rows.iter().map(|row| TaskRow {
             target: TaskTarget::Job {
                 id: row.id.clone(),
@@ -1647,7 +1698,12 @@ impl Nav {
             text: row.text.clone(),
             summary: row.summary.clone(),
         });
-        self.tasks = jobs.chain(sessions).collect();
+        let automations = snapshot.automations.iter().map(|automation| TaskRow {
+            target: TaskTarget::Automation(automation.name.clone()),
+            text: automation_row(automation),
+            summary: teumi_view::short(&teumi_view::sanitize_display(&automation.prompt), 100),
+        });
+        self.tasks = timer.chain(jobs).chain(sessions).chain(automations).collect();
         self.job_output = snapshot.job_output.clone();
         if let Some(id) = &self.agent_id {
             if let Some(row) = self.helper(id) {
@@ -1756,16 +1812,6 @@ impl Nav {
         self.apply(NavStep::Open(Screen::Models))
     }
 
-    /// The automation rows that match the filter (the row text).
-    fn visible_automations(&self) -> Vec<(&AutomationWire, String)> {
-        let needle = self.filter.to_lowercase();
-        self.automations
-            .iter()
-            .map(|a| (a, automation_row(a)))
-            .filter(|(_, text)| needle.is_empty() || text.to_lowercase().contains(&needle))
-            .collect()
-    }
-
     /// The task rows that match the filter (the row text).
     fn visible_tasks(&self) -> Vec<&TaskRow> {
         let needle = self.filter.to_lowercase();
@@ -1775,10 +1821,9 @@ impl Nav {
             .collect()
     }
 
-    /// Whether an inline form is open on the automations, tasks or diff screen.
+    /// Whether an inline form is open on the tasks or diff screen.
     pub fn form_open(&self) -> bool {
-        self.form.is_some()
-            && matches!(self.top(), Screen::Automations | Screen::Tasks | Screen::Diff)
+        self.form.is_some() && matches!(self.top(), Screen::Tasks | Screen::Diff)
     }
 
     /// Whether the Tasks screen is on top.
@@ -1811,7 +1856,7 @@ impl Nav {
         }
         match &self.visible_tasks().get(self.selected)?.target {
             TaskTarget::Session { id, .. } => Some(*id),
-            TaskTarget::Job { .. } => None,
+            _ => None,
         }
     }
 
@@ -1822,7 +1867,7 @@ impl Nav {
         }
         match &self.visible_tasks().get(self.selected)?.target {
             TaskTarget::Job { id, .. } => Some(id.clone()),
-            TaskTarget::Session { .. } => None,
+            _ => None,
         }
     }
 
@@ -1851,7 +1896,6 @@ impl Nav {
             Screen::Sessions
                 | Screen::Models
                 | Screen::Portal
-                | Screen::Automations
                 | Screen::Tasks
                 | Screen::Picker
                 | Screen::CloudRepos
@@ -2108,7 +2152,6 @@ impl Nav {
             Screen::Sessions => self.visible().len(),
             Screen::Models => self.visible_models().len(),
             Screen::Settings => self.settings.len(),
-            Screen::Automations => self.visible_automations().len(),
             Screen::Tasks => self.visible_tasks().len(),
             Screen::Diff => self.diff.len(),
             Screen::Picker => self.visible_picker().len(),
@@ -2292,11 +2335,13 @@ impl Nav {
                         self.cloud.next_page = None;
                     }
                     Screen::Auth => return vec![UiAction::ListAuth],
-                    Screen::Automations => return vec![UiAction::ListAutomations],
                     // The list and, when a row is selected, its status.
                     Screen::Tasks => {
-                        let mut actions =
-                            vec![UiAction::ListSessions, UiAction::RefreshTaskStatuses];
+                        let mut actions = vec![
+                            UiAction::ListSessions,
+                            UiAction::ListAutomations,
+                            UiAction::RefreshTaskStatuses,
+                        ];
                         actions.extend(self.status_for_selected());
                         self.task_refresh_at = Some(Instant::now());
                         self.task_covered = TASK_STATUS_REFRESH_BATCH.min(self.tasks.len());
@@ -2450,8 +2495,7 @@ impl Nav {
             NavStep::OpenForm(kind) => {
                 let fits = matches!(
                     (kind, self.top()),
-                    (FormKind::Automation, Screen::Automations)
-                        | (FormKind::Task, Screen::Tasks)
+                    (FormKind::Automation | FormKind::Task, Screen::Tasks)
                         | (FormKind::DiffNote, Screen::Diff)
                 ) && (kind != FormKind::DiffNote || self.diff.takes_notes());
                 if fits {
@@ -2493,16 +2537,6 @@ impl Nav {
                 self.form = None;
                 self.form_error = None;
             }
-            NavStep::AskRemove(index) if self.top() == Screen::Automations => {
-                let found = self.visible_automations().get(index).map(|(a, _)| a.name.clone());
-                if let Some(name) = found {
-                    self.selected = index;
-                    self.pending = Some(Pending {
-                        text: delete_confirm_text(&name),
-                        actions: vec![UiAction::RemoveAutomation(name), UiAction::ListAutomations],
-                    });
-                }
-            }
             NavStep::AskMerge(index) if self.top() == Screen::Tasks => {
                 let target = self.visible_tasks().get(index).map(|r| r.target.clone());
                 if let Some(TaskTarget::Session { id, branch }) = target {
@@ -2513,20 +2547,35 @@ impl Nav {
                     });
                 }
             }
-            NavStep::AskStopJob(index) if self.top() == Screen::Tasks => {
+            NavStep::AskStop(index) if self.top() == Screen::Tasks => {
                 let target = self.visible_tasks().get(index).map(|r| r.target.clone());
-                if let Some(TaskTarget::Job { id, command, running: true }) = target {
-                    self.selected = index;
-                    self.pending = Some(Pending {
-                        text: stop_job_confirm_text(&command),
-                        actions: vec![UiAction::StopJob(id)],
-                    });
-                }
+                let (text, actions) = match target {
+                    Some(TaskTarget::Job { id, command, running: true }) => {
+                        (stop_job_confirm_text(&command), vec![UiAction::StopJob(id)])
+                    }
+                    Some(TaskTarget::Timer(looped)) => (
+                        stop_wake_confirm_text(looped),
+                        vec![UiAction::Timer(looped, "off".into())],
+                    ),
+                    Some(TaskTarget::Automation(name)) => (
+                        delete_confirm_text(&name),
+                        vec![UiAction::RemoveAutomation(name), UiAction::ListAutomations],
+                    ),
+                    _ => return Vec::new(),
+                };
+                self.selected = index;
+                self.pending = Some(Pending { text, actions });
             }
-            // A tap on a command row (web): select it and ask for its output.
-            NavStep::ShowJob(index) if self.top() == Screen::Tasks => {
+            NavStep::ShowTask(index) if self.top() == Screen::Tasks => {
                 self.selected = index;
                 return self.status_for_selected().into_iter().collect();
+            }
+            NavStep::ShowTimer(looped) => {
+                return match self.timer {
+                    // Its row is the first.
+                    true => self.apply(NavStep::Open(Screen::Tasks)),
+                    false => vec![UiAction::Timer(looped, String::new())],
+                };
             }
             NavStep::CloudEsc => {
                 if self.cloud.adding {
@@ -2845,9 +2894,14 @@ impl Nav {
             return Vec::new();
         };
         let needle = self.filter.to_lowercase();
+        // By its own word (`yolo`) or by what the row says.
+        let fits = |row: &PickerRow| {
+            let (name, about) = choice(picker_title(kind), &row.label);
+            [&row.label, &name, &about].iter().any(|text| text.to_lowercase().contains(&needle))
+        };
         picker_rows(kind, &self.picker_now())
             .into_iter()
-            .filter(|row| needle.is_empty() || row.label.to_lowercase().contains(&needle))
+            .filter(|row| needle.is_empty() || fits(row))
             .collect()
     }
 
@@ -2896,6 +2950,7 @@ impl Nav {
     fn picker_now(&self) -> PickerNow {
         PickerNow {
             mode: self.mode_label.clone(),
+            plans: self.plans,
             sandbox: self.sandbox_label.clone(),
             effort: self.effort_label.clone(),
             theme: self.theme,
@@ -3023,16 +3078,6 @@ impl Nav {
             auth_progress: self.auth_progress.clone(),
             auth_shown: self.auth_shown(),
             panel: self.panel,
-            automations: cut(
-                self.visible_automations()
-                    .into_iter()
-                    .map(|(a, text)| AutomationRow { name: a.name.clone(), text })
-                    .collect(),
-                top == Screen::Automations,
-                first,
-                slots,
-            ),
-            automations_total: self.automations.len(),
             tasks: cut(
                 self.visible_tasks().into_iter().cloned().collect(),
                 top == Screen::Tasks,
@@ -4194,19 +4239,65 @@ mod list_screen_tests {
     }
 
     #[test]
-    fn opening_automations_asks_for_the_list_and_shows_the_shared_rows() {
+    fn the_tasks_screen_holds_all_that_runs_beside_the_chat_by_kind() {
+        let mut snap = snapshot();
+        snap.wake = Some(teumi_protocol::WakeWire {
+            prompt: "check the build".into(),
+            rounds: 3,
+            ..Default::default()
+        });
+        snap.job_rows = vec![teumi_mobile_core::view::JobRowView {
+            id: "bg1".into(),
+            command: "npm run dev".into(),
+            text: "npm run dev".into(),
+            running: true,
+        }];
+        let mut nav = Nav::default();
+        nav.observe(&snap);
+        assert!(nav.apply(NavStep::Open(Screen::Tasks)).contains(&UiAction::ListAutomations));
+        let view = nav.view();
+        assert_eq!(view.tasks_total, 4);
+        let rows: Vec<_> = view.tasks.iter().map(|row| (row.group(), row.control())).collect();
+        assert_eq!(
+            rows,
+            [
+                (TASK_GROUPS[0], Some("stop")),
+                (TASK_GROUPS[0], Some("stop")),
+                (TASK_GROUPS[1], Some("merge")),
+                (TASK_GROUPS[2], Some("delete")),
+            ]
+        );
+        assert!(view.tasks[0].text.contains("check the build"), "{}", view.tasks[0].text);
+        assert_eq!(view.tasks[3].text, "nightly \u{b7} every 30 min \u{b7} last run never");
+        assert_eq!(view.tasks[3].summary, "check the build");
+        // The loop stops only after a yes, as `/loop off` stops it.
+        nav.apply(NavStep::AskStop(0));
+        assert_eq!(nav.view().confirm, Some(stop_wake_confirm_text(true)));
+        assert_eq!(nav.apply(NavStep::Confirm), vec![UiAction::Timer(true, "off".into())]);
+        // A task is merged, never stopped here.
+        nav.apply(NavStep::AskStop(2));
+        assert_eq!(nav.view().confirm, None);
+    }
+
+    #[test]
+    fn a_bare_loop_shows_the_one_that_runs_or_how_one_is_written() {
         let mut nav = Nav::default();
         nav.observe(&snapshot());
-        assert_eq!(nav.apply(NavStep::Open(Screen::Automations)), vec![UiAction::ListAutomations]);
+        let asked = nav.apply(NavStep::ShowTimer(true));
+        assert_eq!(asked, vec![UiAction::Timer(true, String::new())]);
+        assert_eq!(nav.top(), Screen::Chat);
+        let mut snap = snapshot();
+        snap.wake = Some(teumi_protocol::WakeWire { prompt: "tidy".into(), ..Default::default() });
+        nav.observe(&snap);
+        nav.apply(NavStep::ShowTimer(false));
+        assert_eq!(nav.top(), Screen::Tasks);
         let view = nav.view();
-        assert_eq!(view.automations_total, 1);
-        assert_eq!(view.automations[0].name, "nightly");
-        assert_eq!(view.automations[0].text, "nightly \u{b7} every 30 min \u{b7} last run never");
+        assert_eq!((view.selected, &view.tasks[0].target), (0, &TaskTarget::Timer(false)));
     }
 
     #[test]
     fn the_automation_form_refuses_an_interval_below_the_floor_and_keeps_its_text() {
-        let mut nav = nav_on(Screen::Automations);
+        let mut nav = nav_on(Screen::Tasks);
         assert!(nav.apply(NavStep::OpenForm(FormKind::Automation)).is_empty());
         type_text(&mut nav, "backup");
         nav.apply(NavStep::FormEnter);
@@ -4222,7 +4313,7 @@ mod list_screen_tests {
 
     #[test]
     fn a_valid_automation_form_sends_the_add_then_a_refresh_and_closes() {
-        let mut nav = nav_on(Screen::Automations);
+        let mut nav = nav_on(Screen::Tasks);
         nav.apply(NavStep::OpenForm(FormKind::Automation));
         type_text(&mut nav, "backup");
         nav.apply(NavStep::FormNext);
@@ -4247,19 +4338,20 @@ mod list_screen_tests {
 
     #[test]
     fn escape_closes_the_form_and_a_second_escape_leaves_the_screen() {
-        let mut nav = nav_on(Screen::Automations);
+        let mut nav = nav_on(Screen::Tasks);
         nav.apply(NavStep::OpenForm(FormKind::Automation));
         nav.apply(NavStep::FormCancel);
         assert!(nav.view().form.is_none());
-        assert_eq!(nav.top(), Screen::Automations);
+        assert_eq!(nav.top(), Screen::Tasks);
         nav.apply(NavStep::Back);
         assert_eq!(nav.top(), Screen::Chat);
     }
 
     #[test]
     fn remove_asks_first_and_the_confirmation_sends_the_remove_and_a_refresh() {
-        let mut nav = nav_on(Screen::Automations);
-        nav.apply(NavStep::AskRemove(0));
+        let mut nav = nav_on(Screen::Tasks);
+        // After the one task session.
+        nav.apply(NavStep::AskStop(1));
         assert_eq!(nav.view().confirm.as_deref(), Some("delete nightly? y / n"));
         assert_eq!(
             nav.apply(NavStep::Confirm),
@@ -4276,12 +4368,13 @@ mod list_screen_tests {
             opened,
             vec![
                 UiAction::ListSessions,
+                UiAction::ListAutomations,
                 UiAction::RefreshTaskStatuses,
                 UiAction::TaskStatusOf(Uuid::from_u128(1)),
             ]
         );
         let view = nav.view();
-        assert_eq!(view.tasks_total, 1);
+        assert_eq!(view.tasks_total, 2, "the plain chat is not one");
         assert_eq!(view.tasks[0].text, "fix parser \u{b7} task/fix \u{b7} running");
         assert_eq!(nav.selected_task(), Some(Uuid::from_u128(1)));
     }
@@ -4324,7 +4417,11 @@ mod list_screen_tests {
         // Opening the screen asks for the first row's output.
         let opened = nav.apply(NavStep::Open(Screen::Tasks));
         assert!(opened.contains(&UiAction::JobOutput("bg2".into())), "{opened:?}");
-        assert_eq!(nav.view().tasks.len(), 3, "commands first, then task sessions");
+        assert_eq!(
+            nav.view().tasks.len(),
+            4,
+            "commands first, then task sessions, then automations"
+        );
         assert_eq!(nav.selected_task(), None, "enter attaches nothing here");
         assert!(nav.view().job_output.is_empty());
         snap.job_output = Some(JobOutputView::new("bg2".into(), "ready on :3000\n", false));
@@ -4334,11 +4431,11 @@ mod list_screen_tests {
         assert_eq!(nav.apply(NavStep::Move(1)), vec![UiAction::JobOutput("bg1".into())]);
         assert!(nav.view().job_output.is_empty());
 
-        nav.apply(NavStep::AskStopJob(1));
+        nav.apply(NavStep::AskStop(1));
         assert_eq!(nav.view().confirm, None, "it has already ended");
         nav.apply(NavStep::AskMerge(0));
         assert_eq!(nav.view().confirm, None, "a command has no branch");
-        nav.apply(NavStep::AskStopJob(0));
+        nav.apply(NavStep::AskStop(0));
         assert_eq!(nav.view().confirm, Some(stop_job_confirm_text("npm run dev")));
         assert_eq!(nav.apply(NavStep::Confirm), vec![UiAction::StopJob("bg2".into())]);
         let view = nav.view();
@@ -4395,13 +4492,37 @@ mod picker_tests {
         let view = nav.view();
         assert_eq!(view.screen, Screen::Picker);
         assert_eq!(view.picker_title, "approval mode");
-        assert_eq!(labels(&nav), ["ask", "yolo", "deny"]);
+        assert_eq!(labels(&nav), ["ask", "yolo", "plan", "deny"]);
         assert!(view.picker[0].current && !view.picker[1].current);
         assert_eq!(view.selected, 0);
         nav.apply(NavStep::Move(1));
         let sent = nav.apply(NavStep::PickRow(1));
         assert_eq!(sent, vec![UiAction::SetApprovalMode(ApprovalModeWire::ApproveAll)]);
         assert_eq!(nav.top(), Screen::Chat);
+    }
+
+    #[test]
+    fn planning_is_one_of_the_modes() {
+        let mut nav = Nav::default();
+        nav.observe(&base());
+        nav.apply(NavStep::OpenPicker(PickerKind::Mode));
+        // By what its row says, not only by its word.
+        for c in "looks around".chars() {
+            nav.apply(NavStep::Filter(c));
+        }
+        assert_eq!(labels(&nav), ["plan"]);
+        let sent = nav.apply(NavStep::PickRow(0));
+        assert_eq!(sent, vec![UiAction::SetPhase(teumi_types::Phase::Plan)]);
+
+        let mut nav = Nav::default();
+        nav.observe(&ViewModelSnapshot { phase: teumi_types::Phase::Plan, ..base() });
+        nav.apply(NavStep::OpenPicker(PickerKind::Mode));
+        let view = nav.view();
+        let marked: Vec<_> =
+            view.picker.iter().filter(|r| r.current).map(|r| r.label.as_str()).collect();
+        assert_eq!((marked, view.selected), (vec!["plan"], 2));
+        let sent = nav.apply(NavStep::PickRow(0));
+        assert_eq!(sent, vec![UiAction::SetApprovalMode(ApprovalModeWire::Ask)]);
     }
 
     #[test]

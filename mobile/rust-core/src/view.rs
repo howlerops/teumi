@@ -1143,10 +1143,7 @@ pub fn kill_confirm_text(label: &str) -> String {
 /// the form against this before sending; the server stays the authority, and
 /// its refusal arrives as the snapshot's last error.
 pub const AUTOMATION_MIN_INTERVAL_MINUTES: u32 = 5;
-pub const AUTOMATIONS_TITLE_LABEL: &str = "automations";
-pub const AUTOMATIONS_EMPTY_LABEL: &str = "no automations yet";
-pub const AUTOMATIONS_NO_MATCH_LABEL: &str = "no automations match";
-pub const AUTOMATION_ADD_LABEL: &str = "add";
+pub const AUTOMATION_ADD_LABEL: &str = "new automation";
 pub const AUTOMATION_NAME_LABEL: &str = "name";
 pub const AUTOMATION_PROMPT_LABEL: &str = "prompt";
 pub const AUTOMATION_INTERVAL_LABEL: &str = "every (minutes)";
@@ -1182,9 +1179,9 @@ pub fn automation_interval_error(text: &str) -> Option<String> {
     }
 }
 
-pub const TASKS_TITLE_LABEL: &str = "tasks";
-pub const TASKS_EMPTY_LABEL: &str = "no tasks or background commands yet";
-pub const TASKS_NO_MATCH_LABEL: &str = "no tasks match";
+pub const TASKS_TITLE_LABEL: &str = "beside this chat";
+pub const TASKS_EMPTY_LABEL: &str = "nothing runs beside this chat";
+pub const TASKS_NO_MATCH_LABEL: &str = "nothing fits that";
 pub const TASK_NEW_LABEL: &str = "new task";
 pub const TASK_TITLE_LABEL: &str = "title";
 pub const TASK_MERGE_LABEL: &str = "merge";
@@ -1339,6 +1336,12 @@ fn job_rows(jobs: &[teumi_types::BackgroundJob]) -> Vec<JobRowView> {
 /// The stop confirmation of a background command.
 pub fn stop_job_confirm_text(command: &str) -> String {
     format!("{JOB_STOP_LABEL} `{command}`? {CONFIRM_YES_LABEL} / {CONFIRM_NO_LABEL}")
+}
+
+/// The confirmation before this chat's `/loop` or `/schedule` is taken off.
+pub fn stop_wake_confirm_text(looped: bool) -> String {
+    let what = if looped { "the loop" } else { "the schedule" };
+    format!("{JOB_STOP_LABEL} {what}? {CONFIRM_YES_LABEL} / {CONFIRM_NO_LABEL}")
 }
 
 /// The latest `task_status` answer kept per task session: what the task
@@ -2022,6 +2025,21 @@ pub fn mode_step(
     teumi_protocol::ConfigPatch {
         approval_mode: mode,
         phase,
+        ..Default::default()
+    }
+}
+
+/// What picking one way to work changes (`/mode ask`, a row of the mode
+/// picker): planning is one of those ways, so it ends. While a plan waits for
+/// an answer it stays, and the pick is how the work goes after a yes.
+pub fn mode_pick(
+    mode: ApprovalModeWire,
+    phase: Phase,
+    plan_waits: bool,
+) -> teumi_protocol::ConfigPatch {
+    teumi_protocol::ConfigPatch {
+        approval_mode: Some(mode),
+        phase: (phase == Phase::Plan && !plan_waits).then_some(Phase::Build),
         ..Default::default()
     }
 }
@@ -3460,6 +3478,8 @@ pub struct ViewModelSnapshot {
     /// Background shell commands for the same screen, newest first, running
     /// ones before settled ones.
     pub job_rows: Vec<JobRowView>,
+    /// This chat's `/loop` or `/schedule`, when one is set.
+    pub wake: Option<teumi_protocol::WakeWire>,
     /// The output last asked for (`job_output`).
     pub job_output: Option<JobOutputView>,
     pub last_seq: u64,
@@ -3791,6 +3811,7 @@ impl ViewModelSnapshot {
                 })
                 .collect(),
             job_rows: job_rows(&vm.jobs),
+            wake: vm.wake.clone(),
             job_output: vm.job_output.clone(),
             last_seq: vm.last_seq,
             last_error: vm
@@ -5828,6 +5849,20 @@ mod tests {
             approves(Some(Deny))[0],
             (asks, PlanStep::Approve(Some(Ask)))
         );
+    }
+
+    #[test]
+    fn picking_a_mode_ends_planning_unless_a_plan_waits_for_an_answer() {
+        use ApprovalModeWire::Ask;
+        let phase = |phase, waits| mode_pick(Ask, phase, waits).phase;
+        assert_eq!(phase(Phase::Plan, false), Some(Phase::Build));
+        assert_eq!(
+            phase(Phase::Plan, true),
+            None,
+            "the pick is for after the yes"
+        );
+        assert_eq!(phase(Phase::Build, false), None);
+        assert_eq!(mode_pick(Ask, Phase::Plan, true).approval_mode, Some(Ask));
     }
 
     #[test]
