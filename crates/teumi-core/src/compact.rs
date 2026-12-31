@@ -8,6 +8,7 @@
 //! a compaction runs and when a session is reconstructed from its event log.
 
 use crate::{Role, SessionEvent};
+use std::borrow::Cow;
 
 /// The stable summarizer system prompt (X2). Terse on purpose: it is the
 /// system prompt of every compaction call, and its fixed output shape
@@ -259,6 +260,7 @@ fn render_events<'a>(
             | SessionEvent::Progress { .. }
             | SessionEvent::Changes { .. }
             | SessionEvent::OutputDropped { .. }
+            | SessionEvent::LongMessagesCut { .. }
             | SessionEvent::Usage { .. } => {}
         }
     }
@@ -414,6 +416,85 @@ fn middle_cut(text: &str, max: usize) -> String {
     format!(
         "{head}\n[... {} bytes of this message left out ...]\n{}",
         start - head.len(),
+        &text[start..]
+    )
+}
+
+/// A message of the user longer than this has something pasted in it: hardly
+/// anybody types 700 words into a chat.
+const LONG_MESSAGE_BYTES: usize = 4_000;
+/// What stays of each end of one: people write before a paste, and after it.
+const LONG_MESSAGE_END_BYTES: usize = 1_000;
+
+/// The user's long messages that the model has answered, whole.
+pub(crate) fn long_messages(events: &[SessionEvent]) -> Vec<&str> {
+    let answered = answered(events);
+    let long = events[..answered].iter().filter_map(|event| match event {
+        SessionEvent::Task { text, .. } if text.len() > LONG_MESSAGE_BYTES => Some(text.as_str()),
+        _ => None,
+    });
+    long.collect()
+}
+
+/// How many of `events` come before the model's last answer.
+fn answered(events: &[SessionEvent]) -> usize {
+    let answer = |event: &SessionEvent| matches!(event, SessionEvent::Message { message, .. } if message.role == Role::Assistant);
+    events.iter().rposition(answer).unwrap_or(0)
+}
+
+/// The file that keeps a long message, in the folder of its session.
+pub(crate) fn message_file(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+    format!("message-{}.txt", &digest[..12])
+}
+
+/// `events` as the model reads them: the long messages from before the user's
+/// last `/compact` are cut ([`SessionEvent::LongMessagesCut`]).
+pub(crate) fn with_long_messages_cut(events: Cow<'_, [SessionEvent]>) -> Cow<'_, [SessionEvent]> {
+    let cut = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            SessionEvent::LongMessagesCut { folder } => Some((at, folder.clone())),
+            _ => None,
+        });
+    let Some((at, folder)) = cut else {
+        return events;
+    };
+    let before = answered(&events[..at]);
+    let mut events = events.into_owned();
+    for event in &mut events[..before] {
+        if let SessionEvent::Task { text, .. } = event {
+            if text.len() > LONG_MESSAGE_BYTES {
+                *text = cut_message(text, folder.as_deref());
+            }
+        }
+    }
+    Cow::Owned(events)
+}
+
+fn cut_message(text: &str, folder: Option<&str>) -> String {
+    let head = slice_char_boundary(text, LONG_MESSAGE_END_BYTES);
+    let mut start = text.len() - LONG_MESSAGE_END_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let left_out = start - head.len();
+    let whole = match folder {
+        Some(folder) => {
+            let file = std::path::Path::new(folder).join(message_file(text));
+            format!(
+                "the whole message is in {}: read what you need of it there",
+                file.display()
+            )
+        }
+        None => "ask the user when you need it".to_string(),
+    };
+    format!(
+        "{head}\n[... {left_out} bytes of this message left out when the user had the chat \
+         summed up; {whole} ...]\n{}",
         &text[start..]
     )
 }

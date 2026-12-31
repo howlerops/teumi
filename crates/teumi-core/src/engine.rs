@@ -865,15 +865,17 @@ pub(crate) fn resolve_inside(
     resolved.starts_with(&base).then_some(resolved)
 }
 
-/// The events a resumed run may see: after a rewind ([`rewind_range`]), and
-/// without the tool output that was dropped (`/context drop`).
+/// The events a resumed run may see: after a rewind ([`rewind_range`]),
+/// without the tool output that was dropped (`/context drop`), and with the
+/// long messages cut that `/compact` cut.
 fn rewind_view<'a>(
     events: &'a [SessionEvent],
     cut: Option<u64>,
     end: Option<u64>,
     earlier: &[(u64, u64)],
 ) -> std::borrow::Cow<'a, [SessionEvent]> {
-    crate::context_use::without_dropped(rewind_range(events, cut, end, earlier))
+    let events = rewind_range(events, cut, end, earlier);
+    compact::with_long_messages_cut(crate::context_use::without_dropped(events))
 }
 
 /// The events a resumed run may see after a rewind. No cut: everything.
@@ -6798,10 +6800,19 @@ impl Engine {
         // The next turn's model decides the bitmap gate; the default model
         // is the session's model when no run has selected another.
         let next_model = self.config.default_model.clone();
-        match self
+        // The summary is made of the whole messages; they are cut after it.
+        let done = self
             .compact_events(session_id, "", &events, &next_model, focus, None)
-            .await?
-        {
+            .await?;
+        let cut = self.cut_long_messages(session_id, &events).await?;
+        let rebuilt = match (cut, &done) {
+            (true, _) => Some(resumed_transcript(
+                &self.rewound_events(session_id).await?,
+                self.config.compaction.tail_messages,
+            )),
+            (false, done) => done.as_ref().map(|done| done.transcript.clone()),
+        };
+        match rebuilt {
             None => Ok(CompactOutcome {
                 compacted: false,
                 tokens_before,
@@ -6809,17 +6820,43 @@ impl Engine {
                 usage: Usage::default(),
                 note: "nothing to compact: history fits in the kept tail".into(),
             }),
-            Some(done) => {
-                let tokens_after = estimate_context_tokens(&system, &tool_specs, &done.transcript);
+            Some(transcript) => {
+                let tokens_after = estimate_context_tokens(&system, &tool_specs, &transcript);
                 Ok(CompactOutcome {
                     compacted: true,
                     tokens_before,
                     tokens_after,
-                    usage: done.usage,
+                    usage: done.map(|done| done.usage).unwrap_or_default(),
                     note: format!("compacted: {tokens_before} -> {tokens_after} tokens"),
                 })
             }
         }
+    }
+
+    /// Cuts the long messages of the user in what the model reads, and keeps
+    /// each whole beside the session. Whether there were any.
+    async fn cut_long_messages(
+        &self,
+        session_id: SessionId,
+        events: &[SessionEvent],
+    ) -> Result<bool> {
+        let texts: Vec<(String, String)> = compact::long_messages(events)
+            .into_iter()
+            .map(|text| (compact::message_file(text), text.to_string()))
+            .collect();
+        if texts.is_empty() {
+            return Ok(false);
+        }
+        let folder = match self.store.keep_texts(session_id, &texts) {
+            Ok(folder) => folder.map(|folder| folder.display().to_string()),
+            Err(error) => {
+                tracing::warn!(session = %session_id, %error, "long messages stay whole");
+                return Ok(false);
+            }
+        };
+        let event = SessionEvent::LongMessagesCut { folder };
+        self.store.append(session_id, &event).await?;
+        Ok(true)
     }
 
     /// The session's context occupancy (H9b). `used` is the pre-flight
@@ -7120,7 +7157,7 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             | SessionEvent::CommandStarted { .. }
             | SessionEvent::Changes { .. } => {}
             // Already applied to the results (`context_use::without_dropped`).
-            SessionEvent::OutputDropped { .. } => {}
+            SessionEvent::OutputDropped { .. } | SessionEvent::LongMessagesCut { .. } => {}
             SessionEvent::Rewound { note, .. } => {
                 if !note.is_empty() {
                     messages.push(Message::user(note.clone()));

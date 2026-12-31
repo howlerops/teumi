@@ -167,6 +167,11 @@ impl Inner {
         self.root.join(format!("{id}.meta.json"))
     }
 
+    /// See [`SessionStore::keep_texts`].
+    fn texts_folder(&self, id: SessionId) -> PathBuf {
+        self.root.join(format!("{id}.texts"))
+    }
+
     /// The messages that wait in the session, as a JSON list; no file, none.
     fn waiting_path(&self, id: SessionId) -> PathBuf {
         self.root.join(format!("{id}.waiting.json"))
@@ -678,6 +683,7 @@ impl Inner {
         let jsonl = base.with_extension("jsonl");
         let meta = base.with_extension("meta.json");
         let rewind = base.with_extension("rewind");
+        let _ = std::fs::remove_dir_all(self.texts_folder(id));
         let mut existed = false;
         for path in [jsonl, meta, rewind, self.waiting_path(id)] {
             match std::fs::remove_file(&path) {
@@ -935,6 +941,22 @@ impl SessionStore for JsonlSessionStore {
         let data = serde_json::to_string(messages)
             .map_err(|e| Error::Session(format!("could not serialize messages: {e}")))?;
         self.inner.replace_file(&path, &data)
+    }
+
+    fn keep_texts(&self, id: SessionId, texts: &[(String, String)]) -> Result<Option<PathBuf>> {
+        self.inner.ensure_root()?;
+        let folder = self.inner.texts_folder(id);
+        let fail = |e: std::io::Error| {
+            Error::Session(format!("could not create {}: {e}", folder.display()))
+        };
+        match private_dir_builder().create(&folder) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(fail(e)),
+            _ => {}
+        }
+        for (name, text) in texts {
+            self.inner.replace_file(&folder.join(name), text)?;
+        }
+        Ok(Some(std::path::absolute(&folder).map_err(fail)?))
     }
 
     /// Fork at a user turn (Program V4): create the new transcript, record
