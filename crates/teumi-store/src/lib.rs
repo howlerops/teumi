@@ -982,7 +982,11 @@ impl SessionStore for JsonlSessionStore {
         let events = teumi_core::branch::live_events(&events);
         let (cut, kept) = teumi_core::rewind::fork_cut(&events, turn)
             .map_err(|e| Error::Session(format!("fork of {from}: {e}")))?;
-        let meta = self.create_session(&format!("fork of {from}")).await?;
+        let of = match self.inner.read_meta(from) {
+            Ok(meta) if !meta.title.trim().is_empty() => meta.title,
+            _ => from.to_string(),
+        };
+        let meta = self.create_session(&format!("fork of {of}")).await?;
         let id = meta.id;
         let origin = ForkOrigin {
             parent: from,
@@ -1896,6 +1900,7 @@ mod fork_lineage_tests {
                 turn: 2
             })
         );
+        assert_eq!(meta.title, "fork of source");
         // The message counter follows the copied tasks and messages, not
         // the source's.
         assert_eq!(meta.message_count, 4);

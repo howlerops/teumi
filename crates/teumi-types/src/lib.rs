@@ -1064,9 +1064,6 @@ pub const PLAN_REVIEW_PREFIX: &str = "Plan review:";
 /// The task that a yes to a plan starts. What the user adds follows it.
 pub const APPROVED_PLAN_TASK: &str = "Execute the approved plan.";
 
-/// The suffix `/plan <task>` appends to the task.
-pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
-
 /// How the task that `/retry` sends begins. Clients show it as a harness
 /// note, not as the user's words.
 pub const RETRY_PREFIX: &str = "[retry]";
@@ -1085,9 +1082,26 @@ pub const SKILL_BLOCK_OPEN: &str = "\n\n<skill name=\"";
 /// What closes it; the expanded task ends here.
 pub const SKILL_BLOCK_CLOSE: &str = "\n</skill>";
 
-/// What a client shows of a task: the typed line of an expanded
-/// `/skill-name`, any other task unchanged.
+/// What `/plan <task>` puts under the task.
+pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
+/// How the note begins and ends that a goal put under each task until Teumi
+/// 0.1.22. Sessions of then still have it.
+pub const GOAL_NOTE_OPEN: &str = "\n\n(Goal for this run: ";
+pub const GOAL_NOTE_CLOSE: &str = "with the exact line: GOAL COMPLETE)";
+
+/// What a client shows of a task: the line the user typed, without what
+/// `/plan`, a goal or an expanded `/skill-name` put under it. Any other task
+/// is unchanged.
 pub fn typed_task(text: &str) -> &str {
+    let mut text = text;
+    if text.ends_with(GOAL_NOTE_CLOSE) {
+        text = text
+            .rsplit_once(GOAL_NOTE_OPEN)
+            .map_or(text, |(typed, _)| typed);
+    }
+    if let Some(typed) = text.strip_suffix(PLAN_SUFFIX) {
+        text = typed.trim_end();
+    }
     if !text.starts_with('/') || !text.trim_end().ends_with(SKILL_BLOCK_CLOSE) {
         return text;
     }

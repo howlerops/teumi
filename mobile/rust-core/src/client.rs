@@ -830,7 +830,7 @@ impl RemoteClient {
     /// [`Self::attached_session`] as a request error when there is none.
     fn require_session(&self) -> Result<Uuid, ClientError> {
         self.attached_session()
-            .ok_or_else(|| ClientError::Request("no session attached".into()))
+            .ok_or_else(|| ClientError::Request(crate::view::NO_SESSION_LABEL.into()))
     }
 
     /// Shows a call the client could not make (it was never sent) in
@@ -2825,7 +2825,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             if vm.sync_said.starts_with(crate::view::SYNC_WORKING) {
                 vm.sync_said = format!("{} {text}", crate::view::SYNC_WORKING);
             }
-            vm.last_note = Some(text);
+            vm.last_note = Some(crate::view::fork_note(&text).unwrap_or(text));
             vm.note_seq += 1;
         }
         // H3d: a background sub-agent settled. The shared view wording goes
@@ -2923,6 +2923,11 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
             teumi_view::model_pinned_note(model)
         });
     }
+    // Counted, so that the same words said again show again.
+    if let Some(note) = crate::view::setting_note(vm, patch) {
+        vm.last_note = Some(note);
+        vm.note_seq += 1;
+    }
     // A run whose first turn has not named its model yet was started on the
     // one shown so far.
     let moves = patch.serving.is_some() || patch.model.is_some();
@@ -2965,10 +2970,6 @@ fn apply_config(vm: &mut SessionViewModel, patch: &ConfigPatch) {
         vm.secrets = secrets.clone();
     }
     if let Some(goal) = &patch.goal {
-        // One that is met says so in the conversation; `/goal off` here.
-        if goal.is_empty() && !vm.goal.is_empty() && !vm.running {
-            vm.last_note = Some(teumi_types::goal::CLEARED.into());
-        }
         vm.goal = goal.clone();
     }
     if let Some(persona) = &patch.persona {
@@ -3175,6 +3176,67 @@ mod tests {
         let snap = folded_all(vec![snapshot, catalog, switched, cleared]);
         assert!(snap.personas.iter().all(|p| !p.current));
         assert_eq!(snap.persona, None);
+    }
+
+    #[test]
+    fn a_setting_that_changes_says_so_and_an_approved_plan_does_not() {
+        let set = |patch| Frame::event(None, 0, Payload::ConfigChanged { patch });
+        let said = |frames: Vec<Frame>| folded_all(frames).last_note.unwrap_or_default();
+        let phase = |phase| {
+            set(ConfigPatch {
+                phase: Some(phase),
+                ..ConfigPatch::default()
+            })
+        };
+        let goal = |goal: &str| {
+            set(ConfigPatch {
+                goal: Some(goal.into()),
+                ..ConfigPatch::default()
+            })
+        };
+        let ask = || {
+            set(ConfigPatch {
+                approval_mode: Some(ApprovalModeWire::Ask),
+                ..ConfigPatch::default()
+            })
+        };
+        assert!(said(vec![phase(Phase::Plan)]).starts_with("plans first"));
+        assert_eq!(
+            said(vec![phase(Phase::Plan), ask()]),
+            "asks before it edits files or runs commands, once it is done planning"
+        );
+        assert_eq!(
+            said(vec![goal("all green"), goal("")]),
+            "goal taken off: all green"
+        );
+        assert!(said(vec![goal("")]).starts_with("no goal is set"));
+        let effort = set(ConfigPatch {
+            effort: Some(Effort::High),
+            ..ConfigPatch::default()
+        });
+        assert_eq!(
+            said(vec![effort]),
+            "thinking effort: high, from the next message"
+        );
+        // The user has just said yes to the plan: the work speaks for itself.
+        let items = vec![teumi_types::PlanItem {
+            text: "Add it".into(),
+            done_criteria: String::new(),
+            status: "pending".into(),
+        }];
+        let approved = vec![
+            phase(Phase::Plan),
+            Frame::event(None, 1, Payload::PlanProposed { items }),
+            phase(Phase::Build),
+        ];
+        assert!(!said(approved).contains("starts working"));
+        let note = Payload::Note {
+            text: "forked a -> b".into(),
+        };
+        assert_eq!(
+            said(vec![Frame::event(None, 0, note)]),
+            "copied this chat: /sessions has the copy, and you stay in this one"
+        );
     }
 
     #[test]

@@ -33,8 +33,8 @@ use crate::review;
 use crate::subagent::{self, ChildOwner};
 use crate::worktree::{self, MergeOutcome};
 use crate::{
-    ActionKind, Engine, Error, Message, Result, RunSummary, SessionEvent, SessionId, ToolCtx,
-    ToolOutcome, Usage,
+    ActionKind, Engine, Error, Message, Phase, Result, RunSummary, SessionEvent, SessionId,
+    ToolCtx, ToolOutcome, Usage,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -474,6 +474,14 @@ impl Engine {
         }
         opts.check()
             .map_err(|message| Error::Config(message, "use 1 to 5 workers".into()))?;
+        // The workers commit to the user's branch, and the plan phase says
+        // that nothing is changed.
+        if self.config.phase() == Phase::Plan {
+            return Err(Error::Config(
+                "team mode changes files and commits them, and this session only plans".into(),
+                "/build first, then /team".into(),
+            ));
+        }
         let main = self.config.working_dir.clone();
         let Some(base) = worktree::head_sha(&main).await else {
             return Err(Error::Config(
@@ -1369,6 +1377,19 @@ mod tests {
             h.engine.run_task("/team 9 too many").await.is_err(),
             "size cap"
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_only_plans_starts_no_team() {
+        let dir = repo();
+        let h = harness(dir.path(), plan_and_workers(TWO_FILES), None, |config| {
+            config.phase = Phase::Plan;
+        });
+        let refused = h.engine.run_task("/team 2 make the files").await;
+        let said = refused.unwrap_err().to_string();
+        assert!(said.contains("only plans"), "{said}");
+        assert!(!dir.path().join("b.txt").exists());
+        assert!(!dir.path().join(".teumi").exists(), "no workspace either");
     }
 
     #[tokio::test]

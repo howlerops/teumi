@@ -3209,6 +3209,17 @@ impl Host {
                 self.preview_step(step);
                 true
             }
+            // Sent like any message: the box empties, and Up brings it back.
+            #[cfg(not(target_arch = "wasm32"))]
+            Routed::Action(action @ UiAction::DecidePlan { note: Some(_), .. }) => {
+                record_sent(composer_text().trim());
+                set_draft("");
+                self.nav.set_text("");
+                self.scroll(ScrollStep::Bottom);
+                self.act(action);
+                self.notify();
+                true
+            }
             Routed::Action(action) => {
                 arm_plan_clear(&action);
                 if matches!(action, UiAction::Queue(_)) {

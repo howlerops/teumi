@@ -754,7 +754,7 @@ pub const AGENT_STEER_PLACEHOLDER: &str = "steer this agent";
 pub const AGENT_ENDED_LABEL: &str = "ended";
 pub const AGENT_NONE_LABEL: &str = "no agent";
 /// Shown when a session call runs with no session attached.
-pub const NO_SESSION_LABEL: &str = "no session attached";
+pub const NO_SESSION_LABEL: &str = "nothing here yet: send a message first";
 /// The sessions screen's delete control (Packet C3f).
 pub const DELETE_LABEL: &str = "delete";
 
@@ -1386,6 +1386,82 @@ pub fn style_note(style: Option<&str>) -> String {
         "output style: {}, from the next message",
         style.unwrap_or(STYLE_DEFAULT)
     )
+}
+
+/// What a client says after `/fork`. The server's note has the two ids, which
+/// say nothing to a person.
+pub fn fork_note(text: &str) -> Option<String> {
+    let ids = text.strip_prefix("forked ")?.split_once(" -> ")?;
+    let bare = |id: &str| !id.contains(char::is_whitespace);
+    (bare(ids.0) && bare(ids.1))
+        .then(|| "copied this chat: /sessions has the copy, and you stay in this one".into())
+}
+
+/// What a client says when a setting changed that its status line shows late,
+/// in passing or not at all. A model and a style have words of their own, and
+/// going from an approved plan to the work is what the user just said yes to.
+pub fn setting_note(vm: &SessionViewModel, patch: &ConfigPatch) -> Option<String> {
+    // The run in progress keeps the settings it started with.
+    let when = if vm.running {
+        ", from your next message"
+    } else {
+        ""
+    };
+    let next = ", from the next message";
+    if let Some(phase) = patch.phase {
+        return match phase {
+            Phase::Plan => Some(format!(
+                "plans first and changes nothing until you say so{when}; /build ends it"
+            )),
+            Phase::Build if vm.plan_pending.is_some() => None,
+            Phase::Build => Some(format!("starts working right away again{when}")),
+        };
+    }
+    if let Some(mode) = patch.approval_mode {
+        let does = match mode {
+            ApprovalModeWire::Ask => "asks before it edits files or runs commands",
+            ApprovalModeWire::ApproveAll => "works without asking",
+            ApprovalModeWire::Deny => "only reads",
+        };
+        let when = match vm.phase {
+            Phase::Plan => ", once it is done planning",
+            Phase::Build => when,
+        };
+        return Some(format!("{does}{when}"));
+    }
+    if patch.clear_effort || patch.effort.is_some() {
+        let effort = patch.effort.filter(|_| !patch.clear_effort);
+        let effort = effort.map_or("the model's own", |effort| effort.label());
+        return Some(format!("thinking effort: {effort}{next}"));
+    }
+    if let Some(policy) = patch.sandbox {
+        return Some(match policy {
+            teumi_types::SandboxPolicy::Off => {
+                format!("sandbox off: commands can reach the whole computer{when}")
+            }
+            on => format!(
+                "sandbox {}: commands stay in this folder{when}",
+                sandbox_label(on)
+            ),
+        });
+    }
+    if let Some(persona) = &patch.persona {
+        return Some(match persona.as_str() {
+            "" => format!("no persona{next}"),
+            name => format!("works as {name}{next}"),
+        });
+    }
+    if let Some(goal) = &patch.goal {
+        return match (goal.trim(), vm.goal.trim()) {
+            // `/goal <text>` is a message, and one that is met is told of at
+            // the end of the work: both say so in the conversation.
+            _ if vm.running => None,
+            ("", "") => Some("no goal is set: /goal and what must be true at the end".into()),
+            ("", was) => Some(format!("goal taken off: {was}")),
+            _ => Some("goal set: work goes on until it is true, /goal off ends it".into()),
+        };
+    }
+    None
 }
 
 /// One `/skills` row. `shown` = the model sees it.
