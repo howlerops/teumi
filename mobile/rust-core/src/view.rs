@@ -5537,6 +5537,16 @@ mod tests {
         fold_turn_done(&mut vm, &mut fold, &summary(&answer));
         assert_eq!(vm.history.len(), rows, "{:?}", vm.history);
 
+        // Nor an answer whose first part the output limit cut off.
+        let mut fold = FoldState::default();
+        let mut vm = SessionViewModel::default();
+        for said in ["Steps 1 to 5. ", " Step 6."] {
+            fold.fold_event(&mut vm, message(said));
+        }
+        let rows = vm.history.len();
+        fold_turn_done(&mut vm, &mut fold, &summary("Steps 1 to 5.\nStep 6."));
+        assert_eq!(vm.history.len(), rows, "{:?}", vm.history);
+
         // Also when the link came back between the two.
         let live = LiveState {
             running: true,

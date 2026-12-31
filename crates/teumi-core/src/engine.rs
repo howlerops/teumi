@@ -1301,6 +1301,18 @@ const OUTPUT_CAP_NUDGE: &str = "Your last response was cut off by the output tok
      and keep each tool call small: write a large file in several steps (create it, then append \
      or edit) instead of one call.";
 
+/// An answer whose first part, `before`, the output cap cut off: both parts,
+/// or `text` alone when it says all of it again. Whitespace stands between
+/// them, by which a client knows the two messages in the run's answer and
+/// does not show it a second time.
+fn with_cut_off(before: &str, text: &str) -> String {
+    let before = before.trim_end();
+    if before.is_empty() || text.contains(before.trim_start()) {
+        return text.to_string();
+    }
+    format!("{before}\n{}", text.trim_start())
+}
+
 /// System-prompt addendum for the escalation turn (verify-failure
 /// escalation): one appended block, not a rebuilt prompt, so the escalated
 /// model sees the same identity/tool contract the run used and only the
@@ -1438,6 +1450,9 @@ struct RunLoopState {
     verify_rounds: u32,
     /// Responses cut off by the output cap that were answered with a nudge.
     output_cap_rounds: u32,
+    /// The text of an answer that the output cap cut off, until the response
+    /// that goes on from it: the run's answer is both ([`with_cut_off`]).
+    cut_off: String,
     /// Whether the finish gate already injected its self-check turn. The
     /// self-check runs at most once per run.
     self_check_sent: bool,
@@ -1667,6 +1682,7 @@ impl RunLoopState {
             wrote_files: false,
             verify_rounds: 0,
             output_cap_rounds: 0,
+            cut_off: String::new(),
             self_check_sent: false,
             self_check_turn_pending: false,
             long_prompt_refused: false,
@@ -2024,6 +2040,8 @@ impl Engine {
             // calls: the last one is incomplete, and a call recorded but
             // not answered would make the next request invalid.
             let output_capped = turn.response.stop_reason == StopReason::MaxTokens;
+            // With a whole call behind it, the text was at its end.
+            let text_cut_off = output_capped && turn.response.tool_calls.is_empty();
             if output_capped {
                 turn.response.tool_calls.clear();
                 // A thinking block may be what was cut off.
@@ -2086,11 +2104,22 @@ impl Engine {
             if replied {
                 state.spec_check_open = false;
             }
+            let before = std::mem::take(&mut state.cut_off);
+            let said = match text_cut_off || replied {
+                true => with_cut_off(&before, &turn.response.text),
+                false => turn.response.text.clone(),
+            };
+            if text_cut_off {
+                state.cut_off = match turn.response.text == OUTPUT_CAP_EMPTY {
+                    true => before,
+                    false => said.clone(),
+                };
+            }
             if !state.closing.is_open() {
-                state.answer = turn.response.text.clone();
+                state.answer = said;
             } else if replied {
                 let closing = std::mem::take(&mut state.closing);
-                state.answer = closing.answer(&state.answer, &turn.response.text);
+                state.answer = closing.answer(&state.answer, &said);
             }
 
             self.count_background_spend(session_id, &mut state);
@@ -2639,6 +2668,7 @@ impl Engine {
         if !taken.is_empty() {
             // What comes next answers the user, not a closing check.
             state.closing = ClosingCheck::default();
+            state.cut_off.clear();
             self.store.append_batch(session_id, &taken).await?;
         }
         Ok(())
