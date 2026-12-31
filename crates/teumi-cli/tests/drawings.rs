@@ -35,3 +35,22 @@ fn a_run_without_the_app_prints_a_chart_as_markdown() {
     assert!(said.contains("| core | 48,210 |"), "{said}");
     assert!(!said.contains("teumi-ui"), "{said}");
 }
+
+/// The examples in the instructions are what the model copies: they have to
+/// be drawn as they stand.
+#[test]
+fn the_drawings_in_the_instructions_can_be_read() {
+    let prompt = teumi_core::context::build_system_prompt(&[], "");
+    let mut kinds = Vec::new();
+    for (at, _) in prompt.match_indices("{\"type\":") {
+        let mut values =
+            serde_json::Deserializer::from_str(&prompt[at..]).into_iter::<serde_json::Value>();
+        let value = values.next().expect("a value").expect("whole JSON");
+        assert!(
+            teumi_view::gen_ui::read(&value.to_string()).is_some(),
+            "{value}"
+        );
+        kinds.push(value["type"].as_str().unwrap_or_default().to_string());
+    }
+    assert_eq!(kinds, ["chart", "form"]);
+}

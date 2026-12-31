@@ -1,6 +1,6 @@
 //! Context assembly — LEDGER item C3.
 //!
-//! Builds the budgeted system prompt (asserted < 2048 estimated tokens in
+//! Builds the budgeted system prompt (asserted < 2200 estimated tokens in
 //! tests) and loads AGENTS.md / CLAUDE.md memory files from the working
 //! directory (size-capped). The prompt is kept terse on purpose: prompt
 //! weight is a tax on every turn (PLAN.md §3.1).
@@ -26,14 +26,16 @@ Rules:
 - Write down each design decision or key fact briefly with that turn's calls: your reasoning may be gone next turn. Reopen it only for new evidence.
 - Hold checks until the last edit: do not re-read a change or run tests between edits. Then run the narrowest check that covers it. If the task cites a spec, contract or doc comment, also check rules the visible tests miss (a scratch script is fine).
 - Be concise: findings first, `file:line` references, no filler or restating the task.
-- Give web addresses as markdown links, and numbers worth comparing as a chart or table (the `generative-ui` skill has the format).
+- Give web addresses as markdown links.
+- Show what is easier seen than read: a markdown table for options or items with several facts each, a chart for three or more numbers you have seen, as a fenced `teumi-ui` block: {\"type\":\"chart\",\"kind\":\"bar\",\"title\":\"Size in KB\",\"points\":[{\"label\":\"core\",\"value\":42}]} (`line` over time, `pie` for shares). One fact, a short list, steps and code stay text.
+- Ask what only the user can decide with a form that ends the answer, not in prose: a `teumi-ui` block {\"type\":\"form\",\"title\":\"Storage\",\"fields\":[{\"name\":\"db\",\"label\":\"Which database?\",\"kind\":\"select\",\"options\":[\"Postgres (recommended)\",\"SQLite\"]}]} (or `text`, `number`, `check`), one block per group of questions. Never ask what you can find out.
 - If you cannot complete the task, say so plainly and stop.";
 
 /// Build the system prompt for a turn: base identity/rules, one line per tool,
 /// then the project-memory section when memory is non-empty.
 ///
 /// Budget discipline: with a full built-in tool tier and an 8 KiB memory file
-/// this stays well under 2048 estimated tokens (asserted in tests).
+/// this stays under 2200 estimated tokens (asserted in tests).
 pub fn build_system_prompt(tools: &[ToolSpec], memory: &str) -> String {
     let mut prompt = String::from(PROMPT_PREAMBLE);
     if !tools.is_empty() {
@@ -594,13 +596,13 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_stays_under_2048_tokens() {
+    fn system_prompt_stays_under_2200_tokens() {
         // ~3.5KB of memory plus the full tool tier must still fit the budget.
         let memory = "Build notes: run `cargo test` before answering.\n".repeat(80);
         let prompt = build_system_prompt(&plausible_tools(), &memory);
         let tokens = estimate_tokens(&prompt);
         assert!(
-            tokens < 2048,
+            tokens < 2200,
             "system prompt too expensive: {tokens} tokens, {} bytes",
             prompt.len()
         );
@@ -829,7 +831,7 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_with_user_memory_stays_under_2048_tokens() {
+    fn system_prompt_with_user_memory_stays_under_2200_tokens() {
         // Project memory the size the C3 test uses, plus a typical user
         // memory produced by a real MemoryStore: index of 10 entries + the
         // 5 newest bodies.
@@ -850,7 +852,7 @@ mod tests {
         assert!(prompt.contains("decision 9"), "recent entry present");
         let tokens = estimate_tokens(&prompt);
         assert!(
-            tokens < 2048,
+            tokens < 2200,
             "prompt too expensive: {tokens} tokens, {} bytes",
             prompt.len()
         );
