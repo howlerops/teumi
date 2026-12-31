@@ -263,6 +263,44 @@ stay on by default: they should earn their price and minutes. See the [README](c
 **One thing seen on the way:** when the provider refuses for "too many at once" and asks for one second, omp tries again after about that. Teumi
 waits at least its own growing pause, up to 34 seconds in our trial. With several windows open that can cost minutes. Seen with the stand-in only, not changed.
 
+## Checks after the answer: only on a doubt (Dec 31, 2026)
+
+**The question:** can Teumi keep what its last looks at a finished job find, and lose the time they take in a small one? In the 42 open chats of Dec 31 they
+came 60 times, took 117 s and found one fault.
+
+**What changed.** At the end of a small job (at most 6 files and 150 added lines of code) Teumi looks itself, without a model call: was code run since it last
+changed, and did the check pass; does the answer claim tests that never ran; does each `file:line` in it hold what it says; did every exact name of the
+request come up; what the look for shortcuts finds. The model is asked once, and only about that. Larger jobs, plans, goals, helpers and requests that go by a
+spec keep all their checks. `[verify] recheck = "always"` brings the old way back.
+
+**The test, which costs nothing:** the recorded calls and answers of all 42 chats (141 messages with the corrections) were played again by the scripted model, in the
+real program, on the projects of the chat kit. Played the old way it asks 59 times where the recording has 60, so the replay is close.
+
+| | Old way | On a doubt |
+|---|---|---|
+| Checks by the model | 60 | 4 |
+| Their time in the recording | 117 s | 12 s |
+| The one real fault (a wrong line number in `which-commit`) | found | found |
+
+The other three: a clean-up of 11 files (a large job, asked as before) and two chats in which the model took tests out again, as it had been told to.
+
+**Faults put in on purpose**, into the same recordings:
+
+| Fault | Named |
+|---|---|
+| Every command after the last edit taken out, so that nothing was tried | 66 of 71 answers |
+| Every line number in the answer 2 too high | 33 of 50 |
+| Every line number in the answer 1 too low | 25 of 50 |
+
+The 5 left of the first row are single small writes, which are asked about in neither way. A line number passes when the answer quotes nothing that stands in that
+line, or when it is still inside the function the answer names.
+
+**What it can't show.** The scripted model does not answer a doubt, so what a real one does with it is not measured, nor is a fault that only a second reading
+would find: in these chats there was none, in 52 readings. The two chats that ended wrong were not saved by a check either. False doubts were taken out while
+looking at these same 42 chats (28 checks in the first try), so expect somewhat more than 4 in new ones. The next paid run of the chats shows both.
+
+**Which number should move:** the minutes of the open chats, by about 100 s of 242 s extra. "Right at once" should not.
+
 ## Naming the choices a request leaves open (Dec 30, 2026)
 
 **The question:** does this line in the base prompt make Teumi say which choices it made for the user? "End with the choices you made that the request left
