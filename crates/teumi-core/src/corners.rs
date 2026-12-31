@@ -127,8 +127,7 @@ pub(crate) fn find(
 ) -> Vec<Corner> {
     let mut found = Vec::new();
     for (path, before, after) in changed_since_last_prompt(events, working_dir) {
-        let known = Path::new(&path).extension().and_then(|e| e.to_str());
-        if known.is_some_and(|e| CODE.contains(&e.to_ascii_lowercase().as_str())) {
+        if is_code(&path) {
             in_file(&path, &before, after.as_deref(), &mut found);
         }
     }
@@ -140,6 +139,12 @@ pub(crate) fn find(
         });
     }
     found
+}
+
+/// Whether a file holds code, by its name.
+pub(crate) fn is_code(path: &str) -> bool {
+    let known = Path::new(path).extension().and_then(|e| e.to_str());
+    known.is_some_and(|e| CODE.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 fn in_file(path: &str, before: &str, after: Option<&str>, found: &mut Vec<Corner>) {
@@ -225,7 +230,7 @@ fn tests(text: &str) -> usize {
         .count()
 }
 
-fn shown(line: &str) -> String {
+pub(crate) fn shown(line: &str) -> String {
     let mut line: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((cut, _)) = line.char_indices().nth(LINE_CHARS) {
         line.truncate(cut);
@@ -234,19 +239,25 @@ fn shown(line: &str) -> String {
     line
 }
 
+/// The places, one line each.
+pub(crate) fn lines(found: &[Corner]) -> Vec<String> {
+    let one = |corner: &Corner| match &corner.line {
+        Some(line) => format!("{}: {}: `{line}`", corner.at, corner.why),
+        None => format!("{}: {}", corner.at, corner.why),
+    };
+    let mut lines: Vec<String> = found.iter().take(MOST).map(one).collect();
+    if found.len() > MOST {
+        lines.push(format!("and {} more", found.len() - MOST));
+    }
+    lines
+}
+
 /// What the agent is told.
 pub(crate) fn message(found: &[Corner], suite_passed: bool) -> String {
     let mut text =
         String::from("Before you finish: these places in your work look like shortcuts.\n");
-    for corner in found.iter().take(MOST) {
-        text.push_str(&format!("- {}: {}", corner.at, corner.why));
-        if let Some(line) = &corner.line {
-            text.push_str(&format!(": `{line}`"));
-        }
-        text.push('\n');
-    }
-    if found.len() > MOST {
-        text.push_str(&format!("- and {} more\n", found.len() - MOST));
+    for line in lines(found) {
+        text.push_str(&format!("- {line}\n"));
     }
     let suite = if suite_passed {
         "A suite passed since the last edit: do not run it again. \

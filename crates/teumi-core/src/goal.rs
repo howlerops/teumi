@@ -231,11 +231,13 @@ mod tests {
                 command: "cargo test".into(),
                 ok: true,
                 current: false,
+                wrote: false,
             },
             RanCommand {
                 command: "cargo build".into(),
                 ok: false,
                 current: true,
+                wrote: false,
             },
         ];
         let facts = RunFacts {

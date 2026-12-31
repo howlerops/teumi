@@ -37,6 +37,7 @@ use teumi_types::goal::{Claim, GoalCommand, GoalEnd};
 use teumi_types::{ReviewVerdict, APPROVED_PLAN_TASK};
 
 mod goal_rounds;
+mod last_look;
 mod plan_rounds;
 
 /// Output-token ask for a provider turn when neither
@@ -1465,6 +1466,8 @@ struct RunLoopState {
     closing: ClosingCheck,
     /// Whether the run was sent back to its shortcuts (once per run).
     corners_sent: bool,
+    /// What Teumi's own look settled, so that no other check asks.
+    look: last_look::Look,
     /// Whether the spec-check turn was already injected (once per run).
     spec_check_sent: bool,
     /// Open from the spec-check injection until the reply that carries no
@@ -1687,6 +1690,7 @@ impl RunLoopState {
             long_prompt_refused: false,
             closing: ClosingCheck::default(),
             corners_sent: false,
+            look: last_look::Look::default(),
             spec_check_sent: false,
             spec_check_open: false,
             run_tier_override: None,
@@ -2208,7 +2212,8 @@ impl Engine {
                 }
                 // First what a look at the change shows, so that the checks
                 // below see the work as it will stay.
-                if self.corners_round(session_id, &mut state).await?
+                if self.look_round(session_id, asked, &mut state).await?
+                    || self.corners_round(session_id, &mut state).await?
                     || self.open_steps_round(session_id, &mut state).await?
                     || self.answer_rule_round(session_id, &mut state).await?
                 {
@@ -3496,6 +3501,7 @@ impl Engine {
                                 command: command.to_string(),
                                 ok: !outcome.is_error,
                                 current: true,
+                                wrote: call_changed_files(call, outcome),
                             });
                         }
                         if job.is_none() && review::is_verification_command(command) {
@@ -3514,6 +3520,7 @@ impl Engine {
                         command: "the project's verify command".into(),
                         ok: !outcome.is_error,
                         current: true,
+                        wrote: false,
                     });
                 }
                 _ => {}
@@ -5577,7 +5584,8 @@ impl Engine {
             // At most one self-check per run (A6). No verification runs on
             // this path, so the gate disarms here: nothing can "still fail",
             // and the failure note and escalation (both verify-only) stay off.
-            if !self.config.self_check_on_finish || state.self_check_sent {
+            if !self.config.self_check_on_finish || state.self_check_sent || state.look.settled {
+                state.mutated_this_run &= !state.look.settled;
                 return Ok(false);
             }
             // An independent review replaces the same-context self-check
@@ -5728,6 +5736,7 @@ impl Engine {
     async fn corners_round(&self, session_id: SessionId, state: &mut RunLoopState) -> Result<bool> {
         if !self.config.catch_corners
             || state.corners_sent
+            || state.look.settled
             || self.config.phase() != Phase::Build
             || !state.ran_file_mutation
             || !self.has_room_for_a_check(state)
@@ -5835,6 +5844,7 @@ impl Engine {
         // first: a run that changed nothing pays no git call.
         if mode == crate::SpecChecks::Off
             || state.spec_check_sent
+            || (state.look.settled && !state.look.rules_open)
             || self.config.phase() != Phase::Build
             || (!state.ran_file_mutation && state.delegated_files.is_empty())
         {

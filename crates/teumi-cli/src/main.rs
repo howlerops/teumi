@@ -2098,6 +2098,10 @@ fn build_agent_opt(
         async_router,
         self_check_on_finish: true,
         catch_corners: cfg.verify.as_ref().and_then(|v| v.corners).unwrap_or(true),
+        look_first: teumi_core::brand::env_var("TEUMI_RECHECK")
+            .and_then(|name| config::Recheck::named(&name))
+            .or_else(|| cfg.verify.as_ref().and_then(|v| v.recheck))
+            != Some(config::Recheck::Always),
         spec_checks: cfg
             .verify
             .as_ref()

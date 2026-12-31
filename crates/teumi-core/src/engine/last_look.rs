@@ -1,0 +1,110 @@
+//! Teumi's own look at a small job before it ends (see [`crate::doubts`]):
+//! one question to the model when there is something to ask, none otherwise.
+
+use super::*;
+use crate::doubts::{self, Size, Work};
+
+/// What the look has settled for this run.
+#[derive(Debug, Default)]
+pub(super) struct Look {
+    /// The other checks of the model have nothing left to ask.
+    pub settled: bool,
+    /// But for the rules a changed file states.
+    pub rules_open: bool,
+    /// The model was asked, which happens once.
+    asked: bool,
+}
+
+impl Engine {
+    /// Look at what a small job did, and ask the model about what gives
+    /// reason to doubt. `true` when the run goes on.
+    pub(super) async fn look_round(
+        &self,
+        session_id: SessionId,
+        task: &str,
+        state: &mut RunLoopState,
+    ) -> Result<bool> {
+        if state.look.asked {
+            return Ok(false);
+        }
+        state.look = Look::default();
+        // A plan, a goal, work of others and a spec have checks of their own.
+        if !self.config.look_first
+            || !self.config.self_check_on_finish
+            || self.config.phase() != Phase::Build
+            || state.goal.is_some()
+            || state.goal_end.is_some()
+            || state.plan_is_ours
+            || state.delegated_work
+            || !state.delegated_files.is_empty()
+            || state.self_check_sent
+            || state.corners_sent
+            || state.spec_check_sent
+            || review::task_cites_spec(task)
+            || !self.has_room_for_a_check(state)
+        {
+            return Ok(false);
+        }
+        let events = self.rewound_events(session_id).await?;
+        let seen = seen_since_request(&state.transcript);
+        let (dir, facts) = (self.config.working_dir.clone(), state.run_facts.clone());
+        let (task, answer) = (task.to_string(), state.answer.clone());
+        let (passed, corners) = (
+            state.passing_check_since_mutation,
+            self.config.catch_corners,
+        );
+        // It reads the files the run changed.
+        let looked = tokio::task::spawn_blocking(move || {
+            let changed = crate::rewind::changed_since_last_prompt(&events, &dir);
+            let size = Size::of(&changed);
+            let work = Work {
+                task: &task,
+                answer: &answer,
+                dir: &dir,
+                changed: &changed,
+                facts: &facts,
+                passed,
+                seen: &seen,
+            };
+            let doubts = size.is_small().then(|| doubts::find(&work))?;
+            let shortcuts = match corners {
+                true => crate::corners::find(&events, &dir, &facts.commands),
+                false => Vec::new(),
+            };
+            Some((size, doubts, shortcuts))
+        });
+        let Some((size, doubts, shortcuts)) = looked.await.ok().flatten() else {
+            return Ok(false);
+        };
+        state.look.settled = true;
+        if doubts.is_empty() && shortcuts.is_empty() {
+            state.look.rules_open = size.code >= doubts::RULES_LINES;
+            return Ok(false);
+        }
+        state.look.asked = true;
+        tracing::info!(
+            doubts = doubts.len(),
+            shortcuts = shortcuts.len(),
+            "last look"
+        );
+        let ask = doubts::message(&doubts, &shortcuts);
+        self.closing_check(session_id, state, ask).await?;
+        Ok(true)
+    }
+}
+
+/// What the model wrote, called and was shown since the user's last message.
+fn seen_since_request(transcript: &[Message]) -> String {
+    let start = transcript.iter().rposition(|m| m.role == Role::User);
+    let since = transcript.iter().skip(start.map_or(0, |at| at + 1));
+    let mut seen = String::new();
+    for message in since {
+        seen.push_str(&message.content);
+        seen.push('\n');
+        for call in &message.tool_calls {
+            seen.push_str(&call.arguments.to_string());
+            seen.push('\n');
+        }
+    }
+    seen
+}
