@@ -115,9 +115,11 @@ fn requests(seen: &mpsc::Receiver<Payload>, count: usize) -> Vec<String> {
         .map(|_| match seen.recv_timeout(Duration::from_secs(10)).expect("a request") {
             Payload::NewSession { .. } => "new session".into(),
             Payload::Attach { session_id, .. } if session_id == SESSION => "attach".into(),
-            Payload::SetConfig { patch } => {
-                format!("mode {}", patch.approval_mode.expect("a mode").label())
-            }
+            Payload::SetConfig { patch } => match patch.phase {
+                Some(phase) => format!("phase {phase:?}"),
+                None => format!("mode {}", patch.approval_mode.expect("a mode").label()),
+            },
+            Payload::Btw { question, .. } => format!("on the side {question}"),
             Payload::Submit { session_id, task, .. } => {
                 format!("submit {task} to {}", if session_id == Some(SESSION) { "it" } else { "?" })
             }
@@ -149,6 +151,28 @@ fn shift_tab_before_the_first_message_counts_for_it() {
     live.act(UiAction::CycleMode);
     live.act(UiAction::Send("hi".into()));
     assert_eq!(requests(&seen, 4), ["new session", "attach", "mode ask", "submit hi to it"]);
+}
+
+/// `/plan <task>` as the first thing in a window: the task must not run before
+/// the session only plans, or it runs with every tool.
+#[test]
+fn a_first_plan_only_plans() {
+    let (mut live, seen) = connect(vec![], None);
+    wait_snapshot(&mut live, |s| s.approval_mode.is_some());
+    live.act(teumi_app::chat::submit_action("/plan"));
+    live.act(UiAction::Plan("fix it".into()));
+    assert_eq!(
+        requests(&seen, 5),
+        ["new session", "attach", "phase Plan", "phase Plan", "submit fix it to it"]
+    );
+}
+
+#[test]
+fn what_you_ask_on_the_side_first_is_asked() {
+    let (mut live, seen) = connect(vec![], None);
+    wait_snapshot(&mut live, |s| s.approval_mode.is_some());
+    live.act(UiAction::AskSide("why?".into()));
+    assert_eq!(requests(&seen, 3), ["new session", "attach", "on the side why?"]);
 }
 
 /// With nothing to configure, the first message starts its own session.

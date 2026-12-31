@@ -946,6 +946,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
             };
             denied.and_then(|()| client.send_message(text))
         }
+        UiAction::DecidePlan { approve: false, note: None } => {
+            client.note_local(PLAN_CHANGE_HINT);
+            Ok(())
+        }
         UiAction::DecidePlan { approve, note } => {
             // PLAN_DECISION_LABELS is in protocol order: approve, then revise.
             let index = if approve { 0 } else { 1 };
@@ -961,6 +965,11 @@ fn apply(client: &RemoteClient, action: UiAction) {
             // refusal (a portal tunnel's non-owner) shows as the error line.
             let shown = !client.state().show_reasoning;
             client.set_show_reasoning(shown);
+            client.note_local(if shown {
+                "what the model thinks shows, where the model tells it"
+            } else {
+                "what the model thinks is hidden"
+            });
             client.set_reasoning_summary(shown)
         }
         UiAction::Compact(focus) => client.compact(&focus),
@@ -1133,6 +1142,11 @@ fn apply(client: &RemoteClient, action: UiAction) {
             client.note_local(HANDOFF_WORKING);
             client.handoff(s, focus)
         }),
+        // Asked how it is written, before there is a session to ask.
+        UiAction::Timer(rounds, text) if text.is_empty() && client.state().session_id.is_none() => {
+            client.note_local(crate::slash::how(if rounds { "loop" } else { "schedule" }));
+            Ok(())
+        }
         UiAction::Timer(rounds, text) => with_session(client, |s| client.timer(s, rounds, text)),
         UiAction::Subtask(task) => with_session(client, |s| client.subtask(s, task)),
         UiAction::Cloud(text) => client.cloud(client.state().session_id, text),
@@ -1234,8 +1248,11 @@ fn apply(client: &RemoteClient, action: UiAction) {
         | UiAction::Clear
         | UiAction::Context => Ok(()),
     };
-    if let Err(error) = result {
-        client.note_local_error(error.to_string());
+    match result {
+        // Nothing failed: a blank chat has nothing to compact or export.
+        Err(ClientError::Request(why)) if why == NO_SESSION_LABEL => client.note_local(why),
+        Err(error) => client.note_local_error(error.to_string()),
+        Ok(()) => {}
     }
 }
 
@@ -1378,6 +1395,9 @@ fn connect_options(options: &LiveOptions) -> ConnectOptions {
     ConnectOptions { allow_insecure: options.insecure_lan, ..ConnectOptions::default() }
 }
 
+/// A plan sent back without a word about what should change.
+const PLAN_CHANGE_HINT: &str = "say what to change and press enter: it plans again with that";
+
 /// While the summary for a fresh session is written.
 const HANDOFF_WORKING: &str = "writing the summary for a fresh session...";
 
@@ -1385,15 +1405,15 @@ const HANDOFF_WORKING: &str = "writing the summary for a fresh session...";
 const SHARE_TITLE: &str = "teumi session";
 
 /// What starts a session when a fresh launch has none yet: a shell command, a
-/// review, a diff, the credentials actions (sign in, save a key or a secret, remove a provider; a sign-in streams its
+/// review, a diff, a plan, a loop, a question on the side, the credentials actions (sign in, save a key or a secret, remove a provider; a sign-in streams its
 /// progress to the session), and every setting of a session, from the approval
 /// mode to the model and the goal. The driver holds them until it is there
 /// instead of refusing: `shift+tab` before the first message must count for
 /// that message.
 fn needs_session(action: &UiAction) -> bool {
     // An empty one is only told how it is written.
-    if let UiAction::Shell { command, .. } = action {
-        return !command.trim().is_empty();
+    if let UiAction::Shell { command: text, .. } | UiAction::Timer(_, text) = action {
+        return !text.trim().is_empty();
     }
     matches!(
         action,
@@ -1418,6 +1438,12 @@ fn needs_session(action: &UiAction) -> bool {
             | UiAction::SetSandbox(_)
             | UiAction::CycleSandbox
             | UiAction::AddToolRule { .. }
+            // Without a session its phase is refused and its task runs all
+            // the same, with every tool.
+            | UiAction::Plan(_)
+            | UiAction::AskSide(_)
+            | UiAction::Subtask(_)
+            | UiAction::Rename(_)
     )
 }
 
@@ -1430,7 +1456,7 @@ fn with_session(
     match client.state().session_id {
         Some(session) => call(session),
         None => {
-            client.note_local_error(NO_SESSION_LABEL);
+            client.note_local(NO_SESSION_LABEL);
             Ok(())
         }
     }

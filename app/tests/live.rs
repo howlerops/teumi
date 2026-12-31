@@ -348,6 +348,12 @@ fn enter_revises_with_the_composer_text_as_the_note() {
         h.action(),
         Some(UiAction::DecidePlan { approve: false, note: Some("try postgres".into()) })
     );
+    // It is sent, so the box is empty: the next words are a message of their
+    // own, also when the new plan is there before the old one was seen to go.
+    h.wait_draft("");
+    h.push(&snapshot);
+    h.send(key("y"));
+    assert_eq!(h.action(), Some(UiAction::DecidePlan { approve: true, note: None }));
 }
 
 #[test]

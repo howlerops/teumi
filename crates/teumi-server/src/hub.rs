@@ -3368,6 +3368,15 @@ mod tests {
     use teumi_core::{EngineConfig, ToolRegistry};
 
     #[test]
+    fn a_goal_is_not_shown_as_what_the_user_typed() {
+        let shown = |task: &str| teumi_types::typed_task(task).to_string();
+        assert_eq!(shown(&task_with_goal("all green", "fix it")), "fix it");
+        let planned = format!("fix it\n\n{}", teumi_types::PLAN_SUFFIX);
+        assert_eq!(shown(&task_with_goal("all green", &planned)), "fix it");
+        assert_eq!(shown("(Goal for this run: x"), "(Goal for this run: x");
+    }
+
+    #[test]
     fn changed_paths_counts_porcelain_lines() {
         let dir = tempfile::tempdir().expect("tempdir");
         let git = |args: &[&str]| {
