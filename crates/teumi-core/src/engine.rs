@@ -1330,6 +1330,9 @@ struct RunLoopState {
     /// Main turns of the chat completed since the last compaction, those of
     /// earlier runs too (the compaction call itself is not a turn).
     turns_since_compaction: u32,
+    /// The chat was summed up, and the system prompt is still the one from
+    /// before.
+    summed_up: bool,
     // Phase 13: memory ids this run surfaced via memory_search — folded
     // back into the usefulness ledger when the run completes.
     memory_hits: Vec<String>,
@@ -1549,6 +1552,7 @@ impl RunLoopState {
             models_used: Vec::new(),
             answer: String::new(),
             turns_since_compaction: 0,
+            summed_up: false,
             memory_hits: Vec::new(),
             spend_usd: 0.0,
             mutated_this_run: false,
@@ -1808,7 +1812,7 @@ impl Engine {
         // Read first: what joins in between counts as new at the next turn.
         let mut mcp_revision = self.tools.mcp().revision();
         let mut tool_specs = self.tools.specs_prompt();
-        let mut system = self.system_prompt(&tool_specs).await?;
+        let mut system = self.system_prompt(session_id, true, &tool_specs).await?;
         // Cache-discipline audit key: one hash over the exact wire prefix
         // (system + tool specs) — a change across turns means prefix
         // instability (cache busts), visible in TurnTrace records.
@@ -1862,7 +1866,7 @@ impl Engine {
             if revision != mcp_revision {
                 mcp_revision = revision;
                 tool_specs = self.tools.specs_prompt();
-                system = self.system_prompt(&tool_specs).await?;
+                system = self.system_prompt(session_id, true, &tool_specs).await?;
                 prompt_hash = prompt_wire_hash(&system, &tool_specs);
             }
 
@@ -1872,6 +1876,11 @@ impl Engine {
             let route = self
                 .route_turn(session_id, task, &system, &tool_specs, &mut state)
                 .await?;
+            // Summed up: it hears of what changed in the files at its start.
+            if std::mem::take(&mut state.summed_up) {
+                system = self.system_prompt(session_id, true, &tool_specs).await?;
+                prompt_hash = prompt_wire_hash(&system, &tool_specs);
+            }
 
             // Loop-external turn state: `None` = self-check short-circuit
             // (the outer run loop ends with the preserved answer).
@@ -3628,10 +3637,17 @@ impl Engine {
 
     /// [`Self::assemble_system`], for a working dir that may not answer: it
     /// reads the project's instruction files.
-    async fn system_prompt(&self, tools: &[ToolSpec]) -> Result<String> {
+    ///
+    /// `begins`: the chat keeps what it reads now (see [`crate::first_read`]).
+    async fn system_prompt(
+        &self,
+        session: SessionId,
+        begins: bool,
+        tools: &[ToolSpec],
+    ) -> Result<String> {
         let (engine, tools) = (self.clone(), tools.to_vec());
         fsguard::run_within(&self.config.working_dir, fsguard::CHECK_LIMIT, move || {
-            engine.assemble_system(&tools)
+            engine.assemble_system(Some(session), begins, &tools)
         })
         .await
         .map_err(|stalled| Error::Other(stalled.into()))
@@ -3669,10 +3685,16 @@ impl Engine {
     /// both cases, and — when `config.memory_root` is set (Phase-1a lead
     /// amendment) — the workspace's user-memory section on top of it
     /// ([`context::with_user_memory`]). Stable prefix: assembled once, reused
-    /// across turns; an empty/missing memory contributes nothing, so the
-    /// prompt is byte-identical to the memory-less assembly then.
-    pub(crate) fn assemble_system(&self, tools: &[ToolSpec]) -> String {
-        self.system_sections(tools)
+    /// across turns, and of the memories the same text in every run of a chat
+    /// ([`crate::first_read`]); an empty/missing memory contributes nothing,
+    /// so the prompt is byte-identical to the memory-less assembly then.
+    pub(crate) fn assemble_system(
+        &self,
+        session: Option<SessionId>,
+        begins: bool,
+        tools: &[ToolSpec],
+    ) -> String {
+        self.system_sections(session, begins, tools)
             .into_iter()
             .map(|(_, text)| text)
             .collect()
@@ -3680,8 +3702,14 @@ impl Engine {
 
     /// [`Self::assemble_system`] in its parts, in order, each with a label
     /// for `/context`; a part that is not there is empty.
-    pub(crate) fn system_sections(&self, tools: &[ToolSpec]) -> Vec<(&'static str, String)> {
+    pub(crate) fn system_sections(
+        &self,
+        session: Option<SessionId>,
+        begins: bool,
+        tools: &[ToolSpec],
+    ) -> Vec<(&'static str, String)> {
         let config = &self.config;
+        let told = crate::first_read::of(session, begins, config);
         let dir = &config.working_dir;
         let mut out = vec![(
             "Teumi's instructions",
@@ -3701,10 +3729,7 @@ impl Engine {
             "output style",
             style.map_or_else(String::new, |section| format!("\n\n{section}")),
         ));
-        out.push((
-            "AGENTS.md or CLAUDE.md",
-            context::memory_section(&context::load_memory(dir)),
-        ));
+        out.push(("AGENTS.md or CLAUDE.md", told.instructions.clone()));
         // Other agents' rule files (.cursor/rules, copilot, GEMINI.md,
         // .windsurfrules): text only, capped, empty when none exist (V1).
         out.push(("other rule files", context::project_rules_section(dir)));
@@ -3743,15 +3768,8 @@ impl Engine {
                 None => String::new(),
             },
         ));
-        let (project, global) = match &config.memory_root {
-            Some(root) => (
-                context::with_user_memory("", &context::load_user_memory(root, dir)),
-                context::with_global_memory("", &context::load_global_memory(root)),
-            ),
-            None => Default::default(),
-        };
-        out.push(("remembered about this project", project));
-        out.push(("remembered about you", global));
+        out.push(("remembered about this project", told.project.clone()));
+        out.push(("remembered about you", told.global.clone()));
         out
     }
 
@@ -6539,6 +6557,7 @@ impl Engine {
         }
         state.transcript = outcome.transcript;
         state.turns_since_compaction = 0;
+        state.summed_up = true;
         Ok(true)
     }
 
@@ -6661,6 +6680,7 @@ impl Engine {
                 },
             )
             .await?;
+        crate::first_read::read_again(session_id);
 
         // Rebuild the in-memory transcript: one compact-state user message
         // replaces everything summarized, then the recent tail verbatim.
@@ -6769,7 +6789,7 @@ impl Engine {
         }
         let events = self.rewound_events(session_id).await?;
         let tool_specs = self.tools.specs_prompt();
-        let system = self.system_prompt(&tool_specs).await?;
+        let system = self.system_prompt(session_id, false, &tool_specs).await?;
         let tokens_before = estimate_context_tokens(
             &system,
             &tool_specs,
@@ -6811,7 +6831,7 @@ impl Engine {
     pub async fn context_gauge(&self, session_id: SessionId) -> Result<ContextGauge> {
         let events = self.rewound_events(session_id).await?;
         let tool_specs = self.tools.specs_prompt();
-        let system = self.system_prompt(&tool_specs).await?;
+        let system = self.system_prompt(session_id, false, &tool_specs).await?;
         let used = estimate_context_tokens(
             &system,
             &tool_specs,
@@ -11121,7 +11141,9 @@ mod claim_pass_tests {
                 passes: true,
             }],
         );
-        let system = h.engine.assemble_system(&h.engine.tools.specs());
+        let system = h
+            .engine
+            .assemble_system(None, false, &h.engine.tools.specs());
         let tools_at = system.find("- read:").expect("tool list kept");
         let role_at = system
             .find("## Your role\nYou review code.")
@@ -11144,11 +11166,14 @@ mod claim_pass_tests {
         };
         let skills = config.skills.clone();
         let h = build(vec![], config, vec![]);
-        let system = h.engine.assemble_system(&[]);
+        let system = h.engine.assemble_system(None, false, &[]);
         assert!(system.contains("## Output style: concise\n"), "{system}");
         assert!(system.contains("- mine: M."), "{system}");
         skills.set_hidden("mine", true);
-        assert!(!h.engine.assemble_system(&[]).contains("- mine"));
+        assert!(!h
+            .engine
+            .assemble_system(None, false, &[])
+            .contains("- mine"));
     }
 
     /// Named agents reach the system prompt only when `delegate` is there to
@@ -11175,13 +11200,15 @@ mod claim_pass_tests {
                 passes: true,
             }],
         );
-        let system = with.engine.assemble_system(&with.engine.tools.specs());
+        let system = with
+            .engine
+            .assemble_system(None, false, &with.engine.tools.specs());
         assert!(system.contains("## Subagents"));
         assert!(system.contains("- reviewer: Reviews a diff for bugs."));
         let without = build(vec![], config, vec![]);
         let system = without
             .engine
-            .assemble_system(&without.engine.tools.specs());
+            .assemble_system(None, false, &without.engine.tools.specs());
         assert!(!system.contains("## Subagents"));
     }
 

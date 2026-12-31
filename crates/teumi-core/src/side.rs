@@ -130,7 +130,7 @@ impl Engine {
     ) -> Result<String> {
         let events = self.rewound_events(session_id).await?;
         let tools = self.tools.specs_prompt();
-        let system = self.assemble_system(&tools);
+        let system = self.assemble_system(Some(session_id), false, &tools);
         let mut messages =
             crate::engine::resumed_transcript(&events, self.config.compaction.tail_messages);
         if messages.is_empty() && label == "recap" {

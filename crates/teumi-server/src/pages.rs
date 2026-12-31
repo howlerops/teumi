@@ -345,7 +345,10 @@ fn facts(store: teumi_core::Result<MemoryStore>) -> String {
 
 fn memory(engine: &Engine) -> String {
     let dir = &engine.config.working_dir;
-    let mut out = String::from("# files the agent reads at the start\n");
+    let mut out = String::from(
+        "# files the agent reads at the start\n\
+         a change counts from the next chat, or after /compact\n",
+    );
     let file = ["AGENTS.md", "CLAUDE.md"]
         .into_iter()
         .find(|name| dir.join(name).is_file());
@@ -406,6 +409,7 @@ pub async fn forget(
     for store in stores {
         let store = store.map_err(|e| e.to_string())?;
         if store.forget(title).map_err(|e| e.to_string())? {
+            teumi_core::first_read::read_again_everywhere();
             return Ok(Payload::Note {
                 text: format!("forgot: {}", sanitize_display(title.trim())),
             });

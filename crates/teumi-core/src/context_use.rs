@@ -194,7 +194,7 @@ impl Engine {
             None => Vec::new(),
         };
         let tools = self.tools.specs_prompt();
-        let sections = self.system_sections(&tools);
+        let sections = self.system_sections(session_id, false, &tools);
         let mut fixed: Vec<ContextPart> = sections
             .iter()
             .map(|(label, text)| part(*label, estimate_tokens(text)))

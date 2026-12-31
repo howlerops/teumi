@@ -27,6 +27,7 @@ mod corners;
 pub mod credential_overlay;
 pub mod delegation;
 pub mod engine;
+pub mod first_read;
 pub mod fsguard;
 pub mod git_head;
 pub mod goal;
