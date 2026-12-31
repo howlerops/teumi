@@ -552,6 +552,31 @@ What fixed it, step by step (TS bug farm with a delegation hint; Go bug farm alo
   - **Go build, 1 miss:** a leap-day cron rule.
   - With spec checks on (the default), the Go bug farm passed 3/3.
 
+### The same build twice (Dec 31, 2026)
+
+Build d2cbb07 of main did each of the 44 public tasks six times, with Sonnet at medium effort: 264 runs, $15.19 at list price, 103 minutes. The first three
+attempts were compared with the last three, so every difference is luck.
+
+| | Attempts 1 to 3 | Attempts 4 to 6 | Difference | Can be luck up to |
+|---|---|---|---|---|
+| Passed, of 132 | 128 | 129 | +1 | 3 |
+| Price | $7.71 | $7.48 | -3.0% | 4.8% |
+| Minutes | 51.8 | 51.6 | -0.4% | 4.4% |
+
+- **What it means:** with three attempts a side, a change in price of less than about 5% says nothing. A real saving shows 4 times in 5 from about 7% on.
+- **Read the total, not one task.** The two halves of a task differed by up to 30%. One that falls from 3 of 3 to 1 or fewer does so by luck in 20% of comparisons.
+- **Little room for better scores:** 41 of 44 tasks always passed. The suite shows price and time, and a fault that breaks something.
+- **It holds for** this suite, this model and three attempts, not for the long tasks or the chats.
+
+**The seven failures** were in three tasks, all with a spec that states the rule:
+
+- **Five the same**, `rust-3-hard` (4 of 6) and `go-3-hard` (1 of 6): `min()` with nothing in the brackets has to be a wrong number of arguments ("min/max take 1 or
+  more args"), and was a syntax error.
+- **Two** in `ts-9-loop`, on reading quoted values and comments. The cause is not traced.
+- These tasks name a spec, so the [spec check](#spec-derived-checks-verify-spec_checks) applies to them. Whether it ran in the five, and which rules it picked, is not
+  read yet: it asks for "at most 8" rules, and this spec has more. The misses this file knows of often lie one step outside something stated: no argument where
+  one or more are asked, padding before the end in base64, and `float()` in the list of the long bandit task.
+
 ### Reproduce
 
 ```sh
@@ -562,7 +587,7 @@ python3 -I compare.py results/mine.jsonl               # mean (min..max), pass p
 python3 -I summarize.py results/mine.jsonl             # per-task tables
 ```
 
-How far a build differs from itself on this suite has not been measured yet. `noise.py` does that:
+How far a build differs from itself on this suite is measured [below](#the-same-build-twice-dec-31-2026). To do it again, use `noise.py`:
 [the guide](cross-harness/README.md#how-much-teumi-moves-when-nothing-changes).
 
 - **Requirements:** `teumi` on PATH (or `--teumi-bin`), `omp` for the omp config, Node 22+, Go and Rust toolchains, and
