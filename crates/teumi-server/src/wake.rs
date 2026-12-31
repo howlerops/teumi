@@ -190,29 +190,6 @@ fn zoned(clock: &Clock) -> Zoned {
         .map_or_else(Zoned::now, |now| now.to_zoned(jiff::tz::TimeZone::system()))
 }
 
-/// What an armed wake does, in one line.
-fn told(wire: &WakeWire) -> String {
-    let every = wire.every_minutes.map(|every| match every {
-        every if every % (24 * 60) == 0 => format!("every {} d", every / (24 * 60)),
-        every if every % 60 == 0 => format!("every {} h", every / 60),
-        every => format!("every {every} min"),
-    });
-    let task = teumi_view::short(&teumi_view::sanitize_display(&wire.prompt), 80);
-    if wire.rounds == 0 {
-        let every = every.map(|every| format!(", {every}")).unwrap_or_default();
-        return format!("scheduled for {}{every}: {task}", wire.at);
-    }
-    let mut out = format!("loop, {} of {} rounds", wire.round, wire.rounds);
-    if let Some(every) = every {
-        out.push_str(&format!(", {every}"));
-    }
-    if let Some(until) = &wire.until {
-        let until = teumi_view::short(&teumi_view::sanitize_display(until), 80);
-        out.push_str(&format!(", until `{until}` succeeds"));
-    }
-    format!("{out}: {task}")
-}
-
 /// `/loop` (`rounds`) and `/schedule`, as typed. What to tell the user.
 pub async fn timer_command(
     state: &Arc<ServerState>,
@@ -232,7 +209,7 @@ pub async fn timer_command(
         .handle(&session)
         .and_then(|handle| handle.wake_wire());
     match text.to_ascii_lowercase().as_str() {
-        "" => return Ok(armed.map_or_else(|| usage.to_string(), |wire| told(&wire))),
+        "" => return Ok(armed.map_or_else(|| usage.to_string(), |wire| wire.told())),
         "off" | "stop" => {
             if cancel(state, session).is_err() {
                 return Ok("nothing is scheduled here".into());
@@ -268,7 +245,7 @@ pub async fn timer_command(
     };
     wire.at = when::shown(wire.next_at_unix, &now);
     state.hub.claim(session)?;
-    let mut said = told(&wire);
+    let mut said = wire.told();
     if armed.is_some() {
         said.push_str(". It replaces what was scheduled here before");
     }

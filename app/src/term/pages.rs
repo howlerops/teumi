@@ -174,7 +174,7 @@ pub fn page(scene: &Scene, cols: usize, palette: &Palette) -> Page {
         Screen::Auth => auth(scene, cols, palette),
         Screen::Help => help(scene, cols),
         Screen::Diff => diff(scene, cols),
-        Screen::Automations | Screen::Tasks => jobs(scene, cols, palette),
+        Screen::Tasks => jobs(scene, cols, palette),
         Screen::Helpers => helpers(scene, cols),
         _ => Page::default(),
     };
@@ -670,33 +670,15 @@ fn models(scene: &Scene, cols: usize, palette: &Palette) -> Page {
 
 /// A picker's row in plain words: its name and what it means.
 fn choice(kind: &str, label: &str) -> (String, String) {
-    let (name, about) = match (kind, label) {
-        (SETTING_APPROVAL_LABEL, "ask") => {
-            ("Ask me first", "before it edits files or runs commands")
-        }
-        (SETTING_APPROVAL_LABEL, "yolo") => ("Work without asking", "edits and commands go ahead"),
-        (SETTING_APPROVAL_LABEL, "deny") => ("Only read", "it changes nothing"),
-        (SETTING_SANDBOX_LABEL, "off") => ("Off", "commands can reach the whole computer"),
-        (SETTING_SANDBOX_LABEL, "seatbelt") => {
-            ("Seatbelt", "for a Mac: commands stay in this folder")
-        }
-        (SETTING_SANDBOX_LABEL, "bwrap") => {
-            ("Bubblewrap", "for Linux: commands stay in this folder")
-        }
-        (SETTING_EFFORT_LABEL, EFFORT_UNSET_LABEL) => ("The model's own", ""),
-        (RULES_TITLE, label) if !label.starts_with("add ") => {
-            let (name, about) = label.split_once(" - ").unwrap_or((label, ""));
-            return (name.to_string(), about.to_string());
-        }
-        (SETTING_THEME_LABEL, name) => {
-            return (words::capital(theme_name(name)), String::new());
-        }
-        _ => match label.split_once(" - ") {
-            Some((name, about)) => return (words::sentence(name), about.to_string()),
-            None => return (words::sentence(label), String::new()),
-        },
+    let (name, about) = crate::nav::choice(kind, label);
+    let name = match kind {
+        SETTING_EFFORT_LABEL if name == EFFORT_UNSET_LABEL => "The model's own".to_string(),
+        SETTING_THEME_LABEL => words::capital(theme_name(&name)),
+        // A rule's name is spelled as its file.
+        RULES_TITLE => name,
+        _ => words::sentence(&name),
     };
-    (name.into(), about.into())
+    (name, about)
 }
 
 fn picker(scene: &Scene, cols: usize, palette: &Palette) -> Page {
@@ -1091,52 +1073,60 @@ fn diff(scene: &Scene, cols: usize) -> Page {
     page
 }
 
+/// What the page says while nothing runs: how each kind starts.
+const TASK_WAYS: &[(&str, &str)] = &[
+    ("/loop 10m check the build", "again and again, in this chat"),
+    ("/schedule 17:30 tidy up", "once, or daily, in this chat"),
+    ("/worktree fix the parser", "in its own copy of the folder (n)"),
+    ("a", "an automation: a chat of its own every so often"),
+];
+
 fn jobs(scene: &Scene, cols: usize, palette: &Palette) -> Page {
     let nav = &scene.nav;
-    let automations = nav.screen == Screen::Automations;
-    let (name, sub) = if automations {
-        ("On a schedule", "Teumi runs these by itself, every so often.")
-    } else {
-        ("Tasks", "Work in its own copy of the folder, and commands in the background.")
+    let mut page = Page {
+        head: title(
+            "Beside this chat",
+            "Whatever runs without you: see it, stop it, add to it.",
+            cols,
+        ),
+        ..Page::default()
     };
-    let mut page = Page { head: title(name, sub, cols), ..Page::default() };
-    let total = if automations { nav.automations_total } else { nav.tasks_total };
-    if total > 6 || !nav.filter.is_empty() {
+    if nav.tasks_total > 6 || !nav.filter.is_empty() {
         settle(&mut page, search(&nav.filter, "Type to search", cols, palette));
     }
-    let texts: Vec<(String, String, Option<UiAction>)> = if automations {
-        nav.automations.iter().map(|a| (a.text.clone(), String::new(), None)).collect()
-    } else {
-        let step = |(n, task): (usize, &crate::nav::TaskRow)| {
-            (task.text.clone(), task.summary.clone(), Some(UiAction::Nav(task.tap_step(n))))
-        };
-        nav.tasks.iter().enumerate().map(step).collect()
-    };
-    if texts.is_empty() {
-        let text = match (automations, total) {
-            (true, 0) => "Nothing yet. Press a to add one.",
-            (false, 0) => "Nothing yet. Press n to start one.",
-            _ => "Nothing fits that.",
-        };
-        page.list = wrapped(&[t(text).muted()], cols, 2);
+    if nav.tasks_total == 0 {
+        page.list = wrapped(&[t("Nothing runs yet.").muted()], cols, 2);
+        page.list.push(gap());
+        for (how, what) in TASK_WAYS {
+            page.list.push(entry(false, t(*how), 34, vec![t(*what).muted()], cols));
+        }
+    } else if nav.tasks.is_empty() {
+        page.list = wrapped(&[t("Nothing fits that.").muted()], cols, 2);
     }
-    for (n, (text, summary, action)) in texts.into_iter().enumerate() {
+    let mut group = "";
+    for (n, task) in nav.tasks.iter().enumerate() {
+        if task.group() != group {
+            group = task.group();
+            if !page.list.is_empty() {
+                page.list.push(gap());
+            }
+            page.list.push(heading(group));
+        }
         let on = n == nav.selected;
         let from = page.list.len();
-        let text = teumi_view::terminal_text(&text).into_owned();
-        let mut line = entry(on, t(text), cols.saturating_sub(6), Vec::new(), cols);
-        if let Some(action) = action {
-            line = line.hit(action);
-        }
-        page.list.push(line);
-        if !summary.is_empty() {
-            page.list.push(row([t(summary).muted()]).pad(6));
+        let text = teumi_view::terminal_text(&task.text).into_owned();
+        let step = UiAction::Nav(task.tap_step(n));
+        page.list
+            .push(entry(on, t(text), cols.min(96).saturating_sub(6), Vec::new(), cols).hit(step));
+        if !task.summary.is_empty() {
+            let summary = teumi_view::terminal_text(&task.summary).into_owned();
+            page.list.push(row([t(clip_text(&summary, cols.saturating_sub(8))).muted()]).pad(6));
         }
         if on {
             page.at = Some((from, page.list.len()));
         }
     }
-    if !automations && !nav.job_output.is_empty() {
+    if !nav.job_output.is_empty() {
         page.tail.push(gap());
         page.tail.push(heading("What it printed last"));
         for line in &nav.job_output {
@@ -1151,10 +1141,14 @@ fn jobs(scene: &Scene, cols: usize, palette: &Palette) -> Page {
             );
         }
     }
-    page.keys = if automations {
-        "a adds one   d removes it   esc back".into()
-    } else {
-        "enter opens it   n new   m merges   x stops it   esc back".into()
+    // What can be done to the chosen one, then what can be added.
+    use crate::nav::TaskTarget;
+    let chosen = match nav.tasks.get(nav.selected).map(|task| &task.target) {
+        Some(TaskTarget::Session { .. }) => "enter opens it   m merges it   ",
+        Some(TaskTarget::Job { running: true, .. } | TaskTarget::Timer(_)) => "x stops it   ",
+        Some(TaskTarget::Automation(_)) => "x removes it   ",
+        _ => "",
     };
+    page.keys = format!("{chosen}n new task   a new automation   esc back");
     page
 }

@@ -79,7 +79,7 @@ const GROUPS = {
   'While you work': 'model mode effort plan build pause retry btw subtask voice agent helpers style panel',
   'Going back and finding things': 'rewind fork sessions new rename pin recap export copy',
   'Checking and shipping': 'review diff simplify commit ship',
-  'Long jobs and many agents': 'loop schedule goal guided-goal tasks team workflow new-workflow research worktree automations',
+  'Long jobs and many agents': 'loop schedule goal guided-goal tasks team workflow new-workflow research worktree',
   'Keeping the conversation light': 'context compact handoff autocompact trim max-tokens clear',
   'Teaching it': 'init learn rules skills sync memory todo',
   'Safety': 'allow deny secret sandbox',

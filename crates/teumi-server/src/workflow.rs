@@ -123,7 +123,10 @@ pub async fn start_with(
         outcome
     });
     state.hub.start_shell_run(id, run)?;
-    Ok(format!("workflow started: {name}"))
+    Ok(match name {
+        "research" => "research started".into(),
+        name => format!("workflow started: {name}"),
+    })
 }
 
 /// The run's private folder; gone with it.

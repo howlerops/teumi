@@ -24,6 +24,7 @@ pub mod gen_ui;
 pub mod questions;
 pub mod slash;
 pub mod steps;
+pub mod workflows;
 pub mod worksteps;
 
 pub use errors::{error_detail_rows, provider_error_line};
@@ -352,6 +353,8 @@ pub fn harness_note_rows(text: &str) -> Vec<String> {
         "review found issues, the model is fixing them".to_string()
     } else if trimmed.starts_with(teumi_types::RETRY_PREFIX) {
         "retrying the last turn".to_string()
+    } else if let Some(end) = workflows::ended(trimmed) {
+        end
     } else {
         let first = trimmed.lines().next().unwrap_or_default().trim();
         let short: String = first.chars().take(100).collect();
@@ -373,12 +376,18 @@ pub fn harness_note_rows(text: &str) -> Vec<String> {
     rows
 }
 
+/// Under a workflow that started, in place of the command's own output.
+pub const WORKFLOW_STARTED: &str =
+    "Works in the background: /tasks shows its steps, and you hear when it is done.";
+
 /// The shared row text of a shell entry: the `$ <command>` header, then one
 /// row per output line. A private entry's header carries
 /// [`PRIVATE_SHELL_MARK`]. Every client renders shell rows through this.
 pub fn shell_rows(command: &str, lines: &[String], private: bool) -> Vec<String> {
     let header = if private {
         format!("$ {command} [{PRIVATE_SHELL_MARK}]")
+    } else if workflows::is_typed(command) {
+        command.to_string()
     } else {
         format!("$ {command}")
     };
@@ -1278,9 +1287,14 @@ impl ReplayFolder {
                 private,
             } => {
                 self.flush_tools();
+                // A workflow that started: its own words, not how it runs.
+                let typed = workflows::typed(command).filter(|_| !*is_error);
                 self.entries.push(TranscriptEntry::Shell {
-                    command: command.clone(),
-                    lines: output.lines().map(str::to_string).collect(),
+                    lines: match &typed {
+                        Some(_) => vec![WORKFLOW_STARTED.to_string()],
+                        None => output.lines().map(str::to_string).collect(),
+                    },
+                    command: typed.unwrap_or_else(|| command.clone()),
                     is_error: *is_error,
                     private: *private,
                 });

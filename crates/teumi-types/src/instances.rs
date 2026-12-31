@@ -209,8 +209,9 @@ pub fn lease_holder(sessions_dir: &Path, id: Uuid) -> Option<Option<ServerRecord
     }
 }
 
-/// Every session some process has open now.
-pub fn held_sessions(sessions_dir: &Path) -> Vec<Uuid> {
+/// Every session some process has open now, without those of the server
+/// `mine`: it opens a session by itself when that one has a loop or a schedule.
+pub fn held_sessions(sessions_dir: &Path, mine: Option<u32>) -> Vec<Uuid> {
     let Ok(entries) = std::fs::read_dir(sessions_dir) else {
         return Vec::new();
     };
@@ -220,7 +221,11 @@ pub fn held_sessions(sessions_dir: &Path) -> Vec<Uuid> {
             let name = entry.file_name();
             Uuid::parse_str(name.to_str()?.strip_suffix(".lock")?).ok()
         })
-        .filter(|id| lease_holder(sessions_dir, *id).is_some())
+        .filter(|id| match lease_holder(sessions_dir, *id) {
+            Some(Some(holder)) => Some(holder.pid) != mine,
+            Some(None) => true,
+            None => false,
+        })
         .collect()
 }
 
@@ -326,7 +331,13 @@ mod tests {
         assert_eq!(lease_holder(&dir, id), None);
         let lease = SessionLease::claim(&dir, id, &record(&dir)).unwrap();
         assert_eq!(lease_holder(&dir, id), Some(Some(record(&dir))));
-        assert_eq!(held_sessions(&dir), vec![id]);
+        assert_eq!(held_sessions(&dir, None), vec![id]);
+        let holder = record(&dir).pid;
+        assert_eq!(held_sessions(&dir, Some(holder + 1)), vec![id]);
+        assert!(
+            held_sessions(&dir, Some(holder)).is_empty(),
+            "its own are not elsewhere"
+        );
         match SessionLease::claim(&dir, id, &record(&dir)) {
             Err(ClaimError::Held(Some(holder))) => assert_eq!(holder, record(&dir)),
             other => panic!("expected a held session, got {other:?}"),

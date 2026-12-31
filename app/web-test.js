@@ -322,6 +322,8 @@ function startWsServer(opts = {}) {
         } else if (frame.type === 'auth_providers_req') {
           // The credentials screen's rows (the first-run check reads them too).
           send({ session: SESSION, seq: 5, type: 'auth_providers', rows: opts.providers || [] });
+        } else if (frame.type === 'automations_list') {
+          send({ session: SESSION, seq: 7, type: 'automations', rows: opts.automations || [] });
         } else if (frame.type === 'personas_req') {
           // The agent picker's rows.
           send({ session: SESSION, seq: 6, type: 'personas', personas: opts.personas || [] });
@@ -1925,10 +1927,57 @@ async function testPersonaPicker(browser, base) {
     await page.waitForFunction(() => document.activeElement.value === '/agent', null, { timeout: TIMEOUT });
     await page.keyboard.press('Enter');
     await waitFrame(ws, 'personas_req');
-    await page.waitForFunction((s) => document.body.innerText.includes(s), 'reviewer - reviews diffs', { timeout: TIMEOUT });
-    await tapLabel(page, 'reviewer - reviews diffs');
+    await page.waitForFunction((s) => document.body.innerText.includes(s), 'reviews diffs', { timeout: TIMEOUT });
+    await tapText(page, 'reviewer');
     const cfg = await waitFrame(ws, 'set_config', (f) => f.patch && f.patch.persona === 'reviewer');
     if (cfg.patch.persona !== 'reviewer') throw new Error('set_config carried the wrong persona');
+    if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+    await page.close();
+  } finally {
+    ws.close();
+  }
+}
+
+// What runs beside the chat is on one page: a bare /loop opens it while a loop
+// is set, and its row stops it after a yes, as `/loop off` does.
+async function testBesideThisChat(browser, base) {
+  const wake = { next_at_unix: 4102444800, every_minutes: 10, prompt: 'check the build', at: '17:30', rounds: 25, round: 2 };
+  const automations = [{ name: 'nightly', prompt: 'run the tests', interval_minutes: 60 }];
+  const ws = await startWsServer({ live: { wake }, automations });
+  try {
+    const { page, errors } = await openLive(browser, base, ws);
+    await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: TIMEOUT });
+    await page.keyboard.type('/loop');
+    await page.waitForFunction(() => document.activeElement.value === '/loop', null, { timeout: TIMEOUT });
+    await page.keyboard.press('Enter');
+    for (const want of ['In this chat', 'check the build', 'By itself, every so often', 'nightly', 'new task', 'new automation']) {
+      await page.waitForFunction((s) => document.body.innerText.includes(s), want, { timeout: TIMEOUT });
+    }
+    await tapLabel(page, 'stop');
+    await page.waitForFunction((s) => document.body.innerText.includes(s), 'stop the loop?', { timeout: TIMEOUT });
+    await tapLabel(page, 'y');
+    const off = await waitFrame(ws, 'timer');
+    if (off.text !== 'off' || off.rounds !== true) throw new Error('timer was ' + JSON.stringify(off));
+    if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+    await page.close();
+  } finally {
+    ws.close();
+  }
+}
+
+// The mode picker says what each way of working means, and has planning.
+async function testModePicker(browser, base) {
+  const ws = await startWsServer({ live: { approval_mode: 'ask' } });
+  try {
+    const { page, errors } = await openLive(browser, base, ws);
+    await tapLabel(page, 'settings');
+    await waitRow(page, 'approval mode', 'ask');
+    await tapLabel(page, 'approval mode');
+    for (const want of ['Ask me first', 'edits and commands go ahead', 'Plan first', 'Only read']) {
+      await page.waitForFunction((s) => document.body.innerText.includes(s), want, { timeout: TIMEOUT });
+    }
+    await tapText(page, 'Plan first');
+    await waitFrame(ws, 'set_config', (f) => f.patch && f.patch.phase === 'plan');
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
     await page.close();
   } finally {
@@ -2417,6 +2466,8 @@ if (require.main === module) (async () => {
     ['(s2a) ChatGPT row: the api key button opens the masked entry, the sign-in button starts the device flow', () => testChatGptRowHasKeyAndSignInButtons(browser, base)],
     ['(s2) agent picker: /agent lists the server personas, a tap sends set_config with the persona', () => testPersonaPicker(browser, base)],
     ['(s2b) agent picker: the first row clears the persona with an empty set_config', () => testPersonaClear(browser, base)],
+    ['(s2c) /loop shows the loop among what runs beside the chat, and stops it after a yes', () => testBesideThisChat(browser, base)],
+    ['(s2d) mode picker: each way of working is explained, and planning is one', () => testModePicker(browser, base)],
     ['(s3) credentials: remove on a signed-in row only, asks y / n, then sends auth_remove', () => testCredentialRemove(browser, base)],
     ['(s4) a confirmation is a modal dialog: no key hint, Tab stays inside, Escape cancels, y sends', () => testConfirmDialog(browser, base)],
     ['(o) agent screen: steer sends steer_agent, kill confirms then sends kill_agent', () => testAgentSteerAndKill(browser, base)],

@@ -515,9 +515,10 @@ mod terminal {
         session::trace(format!("plan {plan:?}"));
         let (live, server) = match plan {
             Plan::Demo => (None, None),
-            Plan::Connect { url, .. } => {
-                (Some(connect(&args, url, token, held_sessions(&sessions_dir), patches)), None)
-            }
+            Plan::Connect { url, .. } => (
+                Some(connect(&args, url, token, held_sessions(&sessions_dir, None), patches)),
+                None,
+            ),
             Plan::Spawn { url, listen, socket, bin } => {
                 if socket.is_some() {
                     default_turn = None;
@@ -540,12 +541,13 @@ mod terminal {
                 };
                 match ServerChild::start(&spec, startup::START_TIMEOUT) {
                     Ok(mut child) => {
+                        let pid = child.pid();
                         // Before anything can end the app: it stays up then too.
                         if args.keep_server {
                             child.detach();
                         }
                         drop(default_turn);
-                        let held = held_sessions(&sessions_dir);
+                        let held = held_sessions(&sessions_dir, Some(pid));
                         let live = connect(&args, url, token, held, patches);
                         live.status.set_note(teumi_mobile_core::view::OWN_SERVER_NOTE);
                         let status = Arc::clone(&live.status);
