@@ -8,10 +8,13 @@ This page is the one account of how Teumi is measured, every scored run so far, 
 2. **[Short tasks](#short-tasks-dec-18-to-22-2026)** (Dec 18 to 22, 2026): 42 small tasks of our own, used to pick the defaults of pair
    mode, trimming and the closing checks. The runner is [`evals/cross-harness/`](cross-harness/).
 3. **[Tool performance](#tool-performance)** (measured Dec 18 to 22, 2026): the time the harness itself adds to each tool call.
-4. **[Naming the choices a request leaves open](#naming-the-choices-a-request-leaves-open-dec-30-2026)** (Dec 30, 2026): one prompt line,
+4. **[Everyday chats](#everyday-chats-built-dec-31-2026)** (built Dec 31, 2026, not run with a real model yet): 42 chats of several short
+   messages, against omp. The kit is [`evals/chats/`](chats/README.md), and its README is the manual.
+5. **[Naming the choices a request leaves open](#naming-the-choices-a-request-leaves-open-dec-30-2026)** (Dec 30, 2026): one prompt line,
    tested alone and dropped.
 
 The first is the harder test, and we didn't write its tasks. Teumi was tuned on the second, and the third measures one part of it.
+The fourth asks something the others don't: whether an agent listens over several messages.
 
 ## Long code changes (DeepSWE)
 
@@ -185,6 +188,31 @@ which #136, #141 and #142 fixed.
 4. When a change needs a certain situation, such as two long commands in one turn, pick the task that has it and run several rounds of that one. Run 6 shows why.
 5. Read the split from `timing.py` and `waits.py` before the total, then the logs of the worst task.
 6. Add the run to the tables above, also when it shows nothing.
+
+## Everyday chats (built Dec 31, 2026)
+
+**No result with a real model yet.** The kit is tried end to end with a stand-in model only; the first real run comes next.
+
+**Why it is there.** Every measure above sends one request and looks at the end. Daily use is several short messages: a correction, a rule that has to
+hold, a question that must change nothing, a stop, a file the user edits in between. Nothing had ever scored a planned second message.
+
+**How it works.** 42 chats with 135 messages on small projects in five languages, played on Teumi and on omp in one program that stays up for the whole
+chat, over ACP. Scripts look at the project and the answer after each message. When something is wrong, the "user" says what in fixed words, at most
+twice. Counted: right at once, right after corrections, not right, rules broken, files changed at a question or without need, minutes, tokens,
+price. Eight more chats are kept out of this repository, and nobody tunes on them.
+
+**What was shown without a model:**
+
+- For every chat a right answer passes at once, doing nothing fails, and each known mistake is found (`chats.py prove`).
+- All 50 get through Teumi (with the `/compact` over ACP of #182) and omp 19.8.2 on Linux with a stand-in model that plays the right answers (`chats.py rehearse`).
+- The spend stop, a used-up plan, a refused key, a program that breaks and going on later work with pretend agents (`test_chats.py`), and the first two with the real programs too.
+- Twelve chats at a time, four at once, went through both programs with nothing mixed up between them.
+
+**What it can't show.** With 42 chats each, a gap of 7 or fewer in "right at once" can be luck. Price, minutes and corrections say more, sooner. How to read a
+run is in the [README](chats/README.md#how-to-read-it). Its scores and those of the long benchmark can't be added up.
+
+**One thing seen on the way:** when the provider refuses for "too many at once" and asks for one second, omp tries again after about that. Teumi
+waits at least its own growing pause, up to 34 seconds in our trial. With several windows open that can cost minutes. Seen with the stand-in only, not changed.
 
 ## Naming the choices a request leaves open (Dec 30, 2026)
 

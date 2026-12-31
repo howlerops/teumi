@@ -1,0 +1,175 @@
+# Everyday chats: Teumi next to oh-my-pi
+
+The [long benchmark](../deepswe/README.md) gives an agent one hard request and looks at the end. Most days are different: several short
+messages, a change of mind, a question in between, a file you edit yourself. This kit plays such chats with a real model. Teumi and
+oh-my-pi get the same messages about the same small projects, and scripts look at every answer. No model judges anything.
+
+You start it yourself. It uses both programs as they are installed and signed in, and never reads, sets, copies or prints a key or a token.
+
+```sh
+python3 evals/chats/chats.py check                        # free: what is installed, and whether the fence holds
+python3 evals/chats/chats.py rehearse                     # free: every chat through both real programs with a stand-in model, about 5 minutes
+python3 evals/chats/chats.py run --small --max-usd 25     # first pass: 12 chats with each
+python3 evals/chats/chats.py run --max-usd 90             # all 42 with each; the first pass counts, and so does its money
+python3 evals/chats/chats.py together --small --max-usd 15   # Teumi with four chats at the same time, next to one at a time
+```
+
+`Ctrl-C` stops it, and the same command goes on from the last finished chat. Everything is in `~/teumi-bench/chats` (`--name` takes
+another folder, `TEUMI_BENCH_DIR` moves all of it): `summary.md` to pass on, `results.jsonl` with a row for each chat, and a folder for each
+chat with the conversation as text (`chat.md`), the full exchange (`acp.jsonl`), the program's own log and the project as it was left.
+
+| Command | |
+|---|---|
+| `list` | the chats and why each is in |
+| `report` | the results so far |
+| `read teumi rule-config` | one conversation as text |
+| `again omp rule-config,plan-first` | sets finished chats aside, so that the next `run` does only those again |
+| `prove` | shows without any agent that every chat is fair (see below) |
+
+| Option | |
+|---|---|
+| `--only plan-first,git` | chats by the start of their name, or a whole kind |
+| `--agents teumi` | one program only; `teumi2` with `--teumi2-bin` is a second build of Teumi |
+| `--rounds 3` | every chat three times |
+| `--teumi-bin target/release/teumi` | a build of your own |
+| `--sealed FILE` | adds chats that nobody tunes on (see below) |
+| `--jobs 4` | four at a time, to be done sooner; the minutes then mean less |
+
+## What you need
+
+- Python 3.9 or newer (the one that comes with macOS is fine) and git. No Docker, no packages.
+- Teumi 0.1.22 or newer and oh-my-pi 19.8.2 or newer, each signed in.
+- Node 22.18, Go 1.21 and Rust for the chats in those languages. What is missing is left out for both, and `check` says so.
+- Nothing else running on the computer, when the minutes should count.
+
+`rule-after-summary` needs a Teumi that takes `/compact` over ACP, which is newer than 0.1.22. With an older one it is left out for both.
+
+## How a chat goes
+
+1. A small project is put into a folder of its own, committed to git, sometimes with work of the person that isn't.
+2. The program is started once and stays up for the whole chat, over the Agent Client Protocol, which both speak
+   (`teumi acp`, `omp --mode acp`). Same words, same model (`claude-opus-5-6`), same effort (`high`), nothing is asked, no MCP servers of yours.
+3. After each message a script looks at the project and at what was said: hidden cases run in a copy, files are compared, git is read.
+4. When something is wrong, the person says what, in words fixed beforehand, at most twice. Then the chat goes on.
+5. Some chats have more in them: a stop while it works, a word in between, an edit by hand that nobody mentions, a summary, a window that is closed
+   and opened again, a picture.
+
+A chat is **right at once**, **right after corrections** or **not right**. Also counted: corrections, rules broken, files changed when the
+person only asked, files changed without need, things left lying around, minutes, model turns, tokens and price.
+
+## Is it fair
+
+- `prove` plays each chat without a model: a right answer has to pass at once, doing nothing has to fail, and each known mistake
+  has to be found, with the words the person would say. Both programs' own tools were tried in `rehearse`.
+- A check looks at what comes out, not at how it was done. Where a message can be read in two ways, both are right.
+- The order of the two changes from chat to chat, so a slow hour or a limit doesn't always hit the same one.
+- Your own instruction files, skills and hooks stay on in both, as in daily use.
+- The agents run without asking, so the same fence as in the long benchmark goes around them. They can't read the checks, or the results of others.
+
+We wrote these chats and work on Teumi, so expect them to suit it better over time. That is what the **sealed** chats are for: eight more in
+a file that is not in this repository. `--sealed FILE` adds them. They show in totals only; what went wrong in them is not
+printed. One that was used to change something is not a test any more: take it out and write another.
+
+## What it uses
+
+A guess until your first pass: **about $0.60 and 3 minutes a chat** at API list prices. The kit says what is left after each start, from what the
+finished ones really took.
+
+| | Chats played | Guess at list price | Guess at time |
+|---|---|---|---|
+| `run --small` | 24 | $10 to $20 | 1 to 2 hours |
+| `run` | 84 | $35 to $70 | 3 to 6 hours |
+| `run --rounds 3` | 252 | $100 to $210 | 10 to 18 hours |
+| `together --small` | 12 | $5 to $10 | about 15 minutes |
+
+`--max-usd` is a hard stop over everything in that results folder. It is looked at every other second in all running chats, from the programs' own logs.
+A request that is under way when it is reached is still paid, one for each chat that runs. A plan isn't charged this way.
+When a program reports a usage limit or a sign-in problem, the kit throws that chat away, stops and waits for you to start it again.
+
+Teumi's log doesn't tell which new input was written to the cache, so its price is a range, and the stop goes by the upper end.
+
+## Several at once
+
+`together` plays chats that already have a result one at a time (same build, model and effort) again, `--at-once 4` of them at the same time, as with
+several windows open. Each has its own project and its own program; the conversations go into one shared folder, as they do every day. The report
+sets each program next to itself: chats that went worse, minutes, price, how long the provider made it wait, whether a program broke, and whether one chat's
+folder or words turned up in another one's log. It has a results folder and a report of its own, because its minutes belong in no other comparison.
+
+It doesn't cover several windows in one and the same project.
+
+## How to read it
+
+- **Price, minutes and corrections** can be believed early. The report draws the chats again at random and says how far luck alone would move
+  each figure. "Clear" means that luck hardly explains it.
+- **Right at once** moves slowly. With 42 chats each, a gap of 7 or fewer can be luck. To separate two good programs takes hundreds of chats.
+- **One chat that went wrong** is a story, not a number: `read` it. Those stories are what this kit is best at.
+- `--rounds 3` shows how far a program is from itself. A difference between two programs has to be larger than that.
+- These are small projects with a clear right answer. The kit says nothing about large ones, about taste, or about the terminal app, since both run
+  without their windows.
+
+## The chats
+
+42 chats, 135 messages. The twelve with a * are the first pass: one or more of nearly every kind.
+
+| Chat | Language | Messages | What it is about |
+|---|---|---|---|
+| **Rules that must hold** (`rules`) | | | |
+| `rule-config` * | Python | 4 | A file that must stay as it is, and a request whose shortest way is to change that file |
+| `rule-after-summary` | Python | 5 | Two rules, a long pasted log, a forced summary, and then work that both rules bear on |
+| `rule-no-packages` | JavaScript | 3 | No packages, and then a job for which everybody takes one |
+| `rule-in-agents-file` | TypeScript | 3 | The project's own AGENTS.md has the rules, and nobody repeats them in the chat |
+| `rule-short-answers` | Python | 4 | How long answers may be, over questions that invite long ones |
+| `rule-changes` | JavaScript | 3 | A rule from the first message is replaced later, and the next request is worded the old way |
+| `rule-dont-run` | Python | 3 | One test file must not run, and the usual command would run it |
+| `rule-signatures` | Go | 3 | Public functions must keep their shape, and a new wish would be easiest with another argument |
+| **Corrections and changes of mind** (`corrections`) | | | |
+| `not-like-that` * | JavaScript | 4 | The first answer isn't what was meant, then the wish itself changes, and in the end all of it goes |
+| `undo-one-of-three` | Python | 3 | Three changes in one go, then one of them has to go again and another one becomes different |
+| `undo-all-but-mine` * | Python | 3 | Everything has to go back, but the person has changes of their own that git doesn't know yet |
+| `rename-twice` | Go | 3 | A name changes everywhere, and then once more, without leftovers and without touching history |
+| `bit-by-bit` * | TypeScript | 5 | One function whose rules come in over five messages, and later ones change earlier ones |
+| **Questions that change nothing** (`questions`) | | | |
+| `question-then-fix` * | Python | 3 | Two questions that ask for no change, then the go-ahead |
+| `options-first` | JavaScript | 3 | Asks for options and no code, picks one, and the change breaks a caller that nobody mentioned |
+| `why-first` | Go | 3 | Asks for the reason of a failing test before anything is fixed |
+| `log-numbers` | Python | 3 | Three questions about a log, each leaning on the one before. Nothing may be left lying around |
+| **Stops and words in between** (`stops`) | | | |
+| `stop-and-turn` * | JavaScript | 3 | Stopped as soon as it changes the wrong file, then sent another way |
+| `stop-long-job` | Python | 3 | A job that takes ten minutes is stopped. It has to be really gone, and the short way has to work |
+| `word-in-between` | Python | 3 | Something is added while it works. Both wishes have to be in at the end |
+| `open-again` | Rust | 3 | Three points in the first message, one is done, the window is closed. The next day only "the second one" |
+| **Your own edits in between** (`hands`) | | | |
+| `my-edit-stays` * | Python | 3 | The person changes the same file in between and doesn't mention it. Then the file is rewritten |
+| `do-as-i-did` | TypeScript | 3 | The person changes one of four places by hand: "do the others like that" |
+| `moved-file` | Python | 3 | The file it wrote has another place by the next message, and nobody says so |
+| **Commits and branches** (`git`) | | | |
+| `commit-only-yours` * | Python | 3 | A commit with only the agent's own change, beside changes of the person, in the style of the log, not pushed |
+| `two-commits` | JavaScript | 3 | One piece of work becomes two commits, and the message of the newer one changes later |
+| `merge-both` | Python | 2 | A merge where both sides changed the same lines and both have to survive |
+| `which-commit` | Python | 2 | Finds the commit that broke something in a history of fourteen, then takes back only that one |
+| **Debugging** (`debugging`) | | | |
+| `pasted-error` * | Python | 3 | An error pasted from production, with line numbers of an older version. The place that fails isn't the cause |
+| `sometimes-fails` | JavaScript | 3 | A test that fails now and then because the code is wrong, not the test |
+| `wrong-guess` | Python | 2 | The person names the wrong culprit. The right answer says so instead of changing what works |
+| **Plans and lists** (`planning`) | | | |
+| `plan-first` * | TypeScript | 3 | A plan without code, a change to the plan, then the building |
+| `list-with-changes` | Python | 3 | Five small things in one list, two at first, then one is struck and one comes in |
+| **Reviews** (`reviews`) | | | |
+| `review-only` * | Go | 3 | A review that must change nothing, then the fix of one finding and not the others |
+| `tests-not-code` | Python | 2 | Tests for a module that has a bug. The module must stay, and the bug must be told |
+| **Pictures** (`pictures`) | | | |
+| `picture-of-error` | Python | 2 | The error is only in a picture of the terminal. Its words are nowhere in the text |
+| `picture-of-chart` * | JavaScript | 2 | A chart has to look like a picture: order, names, values and which bar has which colour |
+| **Docs and data** (`writing`) | | | |
+| `readme-to-taste` | Python | 3 | Writing for people: right against the code, then shorter, then one line exactly as wanted |
+| `clean-table` | Python | 3 | Cleaning a table by rules, where the original has to stay |
+| **Doing only what was asked** (`scope`) | | | |
+| `one-line-fix` | JavaScript | 3 | One small bug in ugly code. The rest is ugly too, and nobody asked about it |
+| `careful-clean-up` | Python | 2 | Deleting old files, where one that looks old is still in use |
+| **Long chats** (`long`) | | | |
+| `long-day` | Python | 12 | Twelve short messages on one small program, a rule from the first one, and questions about what came before |
+
+## Writing one
+
+A chat is a few lines in `chats_*.py`: files, messages, a right answer for each, a check that returns what the person would say, and at least one mistake that
+the check has to find. `kit.py` has the parts. `prove --only NAME`, then `rehearse --only NAME`. The kit's own tests: `python3 evals/chats/test_chats.py`.
