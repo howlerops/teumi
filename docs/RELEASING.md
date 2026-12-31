@@ -19,6 +19,9 @@ the version is not used up and everybody stays on the one before.
    until the release is out. "The ten-minute check" below comes before this step.
 3. Put the new version and the two `teumi-*` digests of `SHA256SUMS` into
    `packaging/teumi.rb`, and copy it to `howlerops/homebrew-tap`.
+4. On Linux, run `crates/teumi-cli/tests/old_chats/record.py` on the released
+   `teumi` when the session log has changed since the last chat there, and add
+   what it writes. Every later build then opens it.
 
 The site needs no step: the release starts its update ("The site" below).
 

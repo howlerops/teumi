@@ -3,6 +3,9 @@
 
 #![allow(dead_code)] // Each test file uses a part of it.
 
+#[cfg(unix)]
+pub mod app;
+
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
