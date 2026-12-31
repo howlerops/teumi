@@ -7,8 +7,8 @@
 //! program was killed in the middle of a command.
 //!
 //! Known and left out: the app and ACP still show, and tell the model, what
-//! `teumi rewind` without `--turn` took back in a shell; only a shell leaves it
-//! out. And a chat that goes back to an older release: 0.1.21 shows parts again
+//! `teumi rewind` without `--turn` took back in a shell up to 0.1.22, which
+//! noted it beside the log. And a chat that goes back to an older release: 0.1.21 shows parts again
 //! that 0.1.22 took back.
 
 #![cfg(unix)]

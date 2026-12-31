@@ -127,7 +127,8 @@ fn before_rewind(events: &[SessionEvent], index: usize) -> usize {
     }
 }
 
-/// Every branch that was left and holds something of its own, newest first.
+/// Every branch that was left and holds a message or a change to a file,
+/// newest first.
 /// One left twice (gone back to, then left again) is listed once, at its
 /// last end.
 pub fn left_branches(events: &[SessionEvent]) -> Vec<LeftBranch> {
@@ -150,10 +151,12 @@ pub fn left_branches(events: &[SessionEvent]) -> Vec<LeftBranch> {
             next = tree.parent[i];
         }
         own.reverse();
-        if own
-            .iter()
-            .any(|&i| matches!(events[i], SessionEvent::Task { .. }))
-        {
+        if own.iter().any(|&i| {
+            matches!(
+                events[i],
+                SessionEvent::Task { .. } | SessionEvent::Checkpoint { .. }
+            )
+        }) {
             out.push(LeftBranch {
                 at: before_rewind(events, at) as u64,
                 events: own,

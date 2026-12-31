@@ -677,9 +677,9 @@ key may be omitted, which is what makes Ollama keyless), and `ZAI_API_KEY` (plus
 
 Sessions are append-only JSONL transcripts: one `{uuid}.jsonl` plus a `.meta.json` per
 session under `~/.teumi/sessions/` (override with `--sessions-dir`). A `{uuid}.rewind`
-marker stores the truncation point that `teumi rewind` created. `/rewind` and `teumi
-rewind --turn` write into the log instead: nothing is deleted, the log becomes a tree and
-every branch can be returned to. They put back files that Teumi's tools, its shell
+marker stores where `teumi sessions restart` began anew. `/rewind` and `teumi rewind`
+write into the log instead: nothing is deleted, the log becomes a tree and every branch
+can be returned to, with what the files held until then, your own edits included. They put back files that Teumi's tools, its shell
 commands and its merges changed, up to 256 KB each. Left to git: commits and branches
 themselves, ignored files, and in repositories above about 20,000 files the edits a shell
 command made to files it did not name; a rewind names every file it knows of and could

@@ -1512,6 +1512,7 @@ pub struct RewindRowView {
 pub fn rewind_row(point: &teumi_protocol::RewindPointWire) -> RewindRowView {
     let mut text = match point.branch {
         None => point.text.clone(),
+        Some(0) => format!("left: a change after {}", point.text),
         Some(1) => format!("left: {} (1 message)", point.text),
         Some(n) => format!("left: {} ({n} messages)", point.text),
     };

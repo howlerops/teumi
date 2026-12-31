@@ -709,7 +709,7 @@ All additive.
   points }`: the conversation's messages, newest first, then the branches that
   earlier rewinds left. A point has `at` (what `Rewind` takes), `text` (one
   line, cut), `turn` (0 for a branch), `branch?` (how many messages a branch
-  holds) and `files` (how many differ now from then). Effect: the `/rewind` list.
+  holds; 0 for a change that `teumi rewind` took back) and `files` (how many differ now from then). Effect: the `/rewind` list.
 - `Rewind { session_id, at, conversation, files }` goes back to just before log
   event `at`. Refused while a run is active, and for a session handed to
   another host. Answered by `Rewound { session_id, text, prompt? }`: `text` as

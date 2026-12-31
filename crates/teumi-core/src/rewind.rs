@@ -1,12 +1,10 @@
 //! Going back in a session: its files, its conversation, or both.
 //!
 //! The session log stays append-only. [`rewind_to`] (the app's `/rewind`,
-//! `teumi rewind --turn`) records a [`SessionEvent::Rewound`], so the log
-//! becomes a tree whose left branches stay reachable
-//! (see [`teumi_types::branch`]). [`rewind_last_checkpoint`] (plain `teumi
-//! rewind`, Phase-1b C2) undoes the last tool call that changed files and
-//! computes where the next `--resume` restarts
-//! (`EngineConfig::resume_from_event`).
+//! `teumi rewind --turn`) and [`rewind_last_checkpoint`] (plain `teumi
+//! rewind`, which undoes the last tool call that changed files) record a
+//! [`SessionEvent::Rewound`], so the log becomes a tree whose left branches
+//! stay reachable (see [`teumi_types::branch`]).
 
 use crate::engine::{prior_state, resolve_inside, PriorState};
 use crate::{b64, fsguard, SessionEvent, SessionId, SessionStore};
@@ -38,7 +36,7 @@ pub struct RewindPoint {
     /// What [`rewind_to`] takes.
     pub at: u64,
     /// The prompt: the conversation goes on from just before it. For a
-    /// branch, the last prompt in it.
+    /// branch, the last prompt in it, else the one it came after.
     pub text: String,
     /// The user turn (1-based), as `/fork` counts them; 0 for a branch.
     pub turn: u32,
@@ -124,7 +122,17 @@ pub fn rewind_points(events: &[SessionEvent], working_dir: &Path) -> Vec<RewindP
                 _ => None,
             })
             .collect();
-        let Some(last) = prompts.last() else {
+        // `teumi rewind` leaves a change and no prompt.
+        let first = left.events.first().copied().unwrap_or_default();
+        let earlier = || {
+            events[..first].iter().rev().find_map(|event| match event {
+                SessionEvent::Task { text, .. } if is_typed(text) => {
+                    Some(teumi_types::typed_task(text))
+                }
+                _ => None,
+            })
+        };
+        let Some(last) = prompts.last().copied().or_else(earlier) else {
             continue;
         };
         points.push(RewindPoint {
@@ -192,8 +200,22 @@ pub async fn rewind_to(
     at: u64,
     scope: RewindScope,
 ) -> crate::Result<Rewind> {
-    let refuse = |text: String| crate::Error::Session(text);
     let events = store.load(session_id).await?;
+    go_back(store, session_id, working_dir, &events, at, scope, None).await
+}
+
+/// [`rewind_to`] in the session's log `events`; with `only`, no other file
+/// than those is put back.
+async fn go_back(
+    store: &dyn SessionStore,
+    session_id: SessionId,
+    working_dir: &Path,
+    events: &[SessionEvent],
+    at: u64,
+    scope: RewindScope,
+    only: Option<BTreeSet<String>>,
+) -> crate::Result<Rewind> {
+    let refuse = |text: String| crate::Error::Session(text);
     let index = usize::try_from(at)
         .ok()
         .filter(|at| *at < events.len())
@@ -201,14 +223,19 @@ pub async fn rewind_to(
     if !scope.conversation && !scope.files {
         return Err(refuse("choose the conversation, the files, or both".into()));
     }
-    if let Some(text) = crate::handoff::run_refusal(session_id, &events) {
+    if let Some(text) = crate::handoff::run_refusal(session_id, events) {
         return Err(refuse(text));
     }
 
     // The files may be on a drive that does not answer: that must cost
     // neither the caller's thread nor the session.
     let stalled = |e: fsguard::Stalled| refuse(format!("nothing was rewound: {e}"));
-    let (since, dir) = (events[index..].to_vec(), working_dir.to_path_buf());
+    let wanted = |event: &&SessionEvent| match (event, &only) {
+        (SessionEvent::Checkpoint { path, .. }, Some(only)) => only.contains(path),
+        _ => true,
+    };
+    let since: Vec<SessionEvent> = events[index..].iter().filter(wanted).cloned().collect();
+    let dir = working_dir.to_path_buf();
     let (restores, kept) = fsguard::run_within(working_dir, fsguard::READ_LIMIT, move || {
         plan_restores(&since, &dir)
     })
@@ -446,7 +473,7 @@ fn model_note(
     }
 }
 
-/// What a rewind changed.
+/// What [`rewind_last_checkpoint`] changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RewindOutcome {
     /// Files put back (as recorded in the checkpoints), deleted ones
@@ -454,82 +481,127 @@ pub struct RewindOutcome {
     pub restored: Vec<String>,
     /// The ones among them that were deleted: the undone call made them.
     pub deleted: Vec<String>,
-    /// Events from this index onward are abandoned (never re-enter context).
-    /// This is the index of the `ToolResult` the checkpoint preceded.
-    pub truncated_at_event: u64,
-    /// How many events after the truncation point stay in the log unused.
+    /// Files that stay as they are, with the reason.
+    pub kept: Vec<String>,
+    /// How many events of the conversation were left.
     pub abandoned_events: usize,
 }
 
-/// Undo the last tool call that changed files: restore every file its
-/// checkpoints protect (delete the ones it made), and return the truncation
-/// point for the next resume.
+/// Undo the last tool call that changed files, or the last ones when several
+/// ran side by side: put back every file they changed (delete the ones they
+/// made), and go on from before them. Done again, it undoes the change before
+/// that one. What the files hold now is kept, as [`rewind_to`] does.
+///
+/// `left` are the parts of the log that earlier releases took back; they
+/// noted them beside the log.
 pub async fn rewind_last_checkpoint(
     store: &dyn SessionStore,
     session_id: SessionId,
     working_dir: &Path,
+    left: &[(u64, u64)],
 ) -> crate::Result<RewindOutcome> {
     let events = store.load(session_id).await?;
-    let Some((last, event_index)) = events.iter().enumerate().rev().find_map(|(i, e)| match e {
-        SessionEvent::Checkpoint { event_index, .. } => Some((i, *event_index)),
-        _ => None,
-    }) else {
+    let live = teumi_types::branch::live_flags(&events);
+    let on: Vec<usize> = (0..events.len())
+        .filter(|&i| live.as_ref().is_none_or(|live| live[i]))
+        .filter(|&i| {
+            !left
+                .iter()
+                .any(|&(from, to)| (from..to).contains(&(i as u64)))
+        })
+        .collect();
+    let is_change = |i: usize| matches!(events[i], SessionEvent::Checkpoint { .. });
+    let Some(last) = on.iter().rposition(|&i| is_change(i)) else {
         return Err(crate::Error::Session(format!(
             "session {session_id} has no checkpoints — nothing to rewind; \
              checkpoints are captured when a tool changes files"
         )));
     };
-    // One call that changed several files recorded them in a row, all with
-    // the same position.
-    let group: Vec<(&str, Option<&str>, bool)> = events[..=last]
-        .iter()
-        .rev()
-        .map_while(|e| match e {
-            SessionEvent::Checkpoint {
-                path,
-                prior_content_b64,
-                event_index: index,
-                uncaptured,
-            } if *index == event_index => {
-                Some((path.as_str(), prior_content_b64.as_deref(), *uncaptured))
-            }
-            _ => None,
-        })
-        .collect();
-
-    // D8: an uncaptured original is neither restorable nor known to be new.
-    // Refuse before touching the disk so nothing is lost.
-    if let Some((path, ..)) = group
-        .iter()
-        .find(|(_, prior, uncaptured)| *uncaptured && prior.is_none())
-    {
-        return Err(crate::Error::Session(format!(
-            "cannot rewind {path}: the original was not captured (too large or \
-             unreadable); restore it from git"
-        )));
-    }
-
-    let mut outcome = RewindOutcome {
-        restored: Vec::new(),
-        deleted: Vec::new(),
-        truncated_at_event: event_index,
-        abandoned_events: events.len().saturating_sub(event_index as usize + 1),
-    };
-    for (path, prior, _) in group {
-        let target = resolve_under(working_dir, path)?;
-        let content = prior
-            .map(b64::decode)
-            .transpose()
-            .map_err(|e| crate::Error::Session(format!("checkpoint content undecodable: {e}")))?;
-        // Missing already is fine (the user may have removed it since).
-        if content.is_none() && target.exists() {
-            outcome.deleted.push(path.to_string());
+    // Calls side by side record their files before any of them has a result.
+    let beside = on[..=last].iter().rev().take_while(|&&i| {
+        matches!(
+            events[i],
+            SessionEvent::Checkpoint { .. }
+                | SessionEvent::ToolStarted { .. }
+                | SessionEvent::CommandStarted { .. }
+        )
+    });
+    let group: Vec<usize> = beside.copied().filter(|&i| is_change(i)).collect();
+    let mut files = BTreeMap::new();
+    for &i in &group {
+        let SessionEvent::Checkpoint {
+            path,
+            prior_content_b64,
+            uncaptured,
+            ..
+        } = &events[i]
+        else {
+            continue;
+        };
+        // D8: an uncaptured original is neither restorable nor known to be new.
+        // Refuse before touching the disk so nothing is lost.
+        if *uncaptured && prior_content_b64.is_none() {
+            return Err(crate::Error::Session(format!(
+                "cannot rewind {path}: the original was not captured (too large or \
+                 unreadable); restore it from git"
+            )));
         }
-        put(&target, content.as_deref())
-            .map_err(|e| crate::Error::Session(format!("cannot restore {path}: {e}")))?;
-        outcome.restored.push(path.to_string());
+        // The oldest says what the file held before all of them.
+        files.insert(path.clone(), prior_content_b64.is_none());
     }
-    Ok(outcome)
+    let first = group.last().copied().unwrap_or(on[last]);
+    let at = call_of(&events, &on, first).unwrap_or(first);
+    let there = |path: &str| resolve_inside(working_dir, path).is_some_and(|file| file.exists());
+    let deleted: Vec<String> = files
+        .iter()
+        .filter(|(path, made)| **made && there(path))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let scope = RewindScope {
+        conversation: true,
+        files: true,
+    };
+    let only = files.into_keys().collect();
+    let done = go_back(
+        store,
+        session_id,
+        working_dir,
+        &events,
+        at as u64,
+        scope,
+        Some(only),
+    )
+    .await?;
+    Ok(RewindOutcome {
+        deleted: deleted
+            .into_iter()
+            .filter(|path| done.files.contains(path))
+            .collect(),
+        restored: done.files,
+        kept: done.kept,
+        abandoned_events: on.iter().filter(|&&i| i >= at).count(),
+    })
+}
+
+/// The answer that asked for the change at `change`, when nothing it changed
+/// before has to stay known: the conversation goes on from before it, and not
+/// from the middle of its calls. `on` are the events of the conversation.
+fn call_of(events: &[SessionEvent], on: &[usize], change: usize) -> Option<usize> {
+    let mut answered = BTreeSet::new();
+    for &i in on.iter().rev().skip_while(|&&i| i >= change) {
+        match &events[i] {
+            SessionEvent::ToolResult { call_id, .. } => {
+                answered.insert(call_id);
+            }
+            SessionEvent::Message { message, .. } => {
+                let open = |call: &crate::ToolCall| !answered.contains(&call.id);
+                return message.tool_calls.iter().any(open).then_some(i);
+            }
+            SessionEvent::Checkpoint { .. } | SessionEvent::Task { .. } => return None,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Where a fork at user turn `turn` cuts a session log (Program V4). A user
@@ -565,17 +637,6 @@ pub fn fork_cut(events: &[SessionEvent], turn: Option<u32>) -> crate::Result<(us
     // Turn n+1 starts at starts[n]; for the last turn the cut is the tip.
     let cut = starts.get(n as usize).copied().unwrap_or(events.len());
     Ok((cut, n))
-}
-
-/// Resolve a checkpoint-relative path under the working dir; absolute paths
-/// pass through (they were recorded as given to the tool).
-fn resolve_under(working_dir: &Path, path: &str) -> crate::Result<std::path::PathBuf> {
-    let p = std::path::Path::new(path);
-    if p.is_absolute() {
-        Ok(p.to_path_buf())
-    } else {
-        Ok(working_dir.join(p))
-    }
 }
 
 #[cfg(test)]
@@ -627,7 +688,7 @@ mod tests {
             .await
             .unwrap();
 
-        let err = rewind_last_checkpoint(&store, meta.id, dir.path())
+        let err = rewind_last_checkpoint(&store, meta.id, dir.path(), &[])
             .await
             .unwrap_err();
         assert!(
@@ -714,11 +775,10 @@ mod tests {
             .unwrap();
         std::fs::write(&file, b"mutated by the agent").unwrap();
 
-        let outcome = rewind_last_checkpoint(&store, meta.id, dir.path())
+        let outcome = rewind_last_checkpoint(&store, meta.id, dir.path(), &[])
             .await
             .unwrap();
         assert_eq!(outcome.restored, ["cfg.txt"]);
-        assert_eq!(outcome.truncated_at_event, 1);
         assert!(outcome.deleted.is_empty());
         assert_eq!(std::fs::read(&file).unwrap(), b"original");
     }
@@ -760,12 +820,11 @@ mod tests {
                 .unwrap();
         }
 
-        let outcome = rewind_last_checkpoint(&store, meta.id, dir.path())
+        let outcome = rewind_last_checkpoint(&store, meta.id, dir.path(), &[])
             .await
             .unwrap();
         assert_eq!(outcome.deleted, ["created.txt"]);
-        assert_eq!(outcome.truncated_at_event, 1);
-        assert_eq!(outcome.abandoned_events, 4);
+        assert_eq!(outcome.abandoned_events, 5);
         assert!(!file.exists());
     }
 
@@ -773,7 +832,7 @@ mod tests {
     async fn no_checkpoints_is_a_clear_error() {
         let store = InMemoryStore::default();
         let meta = store.create_session("t").await.unwrap();
-        let err = rewind_last_checkpoint(&store, meta.id, Path::new("."))
+        let err = rewind_last_checkpoint(&store, meta.id, Path::new("."), &[])
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no checkpoints"));
@@ -886,6 +945,113 @@ mod rewind_to_tests {
         s.write("new.txt", "made").await;
         s.write("a.txt", "three").await;
         s
+    }
+
+    fn says(calls: &[&str]) -> SessionEvent {
+        let call = |id: &&str| crate::ToolCall {
+            id: id.to_string(),
+            name: "edit".into(),
+            arguments: serde_json::json!({}),
+        };
+        let mut message = crate::Message::assistant("on it");
+        message.tool_calls = calls.iter().map(call).collect();
+        SessionEvent::Message {
+            parent_id: None,
+            message,
+        }
+    }
+
+    fn ends(call: &str) -> SessionEvent {
+        SessionEvent::ToolResult {
+            call_id: call.into(),
+            outcome: crate::ToolOutcome::ok("done"),
+        }
+    }
+
+    impl Session {
+        async fn add(&self, event: SessionEvent) {
+            self.store.append(self.id, &event).await.unwrap();
+        }
+
+        async fn undo(&self) -> crate::Result<RewindOutcome> {
+            rewind_last_checkpoint(&self.store, self.id, self.dir.path(), &[]).await
+        }
+
+        async fn live(&self) -> Vec<SessionEvent> {
+            let events = self.store.load(self.id).await.unwrap();
+            teumi_types::branch::live_events(&events).into_owned()
+        }
+    }
+
+    /// `teumi rewind`, again and again: one change at a time, the user's own
+    /// later words in that file come back with the branch, and a file that
+    /// the undone call did not touch stays as the user left it.
+    #[tokio::test]
+    async fn the_last_change_goes_back_and_a_hand_edit_is_kept() {
+        let s = Session::new().await;
+        std::fs::write(s.dir.path().join("a.txt"), "zero").unwrap();
+        s.say("first").await;
+        s.add(says(&["r1", "c1"])).await;
+        s.add(ends("r1")).await;
+        s.write("a.txt", "one").await;
+        s.add(ends("c1")).await;
+        s.add(says(&["c2", "c3"])).await;
+        s.write("b.txt", "made").await;
+        s.write("c.txt", "made").await;
+        s.add(ends("c3")).await;
+        s.add(ends("c2")).await;
+        s.add(says(&[])).await;
+        std::fs::write(s.dir.path().join("a.txt"), "one, and mine").unwrap();
+        std::fs::write(s.dir.path().join("b.txt"), "made, and mine").unwrap();
+
+        // Two calls side by side go back together, their answer with them.
+        let done = s.undo().await.unwrap();
+        assert_eq!(done.restored, ["b.txt", "c.txt"]);
+        assert_eq!(done.deleted, done.restored);
+        assert_eq!((s.read("b.txt"), s.read("c.txt")), (None, None));
+        assert_eq!(s.read("a.txt").unwrap(), "one, and mine");
+        let live = s.live().await;
+        let last = live
+            .iter()
+            .rposition(|e| matches!(e, SessionEvent::ToolResult { .. }));
+        assert_eq!(last, Some(4), "goes on after the first change: {live:?}");
+
+        // What the user had written into the file comes back with the branch.
+        let left = s.points().await.into_iter().find(|p| p.branch.is_some());
+        let left = left.expect("the change that was taken back");
+        assert_eq!((left.branch, left.text.as_str()), (Some(0), "first"));
+        s.rewind(left.at, BOTH).await.unwrap();
+        assert_eq!(s.read("b.txt").unwrap(), "made, and mine");
+
+        // Again, and once more: the change before that one.
+        s.undo().await.unwrap();
+        let done = s.undo().await.unwrap();
+        assert_eq!(done.restored, ["a.txt"]);
+        assert_eq!(s.read("a.txt").unwrap(), "zero");
+        assert_eq!(s.talk().await, ["first"]);
+        let live = s.live().await;
+        assert!(
+            !live
+                .iter()
+                .any(|e| matches!(e, SessionEvent::ToolResult { .. })),
+            "{live:?}"
+        );
+        let error = s.undo().await.unwrap_err().to_string();
+        assert!(error.contains("no checkpoints"), "{error}");
+    }
+
+    /// An earlier release noted beside the log what it took back.
+    #[tokio::test]
+    async fn a_part_that_an_earlier_release_took_back_is_passed_over() {
+        let s = two_edits().await;
+        std::fs::write(s.dir.path().join("a.txt"), "one").unwrap();
+        let end = s.store.event_count(s.id).await.unwrap();
+        let from = s.at("second").await;
+        let left = [(from, end)];
+        let done = rewind_last_checkpoint(&s.store, s.id, s.dir.path(), &left).await;
+        assert_eq!(done.unwrap().restored, ["a.txt"]);
+        assert_eq!(s.read("a.txt").unwrap(), "zero");
+        assert_eq!(s.read("new.txt").unwrap(), "made");
     }
 
     #[tokio::test]
