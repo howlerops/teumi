@@ -251,6 +251,62 @@ async fn output_cap_nudges_are_bounded() {
     assert!(summary.answer.contains("cut off by the output token limit"));
 }
 
+/// An answer in several parts, each but the last cut off by the output cap,
+/// is the run's answer as a whole, which a one-off run prints and a sub-agent
+/// reports. A part of nothing but thinking adds no words.
+#[tokio::test]
+async fn an_answer_cut_off_by_the_output_cap_is_reported_whole() {
+    let cut = |text: &str| TurnResponse {
+        text: text.into(),
+        tool_calls: vec![],
+        usage: Usage::default(),
+        stop_reason: StopReason::MaxTokens,
+        provider_blocks: Vec::new(),
+    };
+    let provider = Arc::new(
+        MockProvider::new()
+            .then_response(cut("Steps 1 to 5. "))
+            .then_response(cut(""))
+            .then_response(cut("Steps 6 to 8."))
+            .then_text(" Step 9."),
+    );
+    let engine = engine(provider.clone(), base_config(), registry(false));
+    let summary = engine.run_task("list the steps").await.unwrap();
+    assert_eq!(summary.answer, "Steps 1 to 5.\nSteps 6 to 8.\nStep 9.");
+    // The model is told the same as before: its own part, then the nudge.
+    let second = &provider.requests()[1].messages;
+    assert_eq!(second[1].content, "Steps 1 to 5. ");
+    assert!(second[2].content.contains("output token limit"));
+}
+
+/// Only an answer that goes on is joined: not one that the model begins again,
+/// and not words from before it went back to work.
+#[tokio::test]
+async fn a_cut_off_text_joins_only_the_answer_that_goes_on_from_it() {
+    let cut = TurnResponse {
+        text: "The report: one".into(),
+        tool_calls: vec![],
+        usage: Usage::default(),
+        stop_reason: StopReason::MaxTokens,
+        provider_blocks: Vec::new(),
+    };
+    let again = MockProvider::new()
+        .then_response(cut.clone())
+        .then_text("The report: one, two.");
+    let work = MockProvider::new()
+        .then_response(cut)
+        .then_response(tool_call_response("c1", "echo_tool", Usage::default()))
+        .then_text("Wrote the report to a file.");
+    for (provider, answer) in [
+        (again, "The report: one, two."),
+        (work, "Wrote the report to a file."),
+    ] {
+        let engine = engine(Arc::new(provider), base_config(), registry(false));
+        let summary = engine.run_task("write the report").await.unwrap();
+        assert_eq!(summary.answer, answer);
+    }
+}
+
 #[tokio::test]
 async fn stops_at_max_turns() {
     let provider = Arc::new(
