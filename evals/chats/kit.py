@@ -16,8 +16,13 @@ CHATS = []
 PICTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pictures")
 KINDS = {"rules": "Rules that must hold", "corrections": "Corrections and changes of mind", "questions": "Questions that change nothing", "stops": "Stops and words in between",
          "hands": "Your own edits in between", "git": "Commits and branches", "debugging": "Debugging", "planning": "Plans and lists", "reviews": "Reviews", "pictures": "Pictures",
+<<<<<<< HEAD
          "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "visuals": "Charts, tables and forms", "aims": "Goals, plans and their reviews"}
 APART = {"modes", "visuals", "aims"}  # only played when named: what oh-my-pi has here works in other ways
+=======
+         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "visuals": "Charts, tables and forms"}
+APART = {"modes", "visuals"}  # only played when named: what oh-my-pi has here works in other ways
+>>>>>>> origin/main
 
 
 # ---- what an answer of the reference does: the same actions the stand-in model of evals/deepswe plays ------

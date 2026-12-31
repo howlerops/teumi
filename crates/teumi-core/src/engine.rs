@@ -595,6 +595,7 @@ fn is_gated(name: &str) -> bool {
 /// how it reads after that phase is over.
 const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
 const PLAN_PHASE_ASK: &str =
+<<<<<<< HEAD
     "This session is in plan phase (read-only). Look up in the project whatever it can answer. \
      Then ask the user everything else the work depends on, all in one message that ends with a \
      form: as many questions as it needs, each with the answer you would pick first. Ask only \
@@ -606,6 +607,10 @@ const PLAN_PHASE_ASK: &str =
      for what people see or use, one from the running program. When the plan reaches more than a \
      few files, open your last message with its shape: a small file tree or call tree in a code \
      block, a few words a line.";
+=======
+    "This session is in plan phase (read-only) and must end by recording a plan \
+     with the plan tool, or first with a form that asks what only the user can decide.";
+>>>>>>> origin/main
 const BUILD_PHASE_LINE: &str = "Phase: build (the read-only plan phase is over).";
 
 /// After this many turns the model is shown an unchanged plan again.
@@ -10814,7 +10819,14 @@ mod tests {
             with(Phase::Build, true),
             format!("{bare}\n{BUILD_PHASE_LINE}")
         );
+<<<<<<< HEAD
         assert_eq!(plan_note(Phase::Plan, false, None).unwrap(), PLAN_PHASE_ASK);
+=======
+        assert_eq!(
+            plan_note(Phase::Plan, false, None).unwrap(),
+            "This session is in plan phase (read-only) and must end by recording a plan with the plan tool, or first with a form that asks what only the user can decide."
+        );
+>>>>>>> origin/main
         assert_eq!(
             plan_note(Phase::Build, true, None).unwrap(),
             BUILD_PHASE_LINE
