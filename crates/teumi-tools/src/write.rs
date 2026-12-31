@@ -292,6 +292,30 @@ mod tests {
         assert_eq!(holds(), "new");
     }
 
+    /// An exact match shows that the model knows that text, and nothing of
+    /// what else the file holds.
+    #[tokio::test]
+    async fn a_change_of_an_unread_file_does_not_allow_writing_it_whole() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        let edit = json!({"path": "a.txt", "old_string": "a", "new_string": "A"});
+        let replace = json!({"pattern": "a", "replacement": "A", "path": "a.txt"});
+        for (tool, args) in [(&EditTool as &dyn Tool, edit), (&ReplaceTool, replace)] {
+            let ctx = crate::common::gated_ctx(dir.path());
+            std::fs::write(&file, "a\nb\nmine\n").unwrap();
+            let out = tool.execute(args, &ctx).await.unwrap();
+            assert!(!out.is_error, "{out:?}");
+            let write = json!({"path": "a.txt", "content": "A\nB\n", "overwrite": true});
+            let out = WriteTool.execute(write.clone(), &ctx).await.unwrap();
+            assert!(out.is_error && out.content.contains("call `read`"));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "A\nb\nmine\n");
+            let read = json!({"path": "a.txt"});
+            ReadTool.execute(read, &ctx).await.unwrap();
+            let out = WriteTool.execute(write, &ctx).await.unwrap();
+            assert!(!out.is_error, "{out:?}");
+        }
+    }
+
     #[tokio::test]
     async fn writes_new_file_and_reports_bytes() {
         let dir = tempdir().unwrap();
