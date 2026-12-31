@@ -2804,7 +2804,8 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
     }
     Ok(match pid {
         "mock" => match teumi_core::mock_script::ScriptedModel::from_env()? {
-            Some(scripted) => Arc::new(scripted),
+            // Its failed tries are tried again like those of a real one.
+            Some(scripted) => Arc::new(RetryingProvider::new(Arc::new(scripted))),
             None => Arc::new(teumi_core::testing::rich_demo_provider()),
         },
         other => Arc::new(RetryingProvider::new(provider_from_env(other).map_err(

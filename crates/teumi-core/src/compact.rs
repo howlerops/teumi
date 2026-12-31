@@ -44,6 +44,15 @@ pub fn summary_ask() -> String {
     )
 }
 
+/// Whether a request asks for a compact state, in either of the two ways.
+pub(crate) fn asks_for_summary(request: &crate::TurnRequest) -> bool {
+    request.system.starts_with(summarizer_prompt())
+        || request
+            .messages
+            .last()
+            .is_some_and(|m| m.content == summary_ask())
+}
+
 /// Whether a reply is a compact state, not the work going on.
 pub fn has_shape(text: &str) -> bool {
     text.contains("TASK") && text.contains("OPEN ITEMS")

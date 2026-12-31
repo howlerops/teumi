@@ -176,6 +176,39 @@ fn it_asks_as_a_real_model_and_goes_on_after_a_restart() {
     assert!(format!("{:?}", client.others).contains("second is done"));
 }
 
+/// Errors before a word are tried again by the same code as a real provider's,
+/// and a long conversation is summed up.
+#[test]
+fn it_can_fail_first_and_sum_up() {
+    // More than fits at once, a little with each answer.
+    let long = "word ".repeat(1200);
+    let script = Scripted::new(&json!({
+        "runs": [
+            {"prompt": "one", "turns": [{"text": "first is done", "fails": ["overloaded"]}]},
+            {"prompt": "two", "turns": [{"text": long}]},
+        ],
+        "summary": "TASK: one, then two. OPEN ITEMS: none.",
+    }));
+    let small = ["--max-input-tokens", "12000"];
+    let mut client = script.client(&[&MOCK[..], &small].concat());
+    let (_, stop) = client.prompt("one", &[]);
+    assert_eq!(
+        (said(&client.others).as_str(), stop),
+        ("first is done", json!("end_turn"))
+    );
+    for _ in 0..8 {
+        let (_, stop) = client.prompt("two", &[]);
+        assert_eq!(
+            (said(&client.others), stop),
+            (long.clone(), json!("end_turn"))
+        );
+    }
+    let name = format!("../home/.teumi/sessions/{}.jsonl", client.session);
+    let log = script.0.holds(&name).unwrap();
+    assert!(log.contains("TASK: one, then two. OPEN ITEMS"), "{log}");
+    script.no_real_model();
+}
+
 /// How `teumi acp` ends when it cannot start: whether it failed, and why.
 fn ends(mut command: Command) -> (bool, String) {
     let out = command.stdin(Stdio::null()).stderr(Stdio::piped()).output();

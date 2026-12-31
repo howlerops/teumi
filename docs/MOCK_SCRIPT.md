@@ -102,6 +102,12 @@ about again), and commits past the hooks:
   turn without a call ends the run. `tokens` (may be left out) is what a turn counts
   for, to try [a limit](CONFIG.md#when-a-limit-ends-a-message) such as
   `--max-total-tokens`.
+- **`fails`** (in a turn, may be left out): the tries that fail before the turn is
+  answered, in order. `rate_limited` and `overloaded` fail before a word is said,
+  like a real provider's 429 and 529. `dropped` says half of the `text`, and then the
+  connection breaks. Teumi treats them as it does those of a real provider: what it
+  tries again, it tries again after the same wait (half a second, 2 s, 8 s), five
+  tries at most.
 - **`calls`**: `tool` is the name of a tool, `args` are its arguments. The most used:
   `read` (`path`), `write` (`path`, `content`, `overwrite`), `edit` (`path`,
   `old_string`, `new_string`, `replace_all`) and `bash` (`command`). A tool of an MCP
@@ -109,6 +115,9 @@ about again), and commits past the hooks:
 - **`expect`** (may be left out): texts that must all stand in the result of the
   call. A no of the user has `denied by the user`, no answer in time has `timed out`,
   a command has `exit code: 0`.
+- **`summary`** (beside `runs`, may be left out): what the model answers when Teumi
+  has it sum up a conversation, after `/compact` or when it outgrew the window. Teumi
+  asks for the parts `TASK` and `OPEN ITEMS` in it.
 
 A sub-agent's task is a prompt too: give it a run of its own.
 
@@ -121,7 +130,7 @@ Teumi also notices a model that goes round in circles
 the same result six times in a row is stopped after the sixth. The `text` of the turn
 after it is then the answer, and its `calls` are left out.
 
-Nothing of the script is kept in Teumi, so it goes on with the next prompt after a
+Nothing of the script is kept in Teumi but how often a turn has failed, so it goes on with the next prompt after a
 restart and a `session/load`.
 
 ## When something is wrong
@@ -132,8 +141,8 @@ restart and a `session/load`.
 - A prompt that no run has, or a result without a text of its `expect`, stops the
   run. Over ACP, `session/prompt` then answers with an error (`-32000`) that says
   which run, turn and call it was, and what came instead.
-- A script has no answer for the summary of a conversation that outgrew the model's
-  window: that stops the run too. Start a new session, or read less in one.
+- A conversation that outgrew the model's window is summed up: without a `summary`
+  in the script that stops the run too.
 
 ## What it does not touch
 
