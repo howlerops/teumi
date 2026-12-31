@@ -336,6 +336,72 @@ fn no_real_model_is_asked_beside_a_script() {
     script.no_real_model();
 }
 
+/// The model has seen a file in a shell, somebody changes it, and the model
+/// changes another part: that does not show it what the file holds now, so it
+/// is not allowed to write the file whole. `HAND` stands for that somebody.
+#[test]
+fn a_small_change_does_not_count_as_reading_the_file() {
+    const HAND: &str = "echo mine >> notes.txt";
+    let look = json!({"calls": [
+        {"tool": "bash", "args": {"command": "head notes.txt | cat"}, "expect": ["one"]},
+    ]});
+    let edit = |old: &str, new: &str| {
+        json!({"calls": [{
+            "tool": "edit",
+            "args": {"path": "notes.txt", "old_string": old, "new_string": new},
+            "expect": ["replaced 1 occurrence"],
+        }]})
+    };
+    let rewrite = json!({"calls": [{
+        "tool": "write",
+        "args": {"path": "notes.txt", "content": "TWO\n", "overwrite": true},
+        "expect": ["has not been read this session"],
+    }]});
+    let hand = json!({"calls": [{"tool": "bash", "args": {"command": HAND}}]});
+    let task = json!({"calls": [
+        {"tool": "delegate", "args": {"task": "Help with it"}, "expect": ["helped"]},
+    ]});
+    let script = Scripted::new(&json!({
+        "summary": "TASK: notes.txt. OPEN ITEMS: none.",
+        "runs": [
+            {"prompt": "Look", "turns": [look, {"text": "I see."}]},
+            {"prompt": "Change one", "turns": [edit("one", "ONE"), {"text": "Changed."}]},
+            {"prompt": "Change it back", "turns": [edit("ONE", "one"), {"text": "Changed."}]},
+            {"prompt": "Write it anew", "turns": [rewrite, {"text": "I read it first."}]},
+            {"prompt": "Send a helper", "turns": [task, {"text": "It did."}]},
+            {"prompt": "Help with it", "turns": [
+                look, hand, edit("one", "ONE"), rewrite, {"text": "I helped."},
+            ]},
+        ],
+    }));
+    let rig = &script.0;
+    rig.put("notes.txt", "one\ntwo\n");
+    let mut client = script.client(&MOCK);
+    let plays = |client: &mut Client, texts: &[&str]| {
+        for text in texts {
+            assert_eq!(client.prompt(text, &[]).1, "end_turn", "{text}");
+        }
+    };
+    plays(&mut client, &["Look"]);
+    rig.put("notes.txt", "one\ntwo\nmine\n");
+    plays(&mut client, &["Change one", "Write it anew"]);
+    plays(&mut client, &["/compact", "Write it anew"]);
+    // Opened again.
+    let session = client.session.clone();
+    drop(client);
+    let mut client = script.client(&MOCK);
+    let params = json!({"sessionId": session, "cwd": rig.path(""), "mcpServers": []});
+    let loaded = client.request("session/load", params);
+    assert!(loaded["error"].is_null(), "{loaded}");
+    client.session = session;
+    plays(&mut client, &["Change it back", "Write it anew"]);
+    assert_eq!(rig.holds("notes.txt").unwrap(), "one\ntwo\nmine\n");
+    plays(&mut client, &["Send a helper"]);
+    let holds = rig.holds("notes.txt").unwrap();
+    assert_eq!(holds, "ONE\ntwo\nmine\nmine\n");
+    script.no_real_model();
+}
+
 /// A model that runs the same failing test for ever. `docs/CONFIG.md`,
 /// `stuck_check`.
 fn in_circles() -> Value {
