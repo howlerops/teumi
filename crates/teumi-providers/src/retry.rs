@@ -9,8 +9,10 @@
 //!
 //! Backoff is exponential with factor 4 from a 500ms base: 500ms after the
 //! first failure, 2s after the second, 8s after the third, and so on (max 5
-//! attempts by default). Retry-After is honored up to 60s and jitter scales
-//! each wait by +/-20%. The delay is injectable so tests run instantly.
+//! attempts by default). A `Retry-After` is what is waited instead, up to 60s,
+//! also when it is shorter: more attempts then fit in the same patience.
+//! Jitter scales each wait by +/-20%, and never below what was asked. The
+//! delay is injectable so tests run instantly.
 
 use async_trait::async_trait;
 use std::future::Future;
@@ -98,27 +100,44 @@ impl RetryConfig {
             .saturating_mul(4u32.saturating_pow(failed_attempt))
     }
 
-    /// The actual wait before the retry following `failed_attempt`:
-    /// `max(backoff_for, retry_after capped at 60s)`, then scaled by
-    /// `1 + 0.2 * jitter` (jitter clamped to `[-1, 1]`).
+    /// The wait before the retry following `failed_attempt`: what the server
+    /// asked for (at least the base, at most 60s, lengthened by up to 20% so
+    /// that several do not come back at once), else [`Self::backoff_for`]
+    /// scaled by `1 + 0.2 * jitter` (jitter clamped to `[-1, 1]`).
     pub fn wait_before_retry(
         &self,
         failed_attempt: u32,
         retry_after: Option<Duration>,
         jitter: f64,
     ) -> Duration {
-        let policy = self.backoff_for(failed_attempt);
-        let base = match retry_after {
-            Some(requested) => policy.max(requested.min(RETRY_AFTER_CAP)),
-            None => policy,
-        };
         let jitter = if jitter.is_nan() {
             0.0
         } else {
             jitter.clamp(-1.0, 1.0)
         };
-        let factor = 1.0 + 0.2 * jitter;
-        base.mul_f64(factor)
+        match retry_after {
+            Some(asked) => {
+                // Past the usual attempts it asks for less than it needs.
+                let least = match failed_attempt + 1 < self.max_attempts {
+                    true => self.base_backoff,
+                    false => self.backoff_for(2),
+                };
+                let wait = asked.clamp(least.min(RETRY_AFTER_CAP), RETRY_AFTER_CAP);
+                wait.mul_f64(1.0 + 0.2 * jitter.abs())
+            }
+            None => {
+                let last = self.max_attempts.saturating_sub(2);
+                let wait = self.backoff_for(failed_attempt.min(last));
+                wait.mul_f64(1.0 + 0.2 * jitter)
+            }
+        }
+    }
+
+    /// How long a call waits in all, at the most, when no server says how long.
+    fn patience(&self) -> Duration {
+        (0..self.max_attempts.saturating_sub(1))
+            .map(|failed| self.backoff_for(failed))
+            .sum()
     }
 }
 
@@ -162,6 +181,39 @@ fn is_stream_replayable_status(err: &Error) -> bool {
     }
 }
 
+/// The attempts of one call, and what they waited.
+struct Attempts<'a> {
+    cfg: &'a RetryConfig,
+    failed: u32,
+    waited: Duration,
+}
+
+impl<'a> Attempts<'a> {
+    fn new(cfg: &'a RetryConfig) -> Self {
+        Self {
+            cfg,
+            failed: 0,
+            waited: Duration::ZERO,
+        }
+    }
+
+    /// How long to wait after `err` before the next attempt; `None` when this
+    /// was the last. A server that asks for short waits gets more attempts
+    /// than [`RetryConfig::max_attempts`], within the same patience: with
+    /// fewer seconds and no more attempts, a busy minute would end the job.
+    fn wait_after(&mut self, err: &Error, jitter: f64) -> Option<Duration> {
+        let asked = retry_after(err);
+        let wait = self.cfg.wait_before_retry(self.failed, asked, jitter);
+        self.failed += 1;
+        let in_time = asked.is_some() && self.waited + wait <= self.cfg.patience();
+        if self.failed >= self.cfg.max_attempts.max(1) && !in_time {
+            return None;
+        }
+        self.waited += wait;
+        Some(wait)
+    }
+}
+
 /// Run `op` with bounded retries. Always makes at least one attempt; retries
 /// only while the error is [`is_retryable`] and attempts remain, sleeping
 /// `cfg.backoff_for(attempt)` between them.
@@ -170,19 +222,19 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let mut attempt: u32 = 0;
+    let mut attempts = Attempts::new(cfg);
     loop {
         match op().await {
             Ok(value) => return Ok(value),
             Err(err) => {
-                attempt += 1;
-                if attempt >= cfg.max_attempts.max(1) || !is_retryable(&err) {
+                if !is_retryable(&err) {
                     return Err(err);
                 }
-                let wait =
-                    cfg.wait_before_retry(attempt - 1, retry_after(&err), system_jitter_factor());
+                let Some(wait) = attempts.wait_after(&err, system_jitter_factor()) else {
+                    return Err(err);
+                };
                 tracing::debug!(
-                    attempt,
+                    attempt = attempts.failed,
                     backoff_ms = wait.as_millis() as u64,
                     error = %err,
                     "retryable provider error; backing off"
@@ -237,27 +289,26 @@ impl ModelProvider for RetryingProvider {
         // The request is shared by Arc: every attempt (including the
         // first) re-sends it without a deep clone. Non-streaming turns
         // are idempotent to replay (nothing observable escapes).
-        let attempts = self.cfg.max_attempts.max(1);
-        for attempt in 1..=attempts {
-            let is_last = attempt == attempts;
-            match self.inner.turn(Arc::clone(&request)).await {
+        let mut attempts = Attempts::new(&self.cfg);
+        loop {
+            let err = match self.inner.turn(Arc::clone(&request)).await {
                 Ok(response) => return Ok(response),
-                Err(err) if !is_last && is_retryable(&err) => {
-                    let wait =
-                        self.cfg
-                            .wait_before_retry(attempt - 1, retry_after(&err), (self.jitter)());
-                    tracing::debug!(
-                        attempt,
-                        backoff_ms = wait.as_millis() as u64,
-                        error = %err,
-                        "retryable provider error; backing off"
-                    );
-                    (self.delay)(wait).await;
-                }
-                Err(err) => return Err(err),
+                Err(err) => err,
+            };
+            if !is_retryable(&err) {
+                return Err(err);
             }
+            let Some(wait) = attempts.wait_after(&err, (self.jitter)()) else {
+                return Err(err);
+            };
+            tracing::debug!(
+                attempt = attempts.failed,
+                backoff_ms = wait.as_millis() as u64,
+                error = %err,
+                "retryable provider error; backing off"
+            );
+            (self.delay)(wait).await;
         }
-        unreachable!("the loop returns on every path")
     }
 
     async fn turn_streaming(
@@ -275,40 +326,33 @@ impl ModelProvider for RetryingProvider {
         // job ended it, and it waited for somebody to notice.
         // (Without this override the trait default silently degrades
         // every streaming turn to one blocking non-streaming call.)
-        let attempts = self.cfg.max_attempts.max(1);
-        for attempt in 1..=attempts {
-            let is_last = attempt == attempts;
+        let mut attempts = Attempts::new(&self.cfg);
+        loop {
             // Shared by Arc: no attempt ever deep-clones the request.
-            let result = self
-                .inner
-                .turn_streaming(Arc::clone(&req), tx.clone())
-                .await;
-            match result {
+            let asked = self.inner.turn_streaming(Arc::clone(&req), tx.clone());
+            let err = match asked.await {
                 Ok(response) => return Ok(response),
-                Err(err)
-                    if !is_last
-                        && (is_transport_death(&err) || is_stream_replayable_status(&err)) =>
-                {
-                    let wait =
-                        self.cfg
-                            .wait_before_retry(attempt - 1, retry_after(&err), (self.jitter)());
-                    tracing::warn!(
-                        attempt,
-                        backoff_ms = wait.as_millis() as u64,
-                        error = %err,
-                        "provider stream failed; asking again"
-                    );
-                    let _ = tx.send(teumi_core::StreamDelta::Retrying {
-                        retry: attempt,
-                        wait_ms: wait.as_millis() as u64,
-                        reason: retry_reason(&err),
-                    });
-                    (self.delay)(wait).await;
-                }
-                Err(err) => return Err(err),
+                Err(err) => err,
+            };
+            if !is_transport_death(&err) && !is_stream_replayable_status(&err) {
+                return Err(err);
             }
+            let Some(wait) = attempts.wait_after(&err, (self.jitter)()) else {
+                return Err(err);
+            };
+            tracing::warn!(
+                attempt = attempts.failed,
+                backoff_ms = wait.as_millis() as u64,
+                error = %err,
+                "provider stream failed; asking again"
+            );
+            let _ = tx.send(teumi_core::StreamDelta::Retrying {
+                retry: attempts.failed,
+                wait_ms: wait.as_millis() as u64,
+                reason: retry_reason(&err),
+            });
+            (self.delay)(wait).await;
         }
-        unreachable!("the loop returns on its final iteration")
     }
 }
 
@@ -818,16 +862,21 @@ mod tests {
     }
 
     #[test]
-    fn wait_is_max_of_policy_and_capped_retry_after() {
+    fn a_wait_is_what_the_server_asked_for_within_bounds() {
         let cfg = RetryConfig::default();
         assert_eq!(
             cfg.wait_before_retry(0, None, 0.0),
             Duration::from_millis(500)
         );
         assert_eq!(
-            cfg.wait_before_retry(0, Some(Duration::from_millis(100)), 0.0),
+            cfg.wait_before_retry(0, Some(Duration::ZERO), 0.0),
             Duration::from_millis(500),
-            "policy wins when Retry-After is shorter"
+            "never at once"
+        );
+        assert_eq!(
+            cfg.wait_before_retry(3, Some(Duration::from_secs(1)), -1.0),
+            Duration::from_millis(1200),
+            "the third pause is no longer than asked, and no shorter"
         );
         assert_eq!(
             cfg.wait_before_retry(0, Some(Duration::from_secs(12)), 0.0),
@@ -838,6 +887,33 @@ mod tests {
             Duration::from_secs(60),
             "Retry-After is capped at 60s"
         );
+    }
+
+    /// A server that is busy for longer than it says is waited for as long as
+    /// one that says nothing; one that stays busy is given up on.
+    #[tokio::test]
+    async fn short_waits_leave_as_much_patience() {
+        let cfg = RetryConfig::default();
+        let (delay, waits) = recording_delay();
+        let refused =
+            || async { Err::<(), _>(provider_err("HTTP 429 Too Many Requests [retry-after=1s]")) };
+        with_retry(refused, &cfg, &delay).await.unwrap_err();
+        let waits = waits.lock().unwrap().clone();
+        let all: Duration = waits.iter().sum();
+        assert!(
+            waits[..4].iter().all(|w| w.as_millis() <= 1200),
+            "{waits:?}"
+        );
+        assert!(all >= Duration::from_secs(30), "{waits:?}");
+        assert!(all <= cfg.patience() && waits.len() < 10, "{waits:?}");
+
+        let one = RetryConfig {
+            max_attempts: 1,
+            ..cfg
+        };
+        assert!(Attempts::new(&one)
+            .wait_after(&provider_err("HTTP 429 x [retry-after=1s]"), 0.0)
+            .is_none());
     }
 
     #[test]
