@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use teumi_mobile_core::ask::{answer_text, ask_title};
-use teumi_mobile_core::view::{approval_deadline_note, StatusKind};
+use teumi_mobile_core::view::{approval_deadline_note, plan_answers, StatusKind};
 use teumi_mobile_core::{PendingApprovalView, ViewModelSnapshot};
 use teumi_protocol::Decision;
 use teumi_view::errors::{explain, Failure, Fix};
@@ -15,7 +15,7 @@ use super::editor::{self, Editor};
 use super::ink::{Band, Ink, Palette};
 use super::row::{boxed, clip, clip_text, gap, row, runs_width, t, width, wrap, wrapped, Row, Run};
 use super::{waiting, words, Scene};
-use crate::chat::UiAction;
+use crate::chat::{plan_action, UiAction, PLAN_KEY};
 use crate::mascot::Sprite;
 use crate::nav::{NavStep, NavView, Screen};
 use crate::suggest;
@@ -114,18 +114,15 @@ pub fn answers(s: &ViewModelSnapshot, question: &Question) -> Vec<Answer> {
             out.sort_by_key(|answer| "ycsan".find(answer.key));
             out
         }
-        Question::Plan => vec![
-            Answer {
-                text: "Yes, start working".into(),
-                key: "y",
-                action: UiAction::DecidePlan { approve: true, note: None },
-            },
-            Answer {
-                text: "No, plan it again".into(),
-                key: "r",
-                action: UiAction::DecidePlan { approve: false, note: None },
-            },
-        ],
+        Question::Plan => plan_answers(s.approval_mode)
+            .iter()
+            .enumerate()
+            .map(|(n, (text, step))| Answer {
+                text: (*text).into(),
+                key: if n == 0 { PLAN_KEY } else { "" },
+                action: plan_action(*step),
+            })
+            .collect(),
         Question::Form(form) => form
             .choices()
             .into_iter()
@@ -862,13 +859,13 @@ pub fn foot(scene: &Scene, e: &Editor, file: bool, cols: usize) -> Row {
         // With a file on show Esc closes that first.
         let esc = if file { "closes the file" } else { "says no" };
         keys(&format!("enter says no and sends this   esc {esc}"))
-    } else if matches!(scene.question, Some((_, Question::Plan))) {
+    } else if matches!(scene.question, Some((_, Question::Plan))) && !scene.menu {
         keys("enter sends it as a change to the plan")
     } else if scene.menu {
         if suggest::for_draft(e.text()).file {
             keys("\u{2191} \u{2193} choose   tab puts it in   esc closes")
         } else {
-            keys("\u{2191} \u{2193} choose   enter takes it   esc closes")
+            keys("\u{2191} \u{2193} choose   enter runs it   tab writes it   esc closes")
         }
     } else if scene.nav.screen == Screen::Agent {
         let more =

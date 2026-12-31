@@ -26,7 +26,7 @@
 //! - `QueueChanged` replaces the queue; `ContextChanged` sets the context
 //!   gauge; `PlanProposed` opens the plan block (lines from
 //!   `teumi_view::plan_lines`), `PlanDecided` clears it. A Snapshot sets
-//!   the plan block from `LiveState.plan_pending` (no lines on attach).
+//!   the plan block from `LiveState.plan_pending`, with the newest plan of the log.
 //! - `ConfigChanged` `phase` sets the phase label, `rules` replaces the
 //!   rule list; a Snapshot sets all of them from `LiveState`.
 //!
@@ -174,10 +174,10 @@ pub fn allow_tool_label(tool: &str) -> String {
 }
 
 /// The line under a proposed plan's options: how to answer with a note.
-/// The plan keys decide only on an empty composer, so a note that begins
-/// with one of their letters starts with a space (the note is sent trimmed).
+/// The plan key decides only on an empty composer, so a note that begins
+/// with its letter starts with a space (the note is sent trimmed).
 pub const PLAN_NOTE_HINT: &str =
-    "type a note and press enter to revise (start with a space if it begins with y or r)";
+    "type a note and press enter to revise (start with a space if it begins with y)";
 
 /// `  ... N more`: the closing row of a list cut to fit (the live todo
 /// list, the terminal's plan block).
@@ -220,6 +220,45 @@ pub const PLAN_DECISION_LABELS: [(PlanDecision, &str); 2] = [
     (PlanDecision::Approve, "approve"),
     (PlanDecision::Revise, "revise"),
 ];
+
+pub const PLAN_DROPPED_NOTE: &str = "stopped planning: your next message starts work right away";
+
+/// What an answer to a proposed plan does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanStep {
+    /// Start working, in this approval mode when it is another than now.
+    Approve(Option<ApprovalModeWire>),
+    /// Plan again, with what the user types.
+    Revise,
+    /// Leave the plan phase and start nothing.
+    Stop,
+}
+
+/// The answers under a proposed plan, the first one for the usual yes. A yes
+/// says how it works from then on: the status line shows only `plans first`
+/// until the plan is decided.
+pub fn plan_answers(mode: Option<ApprovalModeWire>) -> [(&'static str, PlanStep); 4] {
+    use ApprovalModeWire::{ApproveAll, Ask, Deny};
+    let asks = |mode| {
+        (
+            "Yes, and ask before edits and commands",
+            PlanStep::Approve(mode),
+        )
+    };
+    let alone = |mode| ("Yes, and work without asking", PlanStep::Approve(mode));
+    let (first, second) = match mode.unwrap_or(Ask) {
+        ApproveAll => (alone(None), asks(Some(Ask))),
+        Ask => (asks(None), alone(Some(ApproveAll))),
+        // It could carry nothing out.
+        Deny => (asks(Some(Ask)), alone(Some(ApproveAll))),
+    };
+    [
+        first,
+        second,
+        ("No, plan it again", PlanStep::Revise),
+        ("No, stop planning", PlanStep::Stop),
+    ]
+}
 
 /// The reasoning-effort label for the status line (`effort high`): empty
 /// when unset, so the shell shows nothing for the provider default.
@@ -1408,13 +1447,24 @@ pub fn setting_note(vm: &SessionViewModel, patch: &ConfigPatch) -> Option<String
         ""
     };
     let next = ", from the next message";
-    if let Some(phase) = patch.phase {
+    // What it may do counts for that run too, once the step it is at is over.
+    let at_once = if vm.running {
+        ", from its next step"
+    } else {
+        ""
+    };
+    // Where a plan waits, its card says how it works after a yes.
+    if vm.plan_pending.is_some() {
+        return None;
+    }
+    // Out of the plan phase into a mode: the mode says more.
+    let phase = patch.phase;
+    if let Some(phase) = phase.filter(|_| patch.approval_mode.is_none()) {
         return match phase {
             Phase::Plan => Some(format!(
-                "plans first and changes nothing until you say so{when}; /build ends it"
+                "plans first and changes nothing until you say so{at_once}; /build ends it"
             )),
-            Phase::Build if vm.plan_pending.is_some() => None,
-            Phase::Build => Some(format!("starts working right away again{when}")),
+            Phase::Build => Some(format!("starts working right away again{at_once}")),
         };
     }
     if let Some(mode) = patch.approval_mode {
@@ -1423,9 +1473,9 @@ pub fn setting_note(vm: &SessionViewModel, patch: &ConfigPatch) -> Option<String
             ApprovalModeWire::ApproveAll => "works without asking",
             ApprovalModeWire::Deny => "only reads",
         };
-        let when = match vm.phase {
+        let when = match phase.unwrap_or(vm.phase) {
             Phase::Plan => ", once it is done planning",
-            Phase::Build => when,
+            Phase::Build => at_once,
         };
         return Some(format!("{does}{when}"));
     }
@@ -1941,6 +1991,30 @@ pub fn session_row(meta: &SessionMetaWire, running: bool) -> String {
 pub fn fork_origin_text(parent: Uuid, turn: u32) -> String {
     let short: String = parent.to_string().chars().take(8).collect();
     format!("{FORKED_FROM_LABEL} {short} {FORK_AT_TURN_LABEL} {turn}")
+}
+
+/// What Shift+Tab changes: work without asking, ask first, plan first, only
+/// read, and round again. While a plan waits it stays: the two ways to work
+/// after a yes take turns.
+pub fn mode_step(
+    mode: Option<ApprovalModeWire>,
+    phase: Phase,
+    plan_waits: bool,
+) -> teumi_protocol::ConfigPatch {
+    use ApprovalModeWire::{ApproveAll, Ask, Deny};
+    let mode = mode.unwrap_or(Ask);
+    let (mode, phase) = match (mode, phase) {
+        (ApproveAll, _) if plan_waits => (Some(Ask), None),
+        _ if plan_waits => (Some(ApproveAll), None),
+        (_, Phase::Plan) => (Some(Deny), Some(Phase::Build)),
+        (Ask, Phase::Build) => (None, Some(Phase::Plan)),
+        (mode, Phase::Build) => (Some(approval_mode_next(Some(mode))), None),
+    };
+    teumi_protocol::ConfigPatch {
+        approval_mode: mode,
+        phase,
+        ..Default::default()
+    }
 }
 
 /// The next approval mode in the settings cycle: yolo, ask, deny, yolo. The
@@ -4147,11 +4221,11 @@ pub(crate) fn fold_snapshot(
     vm.pending_steers.clear();
     vm.phase = live.phase.unwrap_or_default();
     vm.effort = live.effort;
-    // The Snapshot carries only the pending flag, so the plan's lines stay
-    // empty until a live `PlanProposed` arrives.
+    // The Snapshot carries only the pending flag: the plan is the newest of
+    // the log.
     vm.plan_pending = live
         .plan_pending
-        .then(|| PendingPlanView::new(&[] as &[PlanItem]));
+        .then(|| PendingPlanView::new(teumi_types::newest_plan(events)));
     vm.context = live.context;
     vm.workspace_dirty = live.workspace_dirty;
     vm.jobs = live.jobs.clone();
@@ -5693,19 +5767,77 @@ mod tests {
         );
         assert_eq!(vm.rules.len(), 1);
 
-        // A snapshot that says a plan awaits keeps the block with no lines.
+        // A snapshot that says a plan awaits shows the newest of the log.
         let live = LiveState {
             plan_pending: true,
             ..LiveState::default()
         };
-        fold_snapshot(&mut vm, &mut fold, session, 4, &[], &live);
+        let step = |text: &str| SessionEvent::Plan {
+            items: vec![PlanItem {
+                text: text.into(),
+                done_criteria: "tests pass".into(),
+                status: "pending".into(),
+            }],
+        };
+        let log = [step("The old way"), step("The new way")];
+        fold_snapshot(&mut vm, &mut fold, session, 4, &log, &live);
         let plan = vm.plan_pending.clone().expect("pending plan on attach");
-        assert!(plan.lines.is_empty(), "attach carries no items");
+        let lines = format!("{:?}", plan.lines);
+        assert!(lines.contains("The new way"), "{lines}");
+        assert!(!lines.contains("The old way"), "{lines}");
         assert_eq!(plan.options[0].label, "approve");
         assert_eq!(plan.options[1].label, "revise");
         // Absent context and phase reset to the defaults.
         assert_eq!(vm.phase, Phase::Build);
         assert!(vm.context.is_none());
+    }
+
+    #[test]
+    fn the_answers_to_a_plan_say_how_it_works_then() {
+        use ApprovalModeWire::*;
+        let approves = |mode| {
+            let answers = plan_answers(mode);
+            [answers[0], answers[1]].map(|(text, step)| (text.contains("without asking"), step))
+        };
+        let (alone, asks) = (true, false);
+        assert_eq!(
+            approves(Some(ApproveAll)),
+            [
+                (alone, PlanStep::Approve(None)),
+                (asks, PlanStep::Approve(Some(Ask)))
+            ]
+        );
+        assert_eq!(
+            approves(Some(Ask)),
+            [
+                (asks, PlanStep::Approve(None)),
+                (alone, PlanStep::Approve(Some(ApproveAll)))
+            ]
+        );
+        // `deny` could carry nothing out.
+        assert_eq!(
+            approves(Some(Deny))[0],
+            (asks, PlanStep::Approve(Some(Ask)))
+        );
+    }
+
+    #[test]
+    fn shift_tab_reaches_every_way_to_work() {
+        use ApprovalModeWire::*;
+        let step = |mode, phase, waits| {
+            let patch = mode_step(Some(mode), phase, waits);
+            (patch.approval_mode, patch.phase)
+        };
+        assert_eq!(step(ApproveAll, Phase::Build, false), (Some(Ask), None));
+        assert_eq!(step(Ask, Phase::Build, false), (None, Some(Phase::Plan)));
+        assert_eq!(
+            step(Ask, Phase::Plan, false),
+            (Some(Deny), Some(Phase::Build))
+        );
+        assert_eq!(step(Deny, Phase::Build, false), (Some(ApproveAll), None));
+        // A plan that waits is not lost to it.
+        assert_eq!(step(Ask, Phase::Plan, true), (Some(ApproveAll), None));
+        assert_eq!(step(ApproveAll, Phase::Plan, true), (Some(Ask), None));
     }
 
     #[test]

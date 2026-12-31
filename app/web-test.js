@@ -1032,6 +1032,42 @@ async function testApprovalTap(browser, base) {
   }
 }
 
+// The plan card (chat.rs PlanBlock::picked): each answer does what it says.
+async function testPlanCard(browser, base) {
+  const plan = { type: 'plan_proposed', items: [
+    { text: 'Add the endpoint', done_criteria: 'curl returns 200', status: 'pending' },
+    { text: 'Move the matcher', done_criteria: 'tests pass', status: 'pending' }] };
+  const answers = ['Yes, and ask before edits and commands', 'Yes, and work without asking', 'No, plan it again', 'No, stop planning'];
+  // What each tap sends, by the two frame types a card can send.
+  const sent = [
+    [['decide_plan', { decision: 'approve' }]],
+    [['set_config', { approval_mode: 'approve_all' }], ['decide_plan', { decision: 'approve' }]],
+    [],
+    [['set_config', { phase: 'build' }]],
+  ];
+  for (const [i, answer] of answers.entries()) {
+    const ws = await startWsServer({ quiet: true, live: { phase: 'plan', approval_mode: 'ask' }, after: [plan] });
+    try {
+      const { page, errors } = await openIdle(browser, base, ws);
+      await page.waitForFunction((all) => all.every((label) => document.body.innerText.includes(label)), answers, { timeout: TIMEOUT });
+      await page.waitForTimeout(500); // past the 300 ms in which a fresh card takes no answer
+      const mark = ws.frames.length;
+      await tapLabel(page, answer);
+      const last = sent[i][sent[i].length - 1];
+      if (last) await waitFrame(ws, last[0]);
+      else await page.waitForFunction(() => document.body.innerText.includes('say what to change'), null, { timeout: TIMEOUT });
+      const got = ws.frames.slice(mark).filter((f) => f.type === 'set_config' || f.type === 'decide_plan');
+      const right = got.length === sent[i].length && got.every((f, n) => f.type === sent[i][n][0]
+        && Object.entries(sent[i][n][1]).every(([key, value]) => (f[key] ?? (f.patch || {})[key]) === value));
+      if (!right) throw new Error(`"${answer}" sent ${JSON.stringify(got)}`);
+      if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+      await page.close();
+    } finally {
+      ws.close();
+    }
+  }
+}
+
 // Approval type-ahead guard (chat.rs, the same window as the keys): a tap on
 // a fresh prompt decides nothing; a tap after the 300 ms window approves. An
 // init script records the page's clock when the prompt text first shows.
@@ -2358,6 +2394,7 @@ if (require.main === module) (async () => {
     ['(c) stop control sends interrupt', () => testStopTap(browser, base)],
     ['(d) Esc on web sends interrupt', () => testEscapeInterrupts(browser, base)],
     ['(e) approval buttons send approve', () => testApprovalTap(browser, base)],
+    ['(e3) each answer of the plan card does what it says', () => testPlanCard(browser, base)],
     ['(e2) approval buttons ignore a tap in the first 300 ms of a prompt, then approve', () => testApprovalGuard(browser, base)],
     ['(f) theme primary colour applied on web', () => testThemeColour(browser, base)],
     ['(g) share link (no session in URL): submit is for the adopted session', () => testShareLinkSubmit(browser, base)],

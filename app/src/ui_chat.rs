@@ -57,7 +57,7 @@ const BANNER_DISCONNECTED_H: f32 = 56.0;
 const TOOL_PANEL_H: f32 = 240.0;
 const POPOVER_ROW_H: f32 = 60.0;
 const APPROVAL_H: f32 = 180.0;
-const PLAN_BASE_H: f32 = 120.0;
+const PLAN_BASE_H: f32 = 276.0;
 const MIN_TRANSCRIPT_H: f32 = 120.0;
 /// What stays on the page beside a form: the bar, the least of the transcript,
 /// the strip and the message box.
@@ -879,8 +879,8 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
     ))
 }
 
-/// The plan sheet: the proposed plan's lines, then the two answers (approve,
-/// revise) with the core's labels. The same guard and clear as the keys.
+/// The plan sheet: the proposed plan's lines, then the answers with the
+/// core's labels, one under the other. The same guard and clear as the keys.
 fn plan_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let option = move |i: usize| {
         let actions = actions.clone();
@@ -897,12 +897,13 @@ fn plan_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
                 if chat::prompt_guard_open(Instant::now()) {
                     return;
                 }
-                let action = chat::plan_answer(i == 0);
+                let picked = model.with(|m| m.plan.as_ref().and_then(|p| p.picked(i)));
+                let Some(action) = picked else { return };
                 chat::arm_plan_clear(&action);
                 let _ = actions.send(action);
             },
         )
-        .flex_1()
+        .w_full()
     };
     ui::card_list(
         view().flex_col().gap(px(8.0)).p(px(ui::GUTTER)).child(
@@ -919,7 +920,10 @@ fn plan_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl 
             .flex_col()
             .gap(px(8.0))
             .w_full()
-            .child(view().flex_row().gap(px(8.0)).w_full().child(option(0)).child(option(1)))
+            .child(option(0))
+            .child(option(1))
+            .child(option(2))
+            .child(option(3))
             // How to answer with a note: the shared words, as on the terminal.
             .child(
                 text(move || {

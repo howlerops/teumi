@@ -50,6 +50,7 @@ pub mod output_styles;
 pub mod parallel;
 pub mod pause;
 pub mod permissions;
+mod plan_looks;
 pub mod remembered;
 pub mod review;
 pub mod rewind;
@@ -615,6 +616,16 @@ pub trait SessionStore: Send + Sync {
         let _ = (id, pick);
         Ok(())
     }
+    /// Whether the session only plans. Default: nothing saved.
+    fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
+        let _ = id;
+        Default::default()
+    }
+    /// Save it, in place of what was there. Default: not kept.
+    fn save_plan_state(&self, id: SessionId, plan_state: teumi_types::PlanState) -> Result<()> {
+        let _ = (id, plan_state);
+        Ok(())
+    }
     /// The messages that wait in a session, oldest first: queued ones, and
     /// ones sent into a turn that has not taken them yet. Default: none.
     fn saved_waiting(&self, id: SessionId) -> Vec<String> {
@@ -978,8 +989,8 @@ impl ApprovalHold {
 
 /// What the owner of an engine changes in a session whose run may be going on:
 /// the run and its sub-agents see it from their next step on. What was not
-/// changed is as the config says. `teumi acp` gives each session its own; for
-/// every other engine nothing is ever set here.
+/// changed is as the config says. `teumi acp` and the server give each session
+/// its own; for every other engine nothing is ever set here.
 #[derive(Clone, Debug, Default)]
 pub struct LiveSettings(Arc<std::sync::Mutex<Changed>>);
 

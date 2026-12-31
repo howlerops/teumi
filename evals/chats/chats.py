@@ -7,6 +7,7 @@
     python3 evals/chats/chats.py run --small --max-usd 25     a first pass: twelve chats with each
     python3 evals/chats/chats.py run --max-usd 90             all chats with each
     python3 evals/chats/chats.py together --small --at-once 4 --max-usd 15     those chats of Teumi again, four at the same time
+    python3 evals/chats/chats.py run --only modes --agents teumi --rounds 2 --max-usd 8 --name modes     plan mode
     python3 evals/chats/chats.py report      the results so far, and summary.md to pass on
     python3 evals/chats/chats.py read teumi rule-config       one conversation as text
     python3 evals/chats/chats.py again omp rule-config        do that run again at the next `run`
@@ -85,9 +86,7 @@ def tools():
 
 def picked(opts, quiet=False):
     """The chats of this run, in order. Those this computer can't run are left out for everybody."""
-    chats = [c for c in load(opts.sealed) if not (opts.small and not c.small and not opts.only)]
-    if not opts.only:
-        chats = [c for c in chats if not c.apart]
+    chats = [c for c in load(opts.sealed) if opts.only or not (opts.small and not c.small or c.kind in kit.APART)]
     if opts.only:
         starts = [s.strip() for s in opts.only.split(",") if s.strip()]
         for s in starts:
@@ -499,7 +498,7 @@ def main():
             for k, title in kit.KINDS.items():
                 mine = [c for c in load(opts.sealed) if c.kind == k]
                 if mine:
-                    say("\n%s (--only %s)" % (title, k))
+                    say("\n%s (--only %s%s)" % (title, k, ", never without it" if k in kit.APART else ""))
                 for c in mine:
                     say("  %s%-21s %-10s %2d messages  %s" % ("*" if c.small else " ", c.id, "+".join(c.needs), len(c.messages), "sealed" if c.sealed else c.why))
             say("\n* in the first pass (--small)")

@@ -156,7 +156,8 @@ Precedence: any matching `deny`, else any matching `ask`, else any matching
 `allow`, else no verdict (the approval mode decides as usual).
 
 The order of the whole gate is: `--deny` list, then plan phase (gated tools are
-refused), then `[permissions]`, then the `--allow` list and the approval mode.
+refused, but for the web, agents that can only read, and shell commands of which
+every part is known to only read), then `[permissions]`, then the `--allow` list and the approval mode.
 
 ### Approval mode
 

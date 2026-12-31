@@ -23,7 +23,7 @@ class Agent:
     """One running agent and one conversation with it."""
 
     def __init__(self, kind, cmd, cwd, env, log, errors):
-        self.kind, self.cwd, self.session = kind, cwd, None
+        self.kind, self.cwd, self.session, self.usual = kind, cwd, None, None
         self.can = {}
         self.log, self.errors = open(log, "a", buffering=1), open(errors, "ab")
         self.p = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.errors, start_new_session=True)
@@ -120,7 +120,8 @@ class Agent:
             self.ask("session/load", {"sessionId": session, "cwd": self.cwd, "mcpServers": []})
             self.session = session
         else:
-            self.session = self.ask("session/new", {"cwd": self.cwd, "mcpServers": []})["sessionId"]
+            new = self.ask("session/new", {"cwd": self.cwd, "mcpServers": []})
+            self.session, self.usual = new["sessionId"], (new.get("modes") or {}).get("currentModeId")
         self.turn = None
 
     def waits(self, begins, why):
@@ -195,6 +196,10 @@ class Agent:
     def word(self, text):
         """Say something while it works, as when you type during an answer. Gives the number to wait for."""
         return self.send(STEER[self.kind], {"sessionId": self.session, "prompt": [{"type": "text", "text": text}]})
+
+    def mode(self, name):
+        """Plan only, or work as at the start."""
+        self.ask("session/set_mode", {"sessionId": self.session, "modeId": "plan" if name == "plan" else self.usual})
 
     def close(self):
         try:

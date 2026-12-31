@@ -176,6 +176,26 @@ fn it_asks_as_a_real_model_and_goes_on_after_a_restart() {
     assert!(format!("{:?}", client.others).contains("second is done"));
 }
 
+/// The plan mode is still on when the client loads the session again.
+#[test]
+fn it_goes_on_planning_after_a_restart() {
+    let script = Scripted::new(&json!({"runs": [
+        {"prompt": "one", "turns": [{"text": "first is done"}]},
+    ]}));
+    let mut client = script.client(&["--provider", "mock"]);
+    client.prompt("one", &[]);
+    let session = client.session.clone();
+    let load = json!({"sessionId": session, "cwd": script.0.path(""), "mcpServers": []});
+    for mode in ["plan", "default"] {
+        let set = json!({"sessionId": session, "modeId": mode});
+        client.request("session/set_mode", set);
+        drop(client);
+        client = script.client(&["--provider", "mock"]);
+        let loaded = client.request("session/load", load.clone());
+        assert_eq!(loaded["result"]["modes"]["currentModeId"], json!(mode));
+    }
+}
+
 /// Errors before a word are tried again by the same code as a real provider's,
 /// and a long conversation is summed up.
 #[test]
