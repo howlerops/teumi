@@ -43,12 +43,25 @@ pub const MAX_BYTES: usize = 10 * 1024;
 /// background slots full) does a timeout kill the command.
 pub struct BashTool;
 
+/// What the model is told of the shell. A Mac's own tools refuse options that
+/// it takes for granted, and nothing else in the prompt names the system.
+fn described(os: &str, text: &str) -> String {
+    match os {
+        "macos" => format!(
+            "{text} This is macOS: its tools are BSD's, without GNU options (`cat -et`, not \
+             `cat -A`)."
+        ),
+        _ => text.to_string(),
+    }
+}
+
 #[async_trait]
 impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description:
+            description: described(
+                std::env::consts::OS,
                 "Run a shell command (`sh -c`) in the working dir. Returns stdout+stderr and \
                  the exit code, capped at 10KB (48KB, never trimmed, when it only prints \
                  files). Output of common commands is trimmed to what matters, with a pointer \
@@ -66,8 +79,8 @@ impl Tool for BashTool {
                  code; a long suite there once at most, first, in the background. No \
                  tail or head behind tests: they hide progress and exit code, and output \
                  is trimmed anyway. After a failing test list, read every implicated file in \
-                 one turn and fix them all before testing again."
-                    .into(),
+                 one turn and fix them all before testing again.",
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1229,6 +1242,13 @@ mod tests {
             session_id: None,
         };
         BashTool.execute(args, &ctx).await.expect("execute")
+    }
+
+    #[test]
+    fn a_mac_is_named_and_nothing_else_is() {
+        assert_eq!(described("linux", "Run."), "Run.");
+        let mac = described("macos", "Run.");
+        assert!(mac.starts_with("Run. This is macOS") && mac.contains("not `cat -A`"));
     }
 
     #[tokio::test]
