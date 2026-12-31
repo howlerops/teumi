@@ -1116,7 +1116,8 @@ fn jobs(scene: &Scene, cols: usize, palette: &Palette) -> Page {
         let from = page.list.len();
         let text = teumi_view::terminal_text(&task.text).into_owned();
         let step = UiAction::Nav(task.tap_step(n));
-        page.list.push(entry(on, t(text), cols.saturating_sub(6), Vec::new(), cols).hit(step));
+        page.list
+            .push(entry(on, t(text), cols.min(96).saturating_sub(6), Vec::new(), cols).hit(step));
         if !task.summary.is_empty() {
             let summary = teumi_view::terminal_text(&task.summary).into_owned();
             page.list.push(row([t(clip_text(&summary, cols.saturating_sub(8))).muted()]).pad(6));
