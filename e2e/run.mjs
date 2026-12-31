@@ -780,7 +780,7 @@ await scenario('W1', 'steer and queue from the browser while an approval waits',
     'steered text not shown as a task echo, or the queue chip stayed');
 });
 
-await scenario('W2', 'plan phase: /plan refuses gated tools in the engine, /build returns to build', async (s) => {
+await scenario('W2', 'plan phase: /plan refuses what writes in the engine, /build returns to build', async (s) => {
   const { lx, sid, vw } = await sharedSession('w2', 'e2e w2');
   lx.setAuto(true); // none expected in plan phase; auto keeps the run moving if one comes
   const from = lx.frames.length;
@@ -792,7 +792,10 @@ await scenario('W2', 'plan phase: /plan refuses gated tools in the engine, /buil
   await typeAndSend(vw, 'e2e plan task');
   await soft(s, lx.turnDone(sid, 90000, mark), 'plan run did not finish');
   s.check(lx.saw('plan phase: read-only', mark), 'no "plan phase: read-only" refusal in the server frames');
-  s.check(!lx.frames.slice(mark).some((f) => f.type === 'approval_requested'), 'a gated tool asked for approval in plan phase');
+  // A command that only looks goes the way of any command: in the ask mode it asks. What writes never gets that far.
+  const asked = lx.frames.slice(mark).filter((f) => f.type === 'approval_requested').map((f) => f.call);
+  s.check(asked.every((call) => call && call.name === 'bash' && /^echo '[^'>]*'$/.test(call.arguments.command)),
+    `something that writes asked for approval in plan phase: ${JSON.stringify(asked)}`);
   await vw.page.keyboard.press('Control+t').catch(() => {}); // tool detail panel, for the evidence
   await sleep(500);
   await vw.page.keyboard.press('Control+t').catch(() => {});
