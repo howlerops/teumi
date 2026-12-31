@@ -71,9 +71,10 @@ const CHAT_STATES = [
   { name: '14-chat-approval', server: { after: [{ type: 'approval_requested', request_id: 'req-1', call: { id: 'c1', name: 'edit', arguments: { path: 'src/router.rs' } } }] }, wait: 'allow once' },
   { name: '15-chat-plan', server: { quiet: true, after: [{ type: 'plan_proposed', items: [
     { text: 'Add the endpoint', done_criteria: 'curl returns 200', status: 'pending' },
-    { text: 'Move the matcher', done_criteria: 'tests pass', status: 'pending' }] }] }, wait: 'revise' },
+    { text: 'Move the matcher', done_criteria: 'tests pass', status: 'pending' }] }] }, wait: 'No, stop planning' },
   { name: '16-chat-queued', server: { quiet: true, after: [{ type: 'queue_changed', queued: ['run the migration after the tests', 'draft the release note'] }] }, wait: '[2] draft' },
-  { name: '17-chat-suggestions', server: { quiet: true }, wait: 'a token-efficient Rust coding agent', keys: '/co', wait2: '/compact - compact this session' },
+  { name: '17-chat-suggestions', server: { quiet: true }, wait: 'a token-efficient Rust coding agent', keys: '/co', wait2: '/compact [focus] - make room' },
+  { name: '20-chat-menu', server: { quiet: true }, wait: 'a token-efficient Rust coding agent', keys: '/', wait2: '/help' },
   { name: '18-chat-error', server: { quiet: true, after: [{ type: 'error', message: 'the provider refused the request (429)' }] }, wait: 'refused the request' },
   // A dropped link: the driver keeps retrying, so the banner reads reconnecting with retry now.
   { name: '19-chat-reconnecting', server: { quiet: true }, url: 'ws://127.0.0.1:39998/', wait: 'retry now' },
