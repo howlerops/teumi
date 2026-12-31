@@ -34,7 +34,10 @@ pub enum Say {
 pub use Say::*;
 
 pub struct Rig {
-    pub dir: tempfile::TempDir,
+    /// The home of the user and the projects.
+    pub dir: Arc<tempfile::TempDir>,
+    /// The folder of the one it works in.
+    project: String,
     pub models: String,
     pub turns: Arc<Mutex<VecDeque<Value>>>,
     pub asked: Arc<Mutex<Vec<Value>>>,
@@ -91,11 +94,19 @@ impl Rig {
     /// The model takes these turns, then says "done" for good.
     pub fn new(turns: &[Value]) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        for folder in ["home/.config/teumi", "project/.git"] {
-            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
-        }
+        std::fs::create_dir_all(dir.path().join("home/.config/teumi")).unwrap();
         let config = "[pair]\nenabled = false\n";
         std::fs::write(dir.path().join("home/.config/teumi/config.toml"), config).unwrap();
+        Self::within(Arc::new(dir), "project", turns)
+    }
+
+    /// One more window of the same user, with a model of its own.
+    pub fn beside(&self, project: &str) -> Self {
+        Self::within(Arc::clone(&self.dir), project, &[])
+    }
+
+    fn within(dir: Arc<tempfile::TempDir>, project: &str, turns: &[Value]) -> Self {
+        std::fs::create_dir_all(dir.path().join(project).join(".git")).unwrap();
         let turns = Arc::new(Mutex::new(turns.iter().cloned().collect::<VecDeque<_>>()));
         let asked: Arc<Mutex<Vec<Value>>> = Arc::default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -151,6 +162,7 @@ impl Rig {
         });
         Self {
             dir,
+            project: project.into(),
             models,
             turns,
             asked,
@@ -160,7 +172,7 @@ impl Rig {
     pub fn path(&self, name: &str) -> PathBuf {
         // As the program resolves it.
         let root = self.dir.path().canonicalize().unwrap();
-        root.join("project").join(name)
+        root.join(&self.project).join(name)
     }
 
     pub fn put(&self, name: &str, text: &str) {

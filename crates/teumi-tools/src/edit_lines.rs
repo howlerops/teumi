@@ -152,6 +152,7 @@ impl Tool for EditLinesTool {
             }
         }
 
+        let _turn = crate::common::turn_to_change(&path).await;
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(content) => content,
             Err(e) => {

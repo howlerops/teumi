@@ -4,6 +4,8 @@
 use crate::reduce::reduce_output;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use teumi_core::instances::FileLock;
 use teumi_core::{Error, ToolCtx, ToolOutcome};
 
 /// Directories never descended into by `glob`/`grep` (on top of `.gitignore`
@@ -320,6 +322,23 @@ pub(crate) fn internal_tool_error(tool: &str, message: impl std::fmt::Display) -
         tool: tool.to_string(),
         message: message.to_string(),
     }
+}
+
+/// Waits until no other tool, of this window or another, is between reading a
+/// file in this folder and writing it back: the later one would undo what the
+/// first one did. Hold it from the read to the write, and across no question
+/// to the user. Whoever holds it is done in milliseconds; after two seconds the
+/// change goes on without it.
+pub(crate) async fn turn_to_change(path: &Path) -> Option<FileLock> {
+    let folder = path.parent()?;
+    for _ in 0..400 {
+        match FileLock::try_take_folder(folder) {
+            Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Ok(turn) => return turn,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Write-then-rename: rename(2) within a directory is atomic, so a crash

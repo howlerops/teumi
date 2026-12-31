@@ -34,6 +34,7 @@ const MAX_DIFF_FILES: usize = 30;
 const MAX_FILES: usize = 2000;
 
 /// A compiled search: a regex, or a literal escaped into one.
+#[derive(Clone)]
 pub struct Matcher {
     re: Regex,
     literal: bool,
@@ -565,7 +566,8 @@ impl Tool for ReplaceTool {
             }
         }
 
-        let planned = plan_watched(&root, &ctx.working_dir, glob, replacement, matcher).await;
+        let planned =
+            plan_watched(&root, &ctx.working_dir, glob, replacement, matcher.clone()).await;
         let (plan, gaps) = match planned {
             Ok(planned) => planned,
             Err(NoPlan::Refused(message) | NoPlan::Incomplete(message)) => {
@@ -630,19 +632,31 @@ impl Tool for ReplaceTool {
             // exact-match edit of text the model named; count them as read.
             // Not one that somebody else changed since: the model does not
             // know of that yet.
+            let _turn = crate::common::turn_to_change(&file.path).await;
             let known = gate.filter(|gate| !gate.stale_in(ctx.session_id, &file.path));
-            if let Err(e) =
-                crate::common::write_atomic(&file.path, file.edit.new_text.as_bytes()).await
-            {
+            // The search may have read it a while ago.
+            let now = tokio::fs::read_to_string(&file.path).await;
+            let now = now.map(|now| replace_text(&now, &matcher, replacement));
+            let new_text = match now {
+                Ok(Some(edit)) => edit.new_text,
+                Ok(None) => {
+                    failures.push(format!("{}: it was changed meanwhile", file.rel));
+                    continue;
+                }
+                Err(e) => {
+                    failures.push(format!("{}: {e}", file.rel));
+                    continue;
+                }
+            };
+            if let Err(e) = crate::common::write_atomic(&file.path, new_text.as_bytes()).await {
                 failures.push(format!("{}: {e}", file.rel));
                 continue;
             }
             if let Some(gate) = known {
-                let content = file.edit.new_text.as_bytes();
-                gate.saw_in(ctx.session_id, &file.path, content);
+                gate.saw_in(ctx.session_id, &file.path, new_text.as_bytes());
             }
             if matches!(ctx.sandbox, teumi_core::SandboxPolicy::Off) {
-                crate::lsp::did_write(&file.path, &file.edit.new_text, &ctx.working_dir);
+                crate::lsp::did_write(&file.path, &new_text, &ctx.working_dir);
             }
         }
         let mut report = render_report(&plan, true, &scope) + &gaps;
