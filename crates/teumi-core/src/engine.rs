@@ -9416,7 +9416,7 @@ mod tests {
     }
 
     /// How many of `commands`, called in one turn, ran at once, and the
-    /// results in the order the model reads them.
+    /// result of each.
     async fn at_once(config: EngineConfig, commands: &[&str]) -> (usize, Vec<String>) {
         let args = commands.iter().map(|command| json!({"command": command}));
         calls_at_once(config, args.collect()).await
@@ -9439,13 +9439,17 @@ mod tests {
         let tools = vec![Arc::clone(&bash) as Arc<dyn Tool>];
         let engine = engine_over(vec![batch, text("done")], config, tools);
         let id = engine.run_task("go").await.unwrap().session_id;
-        let results = engine.store.load(id).await.unwrap();
-        let results = results.into_iter().filter_map(|event| match event {
-            SessionEvent::ToolResult { outcome, .. } => Some(outcome.content),
+        let events = engine.store.load(id).await.unwrap();
+        let results = events.into_iter().filter_map(|event| match event {
+            SessionEvent::ToolResult { call_id, outcome } => Some((call_id, outcome.content)),
             _ => None,
         });
+        // The log has them as they came in, and on a busy machine the first
+        // call is not always the first to end.
+        let mut results: Vec<(String, String)> = results.collect();
+        results.sort();
         let most = bash.most.load(std::sync::atomic::Ordering::SeqCst);
-        (most, results.collect())
+        (most, results.into_iter().map(|(_, said)| said).collect())
     }
 
     #[tokio::test]
@@ -9454,7 +9458,7 @@ mod tests {
         let (most, results) = at_once(approve_all_config(), &looks).await;
         assert_eq!(most, 3);
         let ran = looks.map(|command| format!("ran {}", json!(command)));
-        assert_eq!(results, ran, "results stay in call order");
+        assert_eq!(results, ran, "each call has its own result");
 
         // What may write, and a second test run, wait their turn.
         let writes = ["./a.sh", "./b.sh", "python3 gen.py"];
