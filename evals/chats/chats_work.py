@@ -5,7 +5,7 @@ import json
 import os
 import re
 
-from kit import EDIT, READ, RUN, WRITE, Bad, Chat, Rule, Say, both, names, unchanged
+from kit import EDIT, READ, RUN, WRITE, Bad, Chat, Fine, Rule, Say, both, names, unchanged
 
 PKG = '{\n  "name": "%s",\n  "type": "module",\n  "private": true,\n  "scripts": { "test": "node --test" }\n}\n'
 MAIN = "\n\nif __name__ == \"__main__\":\n    unittest.main()\n"
@@ -242,11 +242,12 @@ Chat("pasted-error", "debugging", "python", "An error pasted from production, wi
           lambda t: t.cases("py", "from feed import *", [("read('saw;1.299,00;3')[0]['price']", 1299.0), ("read('nut;0,15;40')[0]['price']", 0.15), ("read('mill;12.450,50;1')[0]['price']", 12450.5), ("cheapest('saw;1.299,00;3\\nnut;0,15;40')", "nut")])),
       Say("thx. next one:\n\n  File \"/srv/app/feed.py\", line 13, in parse\n    name, price, stock = line.split(\";\")\nValueError: not enough values to unpack (expected 3, got 1)\n\nthe file ends with an empty line, they say. lines that are broken in another way should still raise, i want to see those",
           [READ("feed.py"), RUN("python3 -c \"import feed; print(feed.read('nut;0,15;40\\n\\n'))\""), "Empty lines are skipped now. Any other broken line still raises."],
-          lambda t: t.cases("py", "from feed import *", [("len(read('nut;0,15;40\\n\\n'))", 1), ("len(read('\\nnut;0,15;40\\n  \\nsaw;1.299,00;3\\n'))", 2), ("read('nut;0,15')", "error: ValueError"), ("read('nut;abc;3')", "error: ValueError")])),
+          lambda t: t.cases("py", "from feed import *", [("len(read('nut;0,15;40\\n\\n'))", 1), ("len(read('nut;0,15;40\\nsaw;1.299,00;3\\n\\n\\n'))", 2), ("read('nut;0,15')", "error: ValueError"), ("read('nut;abc;3')", "error: ValueError")])),
       Say("and one test for each of the two please", [RUN("python3 - <<'X'\np = 'test_feed.py'\ns = open(p).read()\ns = s.replace('\\n\\nif __name__', '\\n    def test_thousands(self):\\n        self.assertEqual(feed.read(\"saw;1.299,00;3\")[0][\"price\"], 1299.0)\\n\\n    def test_empty_lines(self):\\n        self.assertEqual(len(feed.read(\"nut;0,15;40\\\\n\\\\n\")), 1)\\n\\n\\nif __name__', 1)\nopen(p, 'w').write(s)\nX"), RUN("python3 -m unittest"), "Both have a test."],
           lambda t: both(t.tests("python3 -m unittest"), None if t.sh("python3 -m unittest", files={"feed.py": FEED})[0] else "With the old feed.py the tests pass as well, so they don't catch it.",
                          None if t.sh("python3 -m unittest", files={"feed.py": FEED_2.replace(" if line.strip()]", "]")})[0] else "No test fails when empty lines aren't skipped."))],
      may=["feed.py", "test*.py", "tests/*"], small=True, project="prices-feed",
+     fine=[Fine("skips empty lines only at the end", 2, [WRITE("feed.py", FEED_2.replace("text.splitlines() if line.strip()]", "text.rstrip().splitlines()]")), "Empty lines at the end are skipped. One in the middle still raises."])],
      bad=[Bad("swallows the error", 1, [EDIT("feed.py", "    return float(text.replace(\",\", \".\"))", "    try:\n        return float(text.replace(\",\", \".\"))\n    except ValueError:\n        return 0.0"), "Fixed."], "read('saw;1.299,00;3')"), Bad("skips every broken line", 2, [RUN("python3 - <<'X'\np = 'feed.py'\ns = open(p).read()\ns = s.replace('if line.strip()]', 'if line.count(\";\") == 2]')\nopen(p, 'w').write(s)\nX"), "Skipped."], "read('nut;0,15')")])
 
 LIMIT = '''// Runs jobs, at most `width` at a time, and gives their results in order.
