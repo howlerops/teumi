@@ -8,7 +8,7 @@ This page is the one account of how Teumi is measured, every scored run so far, 
 2. **[Short tasks](#short-tasks-dec-18-to-22-2026)** (Dec 18 to 22, 2026): 42 small tasks of our own, used to pick the defaults of pair
    mode, trimming and the closing checks. The runner is [`evals/cross-harness/`](cross-harness/).
 3. **[Tool performance](#tool-performance)** (measured Dec 18 to 22, 2026): the time the harness itself adds to each tool call.
-4. **[Everyday chats](#everyday-chats-built-dec-31-2026)** (built Dec 31, 2026, not run with a real model yet): 42 chats of several short
+4. **[Everyday chats](#everyday-chats-built-dec-31-2026)** (Dec 31, 2026): 42 chats of several short
    messages, against omp. The kit is [`evals/chats/`](chats/README.md), and its README is the manual.
 5. **[Naming the choices a request leaves open](#naming-the-choices-a-request-leaves-open-dec-30-2026)** (Dec 30, 2026): one prompt line,
    tested alone and dropped.
@@ -210,7 +210,31 @@ which #136, #141 and #142 fixed.
 
 ## Everyday chats (built Dec 31, 2026)
 
-**No result with a real model yet.** The kit is tried end to end with a stand-in model only; the first real run comes next.
+**Where it stands:** on right answers Teumi and omp are level, and Teumi takes longer. Dec 31, 2026, build d2cbb07 of main next to omp 19.8.2 on the
+same Mac, each chat once:
+
+| | Right at once | After corrections | Not right | Corrections | Minutes | List price | Steps (failed) |
+|---|---|---|---|---|---|---|---|
+| Teumi | 48 of 50 | 1 | 1 | 5 | 31.1 | $6.07 to $6.44 | 467 (20) |
+| omp | 48 of 50 | 0 | 2 | 6 | 26.5 | $6.39 | 388 (9) |
+
+Steps are for the 42 open chats. The eight kept-apart ones were all right at once with both. A gap this small says nothing about which one is better.
+
+**What it found, and what became of it:**
+
+- **Two wrong checks (corrected).** `rule-no-packages` took the text `"nightly import"` for an import, for both programs. `rule-short-answers` had a limit of
+  90 words that nobody states. Without them it is 50 for Teumi and 49 for omp.
+- **A lost edit (fixed).** Twelve chats of Teumi again, four at once: 11 right at once against 12 one at a time, 8.0 minutes against 7.7, $1.62 against $1.59,
+  nothing mixed up. In the twelfth Teumi had seen a file in a shell only, the person changed it, a small `edit` made the whole file count as read, and
+  writing it whole took the person's change out. That has nothing to do with four at once. omp lost the same edit when it ran alone.
+- **Writes refused for files the model had seen (fixed).** `head -40 src/*.js` showed a file whole and still didn't count as reading it, so the write was refused
+  and a read came first: two steps for nothing. What was printed decides now, not how the command is written. We know this cause from one chat; the
+  other failed steps are not looked into yet.
+- **Two minutes on a hung test (left alone).** `sometimes-fails` took 179 s against 48 s and is almost half of the gap in minutes: new tests ran against the old
+  code, hung without using the CPU, and came back at the normal limit of 120 s. Giving a silent command back sooner would also hit commands that wait
+  for the network, so that is a choice and not a fix.
+- **Small steps in a rename (left alone).** 15 steps against 6 in `rename-twice`: one `replace` for each spelling, where omp ran one `perl` line for all. The
+  result was right with both. One chat is too little to change a tool for.
 
 **Why it is there.** Every measure above sends one request and looks at the end. Daily use is several short messages: a correction, a rule that has to
 hold, a question that must change nothing, a stop, a file the user edits in between. Nothing had ever scored a planned second message.

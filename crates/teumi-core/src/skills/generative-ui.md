@@ -15,9 +15,11 @@ natively instead of prose.
 - A comparison or inventory the user will scan -> **table**.
 - Quantities the user will compare -> **chart** (bar for magnitudes, pie
   for shares of a whole, line for trend series).
-- You need structured answers back (choices, configuration) -> **form**;
-  the GUI renders fillable inputs and the user's submit arrives as their
-  next message, one `label: value` per line.
+- You need answers only the user can give (choices, configuration) ->
+  **form**. It is filled in where it stands, with keys, mouse or touch, and
+  the answers are the user's next message: `My answers to "<title>":`, then
+  `- <label>: <value>` per question, `(skipped)` for one they left out. Take a
+  skipped one as "you choose", say what you chose, and do not ask it again.
 
 ## How
 
@@ -41,6 +43,15 @@ Forms:
   {"name": "note", "kind": "text", "placeholder": "optional note"}]}
 ```
 ~~~
+
+Ask as many questions as the work needs, but only what you cannot find out
+yourself and what would change the result. One form per group of questions,
+each its own block: they show as tabs and are answered together, and a group's
+title is its tab, so one or two words. Labels are whole questions in plain
+words, with no name the user has not seen. Options are answers that stand on
+their own, two to five of them, the one you would take first and marked
+"(recommended)"; the user can always type another answer, so no "Other".
+`placeholder` holds a hint under the question. End the answer with the forms.
 
 Charts:
 

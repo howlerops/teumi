@@ -105,8 +105,10 @@ fn fix_cycle_batching_guidance_lives_in_tool_descriptions() {
 /// runs the real binary in an empty directory against a local endpoint and
 /// measures what it sends first, so nothing can be left out of the count.
 /// The ceiling sits just above the size of 2026-12-22; raise it only for
-/// text that earns its cost on every request.
-const FIRST_REQUEST_BUDGET: u64 = 4_800;
+/// text that earns its cost on every request. Raised from 4,800 on 2026-12-31
+/// for the formats of a chart and a form in the instructions (about 170): a
+/// skill that has to be loaded first costs a whole request more each time.
+const FIRST_REQUEST_BUDGET: u64 = 5_000;
 
 #[test]
 fn the_whole_first_request_stays_under_budget() {

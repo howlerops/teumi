@@ -197,12 +197,13 @@ impl Points {
         out.push_str(match planning {
             true => {
                 "Then tell the user the plan as it is now in a few plain sentences, say in one line \
-                 what the review changed, and ask what only they can answer, in plain English that \
-                 is clear without reading the code."
+                 what the review changed, and ask what only they can answer with a form, in plain \
+                 English that is clear without reading the code."
             }
             false => {
                 "Then go on with the work. Stop for a question only when its answer changes what \
-                 you build; ask it in plain English that is clear without reading the code."
+                 you build; ask it with a form, in plain English that is clear without reading \
+                 the code."
             }
         });
         out

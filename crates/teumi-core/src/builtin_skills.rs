@@ -74,7 +74,7 @@ pub const BUILTIN_SKILLS: &[(&str, &str, &str)] = &[
     ),
     (
         "generative-ui",
-        "emit tables, charts, and forms the clients render natively (teumi-ui fenced JSON)",
+        "more on teumi-ui charts, tables and forms: which chart fits, questions in several groups",
         include_str!("skills/generative-ui.md"),
     ),
     (

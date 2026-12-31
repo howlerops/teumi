@@ -7,8 +7,7 @@ use nsh_core::element::{AnyElement, ImageSrc};
 use nsh_core::prelude::*;
 use nsh_core::ResizeMode;
 use teumi_view::gen_ui::{
-    field_label, number, percents, scale, ChartKind, GenField, GenFieldKind, GenPoint, GenSegment,
-    GenUi,
+    field_label, number, percents, scale, ChartKind, GenField, GenPoint, GenSegment, GenUi,
 };
 
 use crate::ui::tok;
@@ -236,28 +235,11 @@ fn table(columns: &[String], rows: &[Vec<String>]) -> AnyElement {
     scroll().horizontal().child(body).into_element()
 }
 
+/// What a form asks, in a line: it is filled in on its own card
+/// (`ui_form.rs`), and the answers are the message after it.
 fn questions(fields: &[GenField]) -> AnyElement {
-    let mut out = view().flex_col().gap(px(6.0));
-    for field in fields {
-        let more = match field.kind {
-            GenFieldKind::Select => field.options.join(", "),
-            GenFieldKind::Check => "yes or no".into(),
-            GenFieldKind::Number => field.placeholder.clone().unwrap_or_else(|| "a number".into()),
-            GenFieldKind::Text => field.placeholder.clone().unwrap_or_default(),
-        };
-        out = out.child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .child(words(field_label(field)).font_weight(FontWeight::SEMIBOLD))
-                .child(quiet(more)),
-        );
-    }
-    let ask = fields.first().map(|field| {
-        quiet(format!("Answer below, one line each, like {}: \u{2026}", field_label(field)))
-    });
-    out.child(ask).into_element()
+    let labels: Vec<String> = fields.iter().map(field_label).collect();
+    quiet(labels.join("  \u{b7}  ")).into_element()
 }
 
 #[cfg(test)]

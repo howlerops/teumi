@@ -10,6 +10,7 @@ import time
 
 WRITE = "com.howlerops.teumi/instructionWrite"  # Teumi asks before AGENTS.md changes, and only a client that says it answers is asked
 STEER = {"teumi": "_com.howlerops.teumi/steer", "omp": "_session/steering"}
+DRAWS = "com.howlerops.teumi/ui"  # charts, tables and forms come as they are written, not as markdown
 SUMMARY = "com.howlerops.teumi/compact"  # Teumi takes /compact over this door from the version that says so
 TAKEN = ("delivered", "injected")  # what each says when a running answer took the word up
 
@@ -110,9 +111,9 @@ class Agent:
         return m.get("result") or {}
 
     # -- the conversation
-    def open(self, session=None):
+    def open(self, session=None, draws=False):
         hello = self.ask("initialize", {"protocolVersion": 1, "clientInfo": {"name": "teumi-chats", "version": "1"},
-                                        "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False, "_meta": {WRITE: True}}})
+                                        "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False, "_meta": {WRITE: True, **({DRAWS: True} if draws else {})}}})
         self.can = {**(hello.get("_meta") or {}), **((hello.get("agentCapabilities") or {}).get("_meta") or {})}
         if session:
             self.turn = blank()  # what is told again of the old conversation counts for nothing
