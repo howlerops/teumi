@@ -447,11 +447,13 @@ esac
         let fake = Fake::new();
         let old = fake.path("Cellar/teumi/0.0.9");
         fake.keg("0.0.9", "");
-        // A real program: what runs a script is the shell.
+        // A real program: what runs a script is the shell. Not `sleep`: on
+        // Ubuntu 26.04 a copy of it with another name ends at once.
         let runs = old.join("bin/teumi");
-        sh("cp /bin/sleep \"$1\"", &[&runs]);
-        let window = std::process::Command::new(&runs).arg("60").spawn();
-        let mut window = window.unwrap();
+        sh("cp /bin/bash \"$1\"", &[&runs]);
+        let mut window = std::process::Command::new(&runs);
+        window.args(["-c", "read"]).stdin(Stdio::piped());
+        let mut window = window.spawn().unwrap();
         let keg = fake.linked();
         let mut brew = Brew::of(&keg);
         // GitHub's Macs have the setting on.
