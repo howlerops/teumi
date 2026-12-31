@@ -17,9 +17,6 @@ use crate::ui::{self, tok, Size, Variant};
 /// that the answer above and the controls below stay in sight.
 const MOST: f32 = 360.0;
 const LEAST: f32 = 120.0;
-/// What the window needs beside them: the bar, a sliver of the answer, the
-/// card's own parts and the message box.
-const AROUND: f32 = 440.0;
 /// The card without its questions: with tabs, and with one title.
 const CARD_TABS_H: f32 = 183.0;
 const CARD_TITLE_H: f32 = 152.0;
@@ -64,7 +61,7 @@ fn questions_px(form: &Questions, size: (f32, f32)) -> f32 {
     let fields = form.in_set(form.set().unwrap_or(0));
     let gaps = fields.len().saturating_sub(1) as f32 * 2.0 * GAP;
     let tall = fields.map(field).sum::<f32>() + gaps;
-    tall.min((size.1 - AROUND).clamp(LEAST, MOST))
+    tall.min((size.1 - crate::ui_chat::AROUND_FORM_H - CARD_TABS_H).clamp(LEAST, MOST))
 }
 
 fn window_size() -> (f32, f32) {
@@ -276,6 +273,9 @@ mod tests {
         form.step(Step::Set(1));
         assert!(questions_px(&form, (390.0, 844.0)) < 100.0);
         form.step(Step::Set(-1));
+        let short = questions_px(&form, (390.0, 700.0));
+        assert!(short > LEAST && short < first, "{short}");
+        assert!(short + CARD_TABS_H + crate::ui_chat::AROUND_FORM_H <= 700.0);
         assert_eq!(questions_px(&form, (390.0, 500.0)), LEAST);
     }
 }

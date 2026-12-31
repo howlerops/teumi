@@ -1176,13 +1176,13 @@ async function testFormFilledIn(browser, base) {
     await page.keyboard.type('3');
     await says('2 of 3 answered');
     if (await page.evaluate(() => document.activeElement.value) !== '3') throw new Error('the field lost its focus');
-    // All of it fits on a phone: the card, its button and the message box.
+    // All of it fits on a phone: the card, the message box and its buttons.
     await page.setViewportSize({ width: 390, height: 700 });
     await page.waitForTimeout(300);
     const ends = await page.evaluate(() => {
-      const box = [...document.querySelectorAll('textarea, input:not([type=file])')].pop();
-      const card = [...document.querySelectorAll('[role=tab]')][0];
-      return { top: card.getBoundingClientRect().top, bottom: box.getBoundingClientRect().bottom };
+      const boxes = (what) => [...document.querySelectorAll(what)].map((e) => e.getBoundingClientRect()).filter((r) => r.height > 0);
+      const [card] = boxes('[role=tab]');
+      return { top: card.top, bottom: Math.max(...boxes('textarea, [role=button]').map((r) => r.bottom)) };
     });
     if (ends.top < 0 || ends.bottom > 700) throw new Error('the form does not fit on a phone: ' + JSON.stringify(ends));
     await page.setViewportSize({ width: 1000, height: 800 });

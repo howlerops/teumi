@@ -59,6 +59,9 @@ const POPOVER_ROW_H: f32 = 60.0;
 const APPROVAL_H: f32 = 180.0;
 const PLAN_BASE_H: f32 = 120.0;
 const MIN_TRANSCRIPT_H: f32 = 120.0;
+/// What stays on the page beside a form: the bar, the least of the transcript,
+/// the strip and the message box.
+pub(crate) const AROUND_FORM_H: f32 = BAR_H + MIN_TRANSCRIPT_H + STRIP_H + DOCK_BASE_H;
 
 /// One piece of an assistant row: prose, or a fenced code block.
 #[derive(Clone, Debug, PartialEq, Eq)]
