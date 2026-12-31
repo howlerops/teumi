@@ -1658,6 +1658,10 @@ pub enum Style {
     /// The web's welcome for a blank session: one row (the model's name),
     /// drawn as the empty state. The terminal keeps its banner lines.
     Welcome,
+    /// A chart, a table or a form of an answer (web): the row's text is the
+    /// widget itself, as JSON, which `ui_draw` draws. The terminal draws its
+    /// own (`term::chart`).
+    Drawn,
     /// A terminal welcome row with the mascot ([`crate::mascot`]) to its
     /// left: row `i` of the transcript draws icon row `i`, then its text.
     Mascot,
@@ -2063,13 +2067,18 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
     history
         .iter()
         .flat_map(|row| {
+            if let TranscriptEntry::GenerativeUi { ui } = &row.entry {
+                if let Some(data) = serde_json::to_string(ui).ok().filter(|_| WEB_CONTROLS) {
+                    return vec![Line::new(Style::Drawn, data)];
+                }
+            }
             let style = style_of(&row.entry);
             let shell = matches!(row.entry, TranscriptEntry::Shell { .. });
             let changes = match &row.entry {
                 TranscriptEntry::Changes { files } => teumi_view::steps::closing_lines(files),
                 _ => Vec::new(),
             };
-            row.lines.iter().enumerate().map(move |(index, text)| {
+            let line = |(index, text): (usize, &String)| {
                 // Shell rows: the header line (`$ command`, with the shared
                 // private mark) is bold, the output lines are dim.
                 if let Some((kind, _)) = changes.get(index) {
@@ -2087,7 +2096,8 @@ pub fn transcript_lines(history: &[RenderedRow]) -> Vec<Line> {
                     _ => style,
                 };
                 Line::new(style, shown(text))
-            })
+            };
+            row.lines.iter().enumerate().map(line).collect()
         })
         .collect()
 }
@@ -4297,7 +4307,7 @@ pub(crate) fn style_token(style: Style) -> &'static str {
         Style::Dim => "dim",
         Style::Code => "info",
         Style::Warning => "warning",
-        Style::Welcome => "muted-foreground",
+        Style::Welcome | Style::Drawn => "muted-foreground",
         Style::Mascot => "muted-foreground",
         Style::Prompt => "primary",
         Style::Narration => "dim",
@@ -4344,6 +4354,7 @@ fn styled_line(model: Signal<Model>, at: Position, style: Style) -> impl IntoEle
         | Style::Dim
         | Style::Code
         | Style::Welcome
+        | Style::Drawn
         | Style::Mascot
         | Style::Removed
         | Style::Added => line,

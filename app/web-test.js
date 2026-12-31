@@ -1145,6 +1145,70 @@ async function testShiftEnterNewline(browser, base) {
 // The chat on a phone (UX-2): the send control is a real button at least 44 px
 // tall, the composer sits at the bottom of the window, the page does not
 // scroll sideways; a pending approval shows its three words as buttons.
+// What an answer draws (teumi-ui blocks) on a phone: bars as long as their
+// numbers, a line that is a picture, tables that scroll inside themselves, a
+// form's questions, and the JSON of none of them, also while one arrives.
+async function testAnswerDrawings(browser, base) {
+  const block = (value) => '```teumi-ui\n' + (typeof value === 'string' ? value : JSON.stringify(value)) + '\n```';
+  const points = (rows) => rows.map(([label, value]) => ({ label, value }));
+  const content = [
+    'Look:',
+    block({ type: 'chart', kind: 'bar', title: 'Lines of Rust', points: points([['core', 40000], ['cli', 20000], ['view', 10000]]) }),
+    block({ type: 'chart', kind: 'line', title: 'CI seconds', points: points([['Jul', 412], ['Sep', 371], ['Dec', 198]]) }),
+    block({ type: 'chart', kind: 'pie', title: 'Tokens', points: points([['cached', 3], ['new', 1]]) }),
+    // A number in a cell and more cells than names.
+    block({ type: 'table', title: 'Options', columns: ['a', 'b', 'c', 'd', 'e'], rows: [['one', 2, 3, 4, 5, 'sixth']] }),
+    block({ type: 'form', title: 'Deploy', fields: [{ name: 'env', label: 'Environment', kind: 'select', options: ['dev', 'prod'] }] }),
+    'Done.',
+  ].join('\n\n');
+  const ws = await startWsServer({
+    quiet: true,
+    events: [{ type: 'task', text: 'draw it' }, { type: 'message', parent_id: null, message: { role: 'assistant', content } }],
+    after: [{ type: 'delta', delta: { kind: 'text', text: 'Now this:\n```teumi-ui\n{"type":"chart","poi' } }],
+  });
+  try {
+    // Tall, so that every row is there at once.
+    const page = await browser.newPage({ viewport: { width: 390, height: 2400 } });
+    const errors = [];
+    watchErrors(page, errors);
+    await page.goto(base + '/?url=' + encodeURIComponent(ws.url) + '&session=' + SESSION, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.body.innerText.includes('Drawing') && document.body.innerText.includes('Done.'), null, { timeout: TIMEOUT });
+    await page.waitForTimeout(300);
+    const r = await page.evaluate(() => {
+      const left = (text) => {
+        const leaf = [...document.querySelectorAll('*')].find((e) => !e.children.length && (e.textContent || '').trim() === text);
+        return leaf ? leaf.getBoundingClientRect().left : null;
+      };
+      const pictures = [...document.querySelectorAll('img, svg, [style*="data:image/svg"]')].map((e) => {
+        const box = e.getBoundingClientRect();
+        return { tag: e.tagName, w: Math.round(box.width), h: Math.round(box.height), loaded: e.tagName !== 'IMG' || e.naturalWidth > 0 };
+      });
+      return {
+        text: document.body.innerText,
+        lefts: ['40,000', '20,000', '10,000'].map(left),
+        pictures,
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      };
+    });
+    for (const want of ['Lines of Rust', 'CI seconds', '500', 'Jul', 'Dec', '75%', 'sixth', 'Environment', 'dev, prod', 'Now this:']) {
+      if (!r.text.includes(want)) throw new Error(`"${want}" is not shown: ${JSON.stringify(r.text.slice(0, 900))}`);
+    }
+    for (const never of ['"type"', 'teumi-ui', '###']) {
+      if (r.text.includes(never)) throw new Error(`the page shows ${never}: ${JSON.stringify(r.text.slice(0, 900))}`);
+    }
+    // Each number stands at the end of its bar.
+    const [long, half, quarter] = r.lefts;
+    const ratio = (long - half) / (half - quarter);
+    if (!(long - quarter > 60) || Math.abs(ratio - 2) > 0.1) throw new Error(`the bars do not fit their numbers: ${JSON.stringify(r.lefts)}`);
+    if (!r.pictures.some((p) => p.h > 150 && p.w > 200 && p.loaded)) throw new Error(`no line is drawn: ${JSON.stringify(r.pictures)}`);
+    if (r.overflowX) throw new Error('the page scrolls sideways');
+    if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+    await page.close();
+  } finally {
+    ws.close();
+  }
+}
+
 async function testChatWeb(browser, base) {
   {
     const ws = await startWsServer({ quiet: true });
@@ -2269,6 +2333,7 @@ if (require.main === module) (async () => {
     ['(r) esc on a pending approval sends deny', () => testEscDeniesApproval(browser, base)],
     ['(w) mouse wheel over the transcript reaches the oldest row', () => testWheelScrollsTranscript(browser, base)],
     ['(l2) at 1280x720 and 390x844 every control and the composer are inside the window (approval, run, two queued)', () => testLayoutInViewport(browser, base)],
+    ['(x2) an answer draws its charts, tables and forms, and never shows their data', () => testAnswerDrawings(browser, base)],
     ['(x) chat on a phone: send is 44 px, the composer is pinned at the bottom, no sideways scroll, approval words are buttons', () => testChatWeb(browser, base)],
   ];
   // The portal cases: each on its own site (its own state) and context.
@@ -2330,6 +2395,8 @@ if (require.main === module) (async () => {
     } catch (e) {
       failed++;
       console.log('FAIL ' + name + ': ' + e.message);
+      // On GitHub the reason stands beside the check, too.
+      if (process.env.GITHUB_ACTIONS) console.log('::error::' + (name + ': ' + e.message).replace(/\r?\n/g, ' ').slice(0, 1500));
     }
   }
   try {

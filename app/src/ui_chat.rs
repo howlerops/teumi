@@ -313,6 +313,7 @@ pub fn cell(
         .style_when(move || at.index() == 0, |s| s.pt(px(ROW_GAP + 4.0)))
         .child(when(move || is_style(model, at, Style::Bold), move || task(model, at)))
         .child(when(move || is_style(model, at, Style::Plain), move || prose_row(model, at)))
+        .child(when(move || is_style(model, at, Style::Drawn), move || drawing(model, at)))
         .child(when(move || is_style(model, at, Style::Meta), move || meta(model, at)))
         .child(when(
             move || is_style(model, at, Style::Tool) && !is_toggle(),
@@ -441,6 +442,14 @@ fn code_block(
         )
 }
 
+/// A chart, a table or a form of an answer, made again when the row's widget
+/// is another.
+fn drawing(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElement {
+    dynamic(move || {
+        serde_json::from_str(&line_text(model, at)).ok().map(|ui| crate::ui_draw::drawn(&ui))
+    })
+}
+
 /// A model, usage or handoff note: a centred muted caption.
 fn meta(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElement {
     view().pb(px(ROW_GAP)).child(
@@ -524,8 +533,12 @@ fn dim(model: Signal<Model>, at: nsh_core::element::Position) -> impl IntoElemen
 /// text in the prose look with an accent rule, or the opted-in reasoning in
 /// muted italic under a neutral rule. It clears when the turn commits.
 pub fn live_text(model: Signal<Model>, reasoning: bool) -> impl IntoElement {
-    let body =
-        move || model.with(|m| if reasoning { m.reasoning.clone() } else { m.streaming.clone() });
+    let body = move || {
+        model.with(|m| match reasoning {
+            true => m.reasoning.clone(),
+            false => crate::ui_draw::arriving(&m.streaming),
+        })
+    };
     if reasoning {
         view()
             .border_l(px(2.0))

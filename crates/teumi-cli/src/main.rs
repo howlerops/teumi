@@ -1630,7 +1630,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
             summary.turns, summary.tool_calls
         );
     } else {
-        println!("{}", summary.answer);
+        println!("{}", teumi_view::gen_ui::plain(&summary.answer));
     }
     match &summary.goal {
         Some(goal) if goal.is_over() => eprintln!("{}", teumi_types::goal::end_note(goal)),
@@ -2740,10 +2740,15 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
     use std::sync::atomic::{AtomicBool, Ordering};
     // Text of the turn stands on the screen, and no line end after it.
     let shown = AtomicBool::new(false);
+    // Nothing draws a chart, a table or a form here: they print as markdown.
+    let plain = std::sync::Mutex::new(teumi_view::gen_ui::PlainStream::default());
+    let plain = move |step: &dyn Fn(&mut teumi_view::gen_ui::PlainStream) -> String| {
+        step(&mut plain.lock().unwrap_or_else(|broken| broken.into_inner()))
+    };
     Arc::new(move |delta: StreamDelta| match delta {
         StreamDelta::Text(text) => {
             shown.store(true, Ordering::Relaxed);
-            print!("{text}");
+            print!("{}", plain(&|plain| plain.push(&text)));
             let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         StreamDelta::Reasoning(_) => {}
@@ -2759,6 +2764,11 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
             } else {
                 format!(": {reason}")
             };
+            // Half a block says nothing: it comes again.
+            plain(&|plain| {
+                *plain = Default::default();
+                String::new()
+            });
             let again = match shown.swap(false, Ordering::Relaxed) {
                 true => {
                     println!();
@@ -2773,7 +2783,7 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
         }
         StreamDelta::Done => {
             shown.store(false, Ordering::Relaxed);
-            println!();
+            println!("{}", plain(&|plain| plain.finish()));
         }
     })
 }
@@ -4655,7 +4665,7 @@ async fn run_team_cli(
         &mcp,
     )?;
     let summary = agent.engine.run_team(task, opts).await?;
-    println!("{}", summary.answer);
+    println!("{}", teumi_view::gen_ui::plain(&summary.answer));
     println!();
     println!(
         "session: {}  (rounds: {}, worker items: {})",
