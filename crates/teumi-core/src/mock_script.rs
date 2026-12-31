@@ -4,19 +4,22 @@
 //! about, refused and run as those of a real model.
 //!
 //! The place in the script comes with each request ([`RunPlace`]): what the
-//! run was asked for, and how many turns it has had. So nothing is kept here:
-//! it holds over a restart, and sessions and sub-agents that run side by side
-//! do not take turns from each other.
+//! run was asked for, and how many turns it has had. So nothing is kept here
+//! but how often a turn has failed already: it holds over a restart, and
+//! sessions and sub-agents that run side by side do not take turns from each
+//! other.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::{
-    Error, Message, ModelProvider, Result, Role, RunPlace, StopReason, ToolCall, TurnRequest,
-    TurnResponse, Usage,
+    compact, Error, Message, ModelProvider, Result, Role, RunPlace, StopReason, StreamDelta,
+    ToolCall, TurnRequest, TurnResponse, Usage,
 };
 
 /// The variable that names the script. Read only for the `mock` provider.
@@ -26,6 +29,9 @@ pub const VARIABLE: &str = "TEUMI_MOCK_SCRIPT";
 #[serde(deny_unknown_fields)]
 struct Script {
     runs: Vec<Run>,
+    /// What the model says when it is asked to sum the conversation up.
+    #[serde(default)]
+    summary: Option<String>,
 }
 
 /// What the model does about one prompt.
@@ -48,6 +54,36 @@ struct Turn {
     /// What the turn counts for, to reach `max_total_tokens`.
     #[serde(default)]
     tokens: u64,
+    /// The tries that fail before the turn is answered, in order.
+    #[serde(default)]
+    fails: Vec<Fail>,
+}
+
+/// How a try fails, as at a real provider.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Fail {
+    /// Too many requests, before a word is said (429).
+    RateLimited,
+    /// The provider has no room, before a word is said (529).
+    Overloaded,
+    /// The connection breaks after half of the turn's text.
+    Dropped,
+}
+
+impl Fail {
+    /// The words of the provider layer, so what is tried again is the same.
+    fn error(self) -> Error {
+        let message = match self {
+            Self::RateLimited => "HTTP 429 Too Many Requests: played by the script",
+            Self::Overloaded => "HTTP 529: overloaded, played by the script",
+            Self::Dropped => "request failed: the connection broke, played by the script",
+        };
+        Error::Provider {
+            provider: "mock".into(),
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +111,8 @@ pub fn plays(provider: &str) -> bool {
 pub struct ScriptedModel {
     path: PathBuf,
     script: Script,
+    /// How many tries have failed at a place of a conversation.
+    failed: Mutex<HashMap<u64, usize>>,
 }
 
 impl ScriptedModel {
@@ -100,13 +138,51 @@ impl ScriptedModel {
         Ok(Self {
             path: path.to_path_buf(),
             script,
+            failed: Mutex::default(),
         })
+    }
+
+    /// The turn this request is for. `None` for one past the end of a run, and
+    /// for one that no run is for.
+    fn turn_for(&self, request: &TurnRequest) -> Option<&Turn> {
+        let RunPlace { prompt, turns } = request.place.as_ref()?;
+        let run = &self.script.runs[self.script.run_for(prompt)?];
+        run.turns.get(*turns as usize)
+    }
+
+    /// How this try fails, when it does. A request that is sent again is the
+    /// same one, so its place in the list is the number of tries before it.
+    fn fails(&self, request: &TurnRequest) -> Option<(Fail, &str)> {
+        let turn = self.turn_for(request).filter(|t| !t.fails.is_empty())?;
+        let place = request.place.as_ref()?;
+        let mut hasher = DefaultHasher::new();
+        (&place.prompt, place.turns, request.messages.len()).hash(&mut hasher);
+        for message in &request.messages {
+            message.content.hash(&mut hasher);
+        }
+        let mut failed = self.failed.lock().unwrap_or_else(|e| e.into_inner());
+        let tries = failed.entry(hasher.finish()).or_default();
+        let fail = turn.fails.get(*tries).copied()?;
+        *tries += 1;
+        Some((fail, &turn.text))
     }
 
     fn answer(&self, request: &TurnRequest) -> std::result::Result<TurnResponse, String> {
         let messages = &request.messages;
         let Some(RunPlace { prompt, turns }) = &request.place else {
-            return Err("asked for something beside a run, such as a summary or a review".into());
+            return match &self.script.summary {
+                Some(summary) if compact::asks_for_summary(request) => Ok(TurnResponse {
+                    text: summary.clone(),
+                    tool_calls: Vec::new(),
+                    usage: Usage::default(),
+                    stop_reason: StopReason::EndTurn,
+                    provider_blocks: Vec::new(),
+                }),
+                _ if compact::asks_for_summary(request) => {
+                    Err("asked for a summary, and the script has no `summary`".into())
+                }
+                _ => Err("asked for something beside a run, such as a review".into()),
+            };
         };
         let Some(number) = self.script.run_for(prompt) else {
             return Err(format!(
@@ -162,6 +238,9 @@ impl ModelProvider for ScriptedModel {
     }
 
     async fn turn(&self, request: Arc<TurnRequest>) -> Result<TurnResponse> {
+        if let Some((fail, _)) = self.fails(&request) {
+            return Err(fail.error());
+        }
         self.answer(&request).map_err(|why| {
             Error::Other(anyhow::anyhow!(
                 "mock script {}: {why}",
@@ -169,12 +248,32 @@ impl ModelProvider for ScriptedModel {
             ))
         })
     }
+
+    async fn turn_streaming(
+        &self,
+        request: Arc<TurnRequest>,
+        tx: tokio::sync::mpsc::UnboundedSender<StreamDelta>,
+    ) -> Result<TurnResponse> {
+        if let Some((fail, text)) = self.fails(&request) {
+            let half = text.char_indices().nth(text.chars().count() / 2);
+            if let (Fail::Dropped, Some((at, _))) = (fail, half) {
+                let _ = tx.send(StreamDelta::Text(text[..at].to_string()));
+            }
+            return Err(fail.error());
+        }
+        let response = self.turn(request).await?;
+        let _ = tx.send(StreamDelta::Text(response.text.clone()));
+        Ok(response)
+    }
 }
 
 impl Script {
     fn check(&self) -> std::result::Result<(), String> {
         if self.runs.is_empty() {
             return Err("`runs` is empty".into());
+        }
+        if self.summary.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("`summary` is empty".into());
         }
         for (n, run) in self.runs.iter().enumerate() {
             run.check()
@@ -341,6 +440,14 @@ mod tests {
                 "a text in `expect` is empty",
             ),
             (
+                run(json!([{"text": "a", "fails": ["later"]}])),
+                "unknown variant `later`",
+            ),
+            (
+                json!({"runs": [says("go", "a")], "summary": " "}).to_string(),
+                "`summary` is empty",
+            ),
+            (
                 json!({"runs": [says(" ", "a")]}).to_string(),
                 "`prompt` is empty",
             ),
@@ -438,5 +545,82 @@ mod tests {
             "run 1 (`go`), turn 1, call 2 (`bash`): `exit code: 0` does not stand in its \
              result: hi\nexit code: 1"
         );
+    }
+
+    fn request(prompt: &str, messages: Vec<Message>) -> TurnRequest {
+        TurnRequest {
+            model: "mock".into(),
+            system: String::new(),
+            messages,
+            tools: Vec::new(),
+            max_tokens: 1,
+            effort: None,
+            reasoning_summary: false,
+            uncached_tail: 0,
+            place: Some(RunPlace {
+                prompt: prompt.into(),
+                turns: 0,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn tries_fail_in_order_and_then_the_turn_is_answered() {
+        let model = model(json!([{"prompt": "go", "turns": [
+            {"text": "all of it", "fails": ["overloaded", "dropped"]},
+        ]}]));
+        let ask = |messages: usize| {
+            let messages = vec![Message::user("go"); messages];
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let answer = model.turn_streaming(Arc::new(request("go", messages)), tx);
+            async move {
+                let answer = answer.await.map(|turn| turn.text);
+                let shown = match rx.try_recv() {
+                    Ok(StreamDelta::Text(text)) => text,
+                    _ => String::new(),
+                };
+                (answer.map_err(|e| e.to_string()), shown)
+            }
+        };
+        let (answer, shown) = ask(1).await;
+        assert!(answer.unwrap_err().contains("HTTP 529"));
+        assert_eq!(shown, "");
+        let (answer, shown) = ask(1).await;
+        assert!(answer.unwrap_err().contains("request failed:"));
+        assert_eq!(shown, "all ");
+        let whole = "all of it".to_string();
+        assert_eq!(ask(1).await, (Ok(whole.clone()), whole.clone()));
+        assert_eq!(ask(1).await, (Ok(whole.clone()), whole));
+        // The same prompt later in the conversation is another place.
+        assert!(ask(3).await.0.is_err());
+    }
+
+    #[test]
+    fn a_summary_is_answered_when_the_script_has_one() {
+        let script = |summary: Value| {
+            let mut script = json!({"runs": [says("go", "a")]});
+            if summary.is_string() {
+                script["summary"] = summary;
+            }
+            load(&script.to_string()).unwrap()
+        };
+        let plain = |system: &str| TurnRequest {
+            system: system.into(),
+            place: None,
+            ..request("", vec![Message::user("the conversation")])
+        };
+        let after = TurnRequest {
+            place: None,
+            ..request("", vec![Message::user(compact::summary_ask())])
+        };
+        let with = script(json!("TASK: go. OPEN ITEMS: none."));
+        for asked in [&plain(&compact::summarizer_prompt_for(Some("a"))), &after] {
+            let said = with.answer(asked).unwrap().text;
+            assert_eq!(said, "TASK: go. OPEN ITEMS: none.");
+            let error = script(Value::Null).answer(asked).unwrap_err();
+            assert!(error.contains("no `summary`"), "{error}");
+        }
+        let error = with.answer(&plain("Review this")).unwrap_err();
+        assert!(error.contains("a review"), "{error}");
     }
 }
