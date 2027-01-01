@@ -77,7 +77,7 @@ async fn a_scripts_agent_asks_on_its_own_and_the_agent_hears_the_end() {
     let program = stand_in("one", ONE_AGENT);
     let note =
         teumi_server::workflow::start_with(state, session, "research what's here", &program).await;
-    assert_eq!(note.unwrap(), "workflow started: research");
+    assert_eq!(note.unwrap(), "research started");
     let asked = client
         .recv_until(|p| matches!(p, Payload::ApprovalRequested { .. }))
         .await;

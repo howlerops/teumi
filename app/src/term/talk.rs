@@ -322,7 +322,11 @@ fn turn(
             }
             TranscriptEntry::Shell { command, lines, is_error, private } => {
                 let mut rows = vec![rich::block(
-                    vec![t(" $ ").gold(), t(teumi_view::terminal_text(command)).bold()],
+                    vec![
+                        t(if teumi_view::workflows::is_typed(command) { " " } else { " $ " })
+                            .gold(),
+                        t(teumi_view::terminal_text(command)).bold(),
+                    ],
                     if *private { vec![t("only you see this ").muted()] } else { Vec::new() },
                     at.text(),
                 )];

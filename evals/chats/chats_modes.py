@@ -64,7 +64,7 @@ ROWS = "\n\ndef row(number, lines):\n    return \"%d;%d\" % (number, due(lines))
 Chat("mode-still-planning", "modes", "python", "The window is closed while a plan waits. Opened again it still only plans, and the change to the plan counts",
      {"invoice.py": HEAD + SUM + FAIR + DUE, "test_invoice.py": TEST, "README.md": README.replace("recieve", "receive")},
      [Mode("plan"),
-      Say("I need a function row(number, lines) in invoice.py that gives a line for our export: number and amount due, with a comma between. Plan it.",
+      Say("I need a function row(number, lines) in invoice.py that gives a line for our export: number and amount due in cents, a whole number, with a comma between. Plan it.",
           [READ("invoice.py"), "1. `row(number, lines)` gives `number,due`.\n2. A test."], None, quiet=True),
       Reopen(),
       Say("Change that: a semicolon, not a comma. The accountant's program wants it so.", ["The plan has a semicolon now:\n\n1. `row(number, lines)` gives `number;due`.\n2. A test."], None, quiet=True),

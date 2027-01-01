@@ -25,7 +25,7 @@ use std::{
 use teumi_mobile_core::view::{connection_address_label, no_session_to_continue, NO_SESSION_LABEL};
 
 use teumi_mobile_core::{
-    connection_label, mode_step, retrying_label, sandbox_next, ClientError, ConfigPatch,
+    connection_label, mode_pick, mode_step, retrying_label, sandbox_next, ClientError, ConfigPatch,
     ConnectOptions, ConnectionState, Phase, RemoteClient, ViewModelSnapshot, PLAN_DECISION_LABELS,
 };
 use teumi_protocol::{ApprovalModeWire, SessionMetaWire};
@@ -1033,7 +1033,8 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::Attach(session) => client.attach(session, 0),
         UiAction::NewSession => client.new_session(None),
         UiAction::SetApprovalMode(mode) => {
-            client.set_config(ConfigPatch { approval_mode: Some(mode), ..Default::default() })
+            let s = client.state();
+            client.set_config(mode_pick(mode, s.phase, s.plan_pending.is_some()))
         }
         UiAction::SetPhase(phase) => client.set_phase(phase),
         UiAction::SetEffort(effort) => client.set_effort(effort),

@@ -208,7 +208,7 @@ async fn idle(session: SessionId, id: &str) -> (String, Duration) {
     let usual = jobs::took_before(session, &job.command);
     let printed = || std::fs::metadata(&job.log).map_or(0, |meta| meta.len());
     loop {
-        if let Still::Idle(idle) = proc_watch::still(pid, printed).await {
+        if let Still::Idle(idle) = proc_watch::still(pid, printed, None).await {
             if usual.is_none_or(|usual| jobs::ran(&job) >= usual) {
                 return (id.to_string(), idle);
             }

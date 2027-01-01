@@ -38,17 +38,30 @@ pub const MAX_BYTES: usize = 10 * 1024;
 /// `background: true` starts the command beside the agent (see
 /// [`teumi_core::jobs`]) and returns at once. A foreground command that
 /// outlives its timeout moves there instead of dying, with the output so far
-/// in the result, and so does one that is silent for minutes (see
+/// in the result, and so does one that hangs or is silent for minutes (see
 /// [`crate::proc_watch`]). Only without a session (or with the session's
 /// background slots full) does a timeout kill the command.
 pub struct BashTool;
+
+/// What the model is told of the shell. A Mac's own tools refuse options that
+/// it takes for granted, and nothing else in the prompt names the system.
+fn described(os: &str, text: &str) -> String {
+    match os {
+        "macos" => format!(
+            "{text} This is macOS: its tools are BSD's, without GNU options (`cat -et`, not \
+             `cat -A`)."
+        ),
+        _ => text.to_string(),
+    }
+}
 
 #[async_trait]
 impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description:
+            description: described(
+                std::env::consts::OS,
                 "Run a shell command (`sh -c`) in the working dir. Returns stdout+stderr and \
                  the exit code, capped at 10KB (48KB, never trimmed, when it only prints \
                  files). Output of common commands is trimmed to what matters, with a pointer \
@@ -66,8 +79,8 @@ impl Tool for BashTool {
                  code; a long suite there once at most, first, in the background. No \
                  tail or head behind tests: they hide progress and exit code, and output \
                  is trimmed anyway. After a failing test list, read every implicated file in \
-                 one turn and fix them all before testing again."
-                    .into(),
+                 one turn and fix them all before testing again.",
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -290,12 +303,17 @@ impl Tool for BashTool {
         // Only a command that can go on in the background is given back
         // before its time is up: nothing is killed for being slow.
         let owner = owner.filter(JobOwner::has_room);
+        // One that took longer before and came to its end may do so again.
+        let took = ctx
+            .session_id
+            .and_then(|id| teumi_core::jobs::took_before(id, command));
+        let stuck = proc_watch::STUCK.max(took.unwrap_or_default());
         let pid = child_pid.filter(|_| owner.is_some());
         let still = async {
             match pid {
                 Some(pid) => {
                     let printed = || lock(&out_reader.0).printed + lock(&err_reader.0).printed;
-                    proc_watch::still(pid, printed).await
+                    proc_watch::still(pid, printed, Some(stuck)).await
                 }
                 None => std::future::pending().await,
             }
@@ -633,6 +651,11 @@ fn why_given_back(why: Option<Still>, timeout_ms: u64) -> String {
         None => format!("still running after {timeout_ms} ms"),
         Some(Still::Idle(idle)) => format!(
             "still running, but silent for {} s, with no CPU used for it on this computer",
+            idle.as_secs()
+        ),
+        Some(Still::Stuck(idle)) => format!(
+            "still running, but silent for {} s, with no CPU used and no connection open: it \
+             hangs, or waits for a timer or a lock",
             idle.as_secs()
         ),
         Some(Still::Busy(silent)) => format!(
@@ -1219,6 +1242,13 @@ mod tests {
             session_id: None,
         };
         BashTool.execute(args, &ctx).await.expect("execute")
+    }
+
+    #[test]
+    fn a_mac_is_named_and_nothing_else_is() {
+        assert_eq!(described("linux", "Run."), "Run.");
+        let mac = described("macos", "Run.");
+        assert!(mac.starts_with("Run. This is macOS") && mac.contains("not `cat -A`"));
     }
 
     #[tokio::test]

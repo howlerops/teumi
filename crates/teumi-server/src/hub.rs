@@ -19,7 +19,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use crate::wake::ArmedWake;
+use crate::wake::{ArmedWake, LoopStep};
 use async_trait::async_trait;
 use teumi_core::instances::{self, ClaimError, ServerRecord, SessionLease};
 use teumi_core::permissions::{Rule, RuleEffect, RuleSet};
@@ -1875,6 +1875,7 @@ impl SessionHandle {
         let task = start();
         *slot = Some(ArmedWake {
             wire: wire.clone(),
+            step: LoopStep::default(),
             token,
             task,
         });
@@ -1886,6 +1887,23 @@ impl SessionHandle {
     /// new time; `None` clears it (one-shot). Returns false, changing
     /// nothing, when `token` is no longer the armed wake.
     pub(crate) fn settle_wake(&self, token: u64, next: Option<WakeWire>) -> bool {
+        self.settle_as(token, next, LoopStep::Waiting)
+    }
+
+    /// [`Self::settle_wake`] for a loop whose next round starts now.
+    pub(crate) fn start_round(&self, token: u64, next: WakeWire) -> bool {
+        self.settle_as(token, Some(next), LoopStep::Round)
+    }
+
+    /// Notes what the armed loop does now.
+    pub(crate) fn loop_step(&self, token: u64, step: LoopStep) {
+        let mut slot = lock(&self.wake);
+        if let Some(armed) = slot.as_mut().filter(|armed| armed.token == token) {
+            armed.step = step;
+        }
+    }
+
+    fn settle_as(&self, token: u64, next: Option<WakeWire>, step: LoopStep) -> bool {
         let mut seq = lock(&self.seq);
         let mut slot = lock(&self.wake);
         if !slot.as_ref().is_some_and(|armed| armed.token == token) {
@@ -1895,6 +1913,7 @@ impl SessionHandle {
             Some(wire) => {
                 if let Some(armed) = slot.as_mut() {
                     armed.wire = wire.clone();
+                    armed.step = step;
                 }
                 Some(wire)
             }
@@ -1911,13 +1930,17 @@ impl SessionHandle {
     /// Cancel the armed wake: abort its timer and publish
     /// `WakeChanged { wake: None }`. False when none was armed.
     pub(crate) fn cancel_wake(&self) -> bool {
+        self.take_wake().is_some()
+    }
+
+    /// [`Self::cancel_wake`], and what was armed: another session goes on
+    /// with it.
+    pub(crate) fn take_wake(&self) -> Option<(WakeWire, LoopStep)> {
         let mut seq = lock(&self.seq);
-        let Some(armed) = lock(&self.wake).take() else {
-            return false;
-        };
+        let armed = lock(&self.wake).take()?;
         armed.task.abort();
         self.publish_locked(&mut seq, Payload::WakeChanged { wake: None });
-        true
+        Some((armed.wire, armed.step))
     }
 
     /// Pop the front follow-up (caller holds the seq lock) and publish the

@@ -298,7 +298,8 @@ To be asked before each command or edit instead:
 
 - **For one run:** `--approval-mode ask`.
 - **For good:** `mode = "ask"` under `[permissions]` in `~/.config/teumi/config.toml`.
-- **In the terminal app:** Shift+Tab, or `/mode ask`. The session keeps it when you resume it.
+- **In the app:** Shift+Tab, or `/mode ask`; `/mode` alone lists the ways it can work, planning
+  included. The session keeps it when you resume it.
 
 Ask **prompts** (`y` once, `a` for the rest of the run, `n` to refuse). Without a terminal it
 refuses and says why. `--approval-mode deny` refuses commands and edits outright.
@@ -623,7 +624,9 @@ switching branches, and restores the log. The cloud container accepts
   servers and long builds there (`bash` with `background: true`). Output goes to a private log file.
   The agent is told when a command ends, between turns or by waking an idle session; a one-shot
   `teumi "task"` run stops its commands when it ends and says so first. `/tasks` lists them, shows
-  the end of their output and stops them (`x`).
+  the end of their output and stops them (`x`). The same page holds whatever else runs beside the
+  chat: its loop or schedule, tasks in their own copy of the folder (`n` adds one) and automations
+  (`a` adds one).
 - **Patient retries:** provider transport errors (429, 5xx, timeouts, connection errors) are
   attempted up to 5 times in total, with exponential backoff (500ms base, factor 4).
 - **Empty-stream replay:** a stream that dies before emitting anything observable is replayed
@@ -734,8 +737,8 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/workflow [name] [what to give it]` | run a script that drives many agents, in the background (see [Workflows](#workflows)); bare lists them |
   | `/new-workflow <what it should do>` | have the agent write one |
   | `/cloud [task]` | work on it in your own cloud (see [Cloud runs](#cloud-runs)); `/cloud move` sends this session there, `/cloud back` brings it home, `/cloud schedule <when> <task>` starts one by itself; bare lists the runs |
-  | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one |
-  | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it, `/loop off` stops it |
+  | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one; its loop or schedule goes along |
+  | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it on the `/tasks` page, `/loop off` stops it |
   | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | `/recap` | where the conversation stands, in one sentence |
   | `/pause` | hold the agent and its sub-agents before their next step; again lets them go on |

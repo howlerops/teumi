@@ -141,10 +141,24 @@ pub fn validate(
     }
 }
 
+/// What a loop does in its session at the moment. Of use when the loop moves
+/// to another session ([`move_to`]): what it began in the old one ends there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LoopStep {
+    /// Nothing: it waits for its time.
+    #[default]
+    Waiting,
+    /// Its command runs, or has just run.
+    Checking,
+    /// A round runs, or has ended and was not looked at yet.
+    Round,
+}
+
 /// One armed wake as a session handle holds it: the wire view, the token
 /// naming this arming (a stale timer compares against it), and the timer.
 pub struct ArmedWake {
     pub(crate) wire: WakeWire,
+    pub(crate) step: LoopStep,
     pub(crate) token: u64,
     pub(crate) task: JoinHandle<()>,
 }
@@ -190,29 +204,6 @@ fn zoned(clock: &Clock) -> Zoned {
         .map_or_else(Zoned::now, |now| now.to_zoned(jiff::tz::TimeZone::system()))
 }
 
-/// What an armed wake does, in one line.
-fn told(wire: &WakeWire) -> String {
-    let every = wire.every_minutes.map(|every| match every {
-        every if every % (24 * 60) == 0 => format!("every {} d", every / (24 * 60)),
-        every if every % 60 == 0 => format!("every {} h", every / 60),
-        every => format!("every {every} min"),
-    });
-    let task = teumi_view::short(&teumi_view::sanitize_display(&wire.prompt), 80);
-    if wire.rounds == 0 {
-        let every = every.map(|every| format!(", {every}")).unwrap_or_default();
-        return format!("scheduled for {}{every}: {task}", wire.at);
-    }
-    let mut out = format!("loop, {} of {} rounds", wire.round, wire.rounds);
-    if let Some(every) = every {
-        out.push_str(&format!(", {every}"));
-    }
-    if let Some(until) = &wire.until {
-        let until = teumi_view::short(&teumi_view::sanitize_display(until), 80);
-        out.push_str(&format!(", until `{until}` succeeds"));
-    }
-    format!("{out}: {task}")
-}
-
 /// `/loop` (`rounds`) and `/schedule`, as typed. What to tell the user.
 pub async fn timer_command(
     state: &Arc<ServerState>,
@@ -232,7 +223,7 @@ pub async fn timer_command(
         .handle(&session)
         .and_then(|handle| handle.wake_wire());
     match text.to_ascii_lowercase().as_str() {
-        "" => return Ok(armed.map_or_else(|| usage.to_string(), |wire| told(&wire))),
+        "" => return Ok(armed.map_or_else(|| usage.to_string(), |wire| wire.told())),
         "off" | "stop" => {
             if cancel(state, session).is_err() {
                 return Ok("nothing is scheduled here".into());
@@ -268,7 +259,7 @@ pub async fn timer_command(
     };
     wire.at = when::shown(wire.next_at_unix, &now);
     state.hub.claim(session)?;
-    let mut said = told(&wire);
+    let mut said = wire.told();
     if armed.is_some() {
         said.push_str(". It replaces what was scheduled here before");
     }
@@ -307,9 +298,47 @@ pub fn forget(state: &Arc<ServerState>, session: SessionId) {
     }
 }
 
+/// `/handoff`: the wake of `from` goes on in `to`, with its words, its time
+/// and its rounds. The old session gives it up before the new one has it, and
+/// the registry goes from one to the other in a single rewrite, so it never
+/// runs in both and a crash leaves it in one of them. `None` when `from` has
+/// none; an error leaves it where it is.
+pub fn move_to(
+    state: &Arc<ServerState>,
+    from: SessionId,
+    to: SessionId,
+    clock: Clock,
+) -> Result<Option<WakeWire>, String> {
+    let Some(old) = state.hub.handle(&from) else {
+        return Ok(None);
+    };
+    if old.wake_wire().is_none() {
+        return Ok(None);
+    }
+    // Another window would take up a wake whose session nobody has open.
+    state.hub.claim(to)?;
+    let Some((wire, step)) = old.take_wake() else {
+        return Ok(None);
+    };
+    install(state, to, wire.clone(), clock, Some((from, step)));
+    Ok(Some(wire))
+}
+
 /// Install `wire` as the session's wake: a fresh token, a timer task, the
 /// `WakeChanged` frame, and the registry rewrite.
-fn arm(state: &Arc<ServerState>, session: SessionId, mut wire: WakeWire, clock: Clock) {
+fn arm(state: &Arc<ServerState>, session: SessionId, wire: WakeWire, clock: Clock) {
+    install(state, session, wire, clock, None);
+}
+
+/// [`arm`]; `began` is what a loop that moved here still has under way in the
+/// session it came from.
+fn install(
+    state: &Arc<ServerState>,
+    session: SessionId,
+    mut wire: WakeWire,
+    clock: Clock,
+    began: Option<(SessionId, LoopStep)>,
+) {
     wire.at = when::shown(wire.next_at_unix, &zoned(&clock));
     let looping = wire.rounds > 0;
     let handle = ensure_session_for(state, session);
@@ -318,7 +347,7 @@ fn arm(state: &Arc<ServerState>, session: SessionId, mut wire: WakeWire, clock: 
     let weak = Arc::downgrade(state);
     handle.arm_wake(token, wire, move || {
         if looping {
-            tokio::spawn(rounds(weak, session, token, clock))
+            tokio::spawn(rounds(weak, session, token, clock, began))
         } else {
             tokio::spawn(timer(weak, session, token, clock))
         }
@@ -375,12 +404,13 @@ fn after(wire: &WakeWire, every: u32, now: &Zoned) -> WakeWire {
     }
 }
 
-/// The armed loop once it is due and the session is idle; `None` when it is
-/// off or the server closes.
+/// The armed loop once it is due (`due`) and the session `works` is idle, its
+/// own or the one it moved from; `None` when it is off or the server closes.
 async fn ready(
     state: &Weak<ServerState>,
     session: SessionId,
     token: u64,
+    works: SessionId,
     due: bool,
     clock: &Clock,
 ) -> Option<(Arc<ServerState>, Arc<SessionHandle>, WakeWire)> {
@@ -392,7 +422,7 @@ async fn ready(
             let left = wire.next_at_unix.saturating_sub(clock());
             if due && left > 0 {
                 Duration::from_secs(left.min(LOOK_SECS))
-            } else if handle.is_busy() {
+            } else if state.hub.handle(&works).is_some_and(|it| it.is_busy()) {
                 BUSY_LOOK
             } else {
                 return Some((state, handle, wire));
@@ -459,11 +489,27 @@ fn end_loop(state: &ServerState, handle: &SessionHandle, token: u64, ok: bool, t
 
 /// `/loop`: the command, then the prompt when it failed, until it succeeds or
 /// the rounds are used up. It waits for the user's own runs between rounds, and
-/// ends when the user stops one of its rounds.
-async fn rounds(state: Weak<ServerState>, session: SessionId, token: u64, clock: Clock) {
+/// ends when the user stops one of its rounds. A loop that moved here first
+/// waits for what it `began` in the session it came from.
+async fn rounds(
+    state: Weak<ServerState>,
+    session: SessionId,
+    token: u64,
+    clock: Clock,
+    began: Option<(SessionId, LoopStep)>,
+) {
     let mut failures = 0;
+    if let Some((from, step)) = began.filter(|(_, step)| *step != LoopStep::Waiting) {
+        // The old session may be just about to start it.
+        tokio::time::sleep(BUSY_LOOK).await;
+        if !look_back(&state, session, token, from, step, &mut failures, &clock).await {
+            return;
+        }
+    }
     loop {
-        let Some((server, handle, wire)) = ready(&state, session, token, true, &clock).await else {
+        let Some((server, handle, wire)) =
+            ready(&state, session, token, session, true, &clock).await
+        else {
             return;
         };
         let end = |ok, text: String| end_loop(&server, &handle, token, ok, text);
@@ -474,6 +520,7 @@ async fn rounds(state: Weak<ServerState>, session: SessionId, token: u64, clock:
         };
         if let Some(command) = &wire.until {
             let shown = teumi_view::short(&teumi_view::sanitize_display(command), 60);
+            handle.loop_step(token, LoopStep::Checking);
             match check(&server, &handle, command).await {
                 Ok(Some(true)) => {
                     return end(true, format!("{LOOP_DONE} {ran}: `{shown}` succeeds"));
@@ -488,7 +535,8 @@ async fn rounds(state: Weak<ServerState>, session: SessionId, token: u64, clock:
         }
         // The command's result comes before its run gives the session back.
         drop((server, handle));
-        let Some((server, handle, wire)) = ready(&state, session, token, false, &clock).await
+        let Some((server, handle, wire)) =
+            ready(&state, session, token, session, false, &clock).await
         else {
             return;
         };
@@ -501,51 +549,78 @@ async fn rounds(state: Weak<ServerState>, session: SessionId, token: u64, clock:
             Some(every) if next.round < next.rounds => after(&next, every, &zoned(&clock)),
             _ => next,
         };
-        if !handle.settle_wake(token, Some(next)) {
+        if !handle.start_round(token, next) {
             return;
         }
         persist(&server);
         server.hub.start_queued(session, wire.prompt.clone());
         drop((server, handle));
 
-        let Some((server, handle, wire)) = ready(&state, session, token, false, &clock).await
-        else {
+        let step = LoopStep::Round;
+        if !look_back(&state, session, token, session, step, &mut failures, &clock).await {
             return;
-        };
-        let end = |ok, text: String| end_loop(&server, &handle, token, ok, text);
-        if let Some(why) = handle.loop_stopper() {
-            return end(false, format!("{LOOP_ENDED}: {why}"));
-        }
-        failures = match handle.last_failure() {
-            None => 0,
-            Some(error) if failures + 1 == MOST_FAILURES => {
-                let error = teumi_view::errors::provider_error_line(&error);
-                return end(
-                    false,
-                    format!("{LOOP_ENDED}: {MOST_FAILURES} rounds failed in a row ({error})"),
-                );
-            }
-            Some(_) => failures + 1,
-        };
-        if failures > 0 {
-            // Until the limit ends, when the provider said when.
-            let now = clock();
-            let resume = handle
-                .limit_ends()
-                .filter(|at| *at > now)
-                .map_or(now + 60, |at| at + 30);
-            let later = WakeWire {
-                next_at_unix: wire.next_at_unix.max(resume),
-                at: when::shown(wire.next_at_unix.max(resume), &zoned(&clock)),
-                ..wire
-            };
-            if !handle.settle_wake(token, Some(later)) {
-                return;
-            }
-        } else if wire.until.is_none() && wire.round >= wire.rounds {
-            return end(true, format!("{LOOP_DONE}: {} rounds", wire.round));
         }
     }
+}
+
+/// Waits until what the loop began in `ran_in` is over, and says whether the
+/// loop goes on after it: the user may have stopped it, it may have failed
+/// once too often, or been the last round.
+async fn look_back(
+    state: &Weak<ServerState>,
+    session: SessionId,
+    token: u64,
+    ran_in: SessionId,
+    step: LoopStep,
+    failures: &mut u32,
+    clock: &Clock,
+) -> bool {
+    let Some((server, handle, wire)) = ready(state, session, token, ran_in, false, clock).await
+    else {
+        return false;
+    };
+    let end = |ok, text: String| {
+        end_loop(&server, &handle, token, ok, text);
+        false
+    };
+    // `None`: the chat it came from is deleted.
+    let there = server.hub.handle(&ran_in);
+    if let Some(why) = there.as_ref().and_then(|there| there.loop_stopper()) {
+        return end(false, format!("{LOOP_ENDED}: {why}"));
+    }
+    if step == LoopStep::Checking {
+        return true;
+    }
+    *failures = match there.as_ref().and_then(|there| there.last_failure()) {
+        None => 0,
+        Some(error) if *failures + 1 == MOST_FAILURES => {
+            let error = teumi_view::errors::provider_error_line(&error);
+            return end(
+                false,
+                format!("{LOOP_ENDED}: {MOST_FAILURES} rounds failed in a row ({error})"),
+            );
+        }
+        Some(_) => *failures + 1,
+    };
+    if *failures > 0 {
+        // Until the limit ends, when the provider said when.
+        let now = clock();
+        let resume = there
+            .and_then(|there| there.limit_ends())
+            .filter(|at| *at > now)
+            .map_or(now + 60, |at| at + 30);
+        let later = WakeWire {
+            next_at_unix: wire.next_at_unix.max(resume),
+            at: when::shown(wire.next_at_unix.max(resume), &zoned(clock)),
+            ..wire
+        };
+        return handle.settle_wake(token, Some(later));
+    }
+    if wire.until.is_none() && wire.round >= wire.rounds {
+        return end(true, format!("{LOOP_DONE}: {} rounds", wire.round));
+    }
+    handle.loop_step(token, LoopStep::Waiting);
+    true
 }
 
 /// One firing: Notify, then start the prompt on an idle session or queue it
@@ -773,8 +848,16 @@ mod tests {
 
     /// A run that parks until the test interrupts it.
     fn parked_run(id: SessionId) -> crate::hub::RunFuture {
+        run_until(id, tokio::time::sleep(Duration::from_secs(60)))
+    }
+
+    /// A run that goes on until `end`.
+    fn run_until(
+        id: SessionId,
+        end: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> crate::hub::RunFuture {
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            end.await;
             Ok(RunSummary {
                 session_id: id,
                 answer: "unreachable".into(),
@@ -1134,6 +1217,160 @@ mod tests {
         assert_eq!(load(&two).len(), 2);
         cancel(&two, session).unwrap();
         assert_eq!(load(&two).len(), 1);
+    }
+
+    /// A starter whose runs go on until the test gives them an `end`.
+    fn held_starter(
+        state: &Arc<ServerState>,
+    ) -> (
+        mpsc::UnboundedReceiver<(SessionId, String)>,
+        Arc<tokio::sync::Semaphore>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ends = Arc::new(tokio::sync::Semaphore::new(0));
+        let (hub, held) = (state.hub.clone(), Arc::clone(&ends));
+        state.hub.set_run_starter(Arc::new(move |id, text| {
+            let held = Arc::clone(&held);
+            let run = run_until(id, async move { held.acquire().await.unwrap().forget() });
+            hub.start_run(id, run).unwrap();
+            let _ = tx.send((id, text));
+        }));
+        (rx, ends)
+    }
+
+    fn loop_of(rounds: u32, prompt: &str) -> WakeWire {
+        WakeWire {
+            next_at_unix: 1_000,
+            rounds,
+            prompt: prompt.into(),
+            ..WakeWire::default()
+        }
+    }
+
+    /// `/handoff` in the middle of a round: the round ends where it began, and
+    /// only then the next one starts, in the new chat, with the count kept.
+    #[tokio::test]
+    async fn a_moved_loop_never_runs_in_two_chats_and_keeps_its_rounds() {
+        let root = tempfile::tempdir().unwrap();
+        let state = test_state(root.path());
+        let (old, new) = (live_session(&state).await, live_session(&state).await);
+        let (_clock, clock) = fake_clock(1_000);
+        let (mut starts, ends) = held_starter(&state);
+        arm(&state, old, loop_of(3, "again"), clock.clone());
+        assert_eq!(recv_start(&mut starts).await, (old, "again".into()));
+
+        let moved = move_to(&state, old, new, clock.clone()).unwrap().unwrap();
+        assert_eq!((moved.round, moved.rounds), (1, 3));
+        let wake = |id| state.hub.handle(&id).unwrap().live_state().wake;
+        assert_eq!(wake(old), None);
+        assert_eq!(wake(new).map(|wire| wire.round), Some(1));
+        tokio::time::sleep(BUSY_LOOK * 3).await;
+        assert!(starts.try_recv().is_err(), "the first round still runs");
+
+        for _ in 0..2 {
+            ends.add_permits(1);
+            assert_eq!(recv_start(&mut starts).await, (new, "again".into()));
+        }
+        ends.add_permits(1);
+        for _ in 0..100 {
+            if wake(new).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(wake(new), None, "three rounds, then it is over");
+        assert!(starts.try_recv().is_err());
+        assert_eq!(move_to(&state, old, new, clock).unwrap(), None);
+    }
+
+    /// The last round counts as the last one, and a round the user stops ends
+    /// the loop, also when the loop has moved on meanwhile.
+    #[tokio::test]
+    async fn a_moved_loop_ends_with_the_round_it_left_behind() {
+        for (rounds, stop) in [(1, false), (5, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let state = test_state(root.path());
+            let (old, new) = (live_session(&state).await, live_session(&state).await);
+            let (_clock, clock) = fake_clock(1_000);
+            let (mut starts, ends) = held_starter(&state);
+            arm(&state, old, loop_of(rounds, "again"), clock.clone());
+            recv_start(&mut starts).await;
+            move_to(&state, old, new, clock).unwrap().unwrap();
+            let mut news = state.hub.handle(&new).unwrap().subscribe();
+            if stop {
+                state.hub.handle(&old).unwrap().interrupt();
+            } else {
+                ends.add_permits(1);
+            }
+            let note = next_of(&mut news, "note").await;
+            let want = match stop {
+                true => "loop ended: you stopped the run",
+                false => "loop done: 1 rounds",
+            };
+            assert_eq!(note["text"], want);
+            assert!(starts.try_recv().is_err());
+        }
+    }
+
+    /// The registry has the wake in one session, before a restart and after.
+    #[tokio::test]
+    async fn a_moved_schedule_keeps_its_time_and_survives_a_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let first = test_state(root.path());
+        let (old, new) = (live_session(&first).await, live_session(&first).await);
+        let (_clock, clock) = fake_clock(1_000);
+        let every = WakeWire {
+            next_at_unix: 9_000,
+            every_minutes: Some(10),
+            rounds: 25,
+            round: 4,
+            prompt: "look".into(),
+            until: Some("true".into()),
+            ..WakeWire::default()
+        };
+        arm(&first, old, every.clone(), clock.clone());
+        move_to(&first, old, new, clock.clone()).unwrap().unwrap();
+        let rows = load(&first);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, new);
+        drop(first);
+
+        let second = test_state(root.path());
+        rearm_all(&second, clock).await;
+        assert!(second.hub.handle(&old).is_none());
+        let handle = second.hub.handle(&new).expect("armed again");
+        assert_eq!(unlabelled(&handle), Some(every));
+        cancel(&second, new).unwrap();
+    }
+
+    /// A chat that cannot take it leaves the wake where it runs.
+    #[tokio::test]
+    async fn a_wake_that_cannot_move_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let (one, two) = (test_state(root.path()), test_state(root.path()));
+        for state in [&one, &two] {
+            let record = teumi_core::instances::ServerRecord {
+                pid: 1,
+                address: String::new(),
+                working_dir: root.path().to_path_buf(),
+                for_app: true,
+            };
+            state
+                .hub
+                .share_sessions(root.path().join("sessions"), record);
+        }
+        let (old, new) = (live_session(&one).await, live_session(&two).await);
+        two.hub.claim(new).unwrap();
+        let (_clock, clock) = fake_clock(1_000);
+        let hour = Schedule::Once { after_minutes: 60 };
+        set(&one, old, hour, "a".into(), clock.clone())
+            .await
+            .unwrap();
+        assert!(move_to(&one, old, new, clock).is_err());
+        let wake = one.hub.handle(&old).unwrap().live_state().wake;
+        assert_eq!(wake.map(|wire| wire.prompt).as_deref(), Some("a"));
+        assert_eq!(load(&one)[0].session_id, old);
+        cancel(&one, old).unwrap();
     }
 
     #[tokio::test]

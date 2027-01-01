@@ -2774,20 +2774,17 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             ahead,
             files,
             ..
-        } => {
+            // The others stand in the list of tasks.
+        } if vm.session_id == Some(session_id) => {
             vm.last_note = Some(format!(
-                "task {session_id}: {branch}, {ahead} ahead, {} files, {}",
+                "{branch}: {ahead} ahead, {} files, {}",
                 files.len(),
                 if running { "running" } else { "idle" }
             ));
         }
-        Payload::TaskMerged {
-            session_id,
-            ok,
-            summary,
-        } => {
+        Payload::TaskMerged { ok, summary, .. } => {
             vm.last_note = Some(if ok {
-                format!("merged task {session_id}: {summary}")
+                format!("merged: {summary}")
             } else {
                 format!("merge aborted: {summary}")
             });

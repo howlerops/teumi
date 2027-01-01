@@ -126,11 +126,14 @@ pub(crate) fn find(
     commands: &[String],
 ) -> Vec<Corner> {
     let mut found = Vec::new();
-    for (path, before, after) in changed_since_last_prompt(events, working_dir) {
-        let known = Path::new(&path).extension().and_then(|e| e.to_str());
-        if known.is_some_and(|e| CODE.contains(&e.to_ascii_lowercase().as_str())) {
-            in_file(&path, &before, after.as_deref(), &mut found);
-        }
+    let mut changed = changed_since_last_prompt(events, working_dir);
+    changed.retain(|(path, ..)| {
+        let known = Path::new(path).extension().and_then(|e| e.to_str());
+        known.is_some_and(|e| CODE.contains(&e.to_ascii_lowercase().as_str()))
+    });
+    renamed(&mut changed);
+    for (path, before, after) in changed {
+        in_file(&path, &before, after.as_deref(), &mut found);
     }
     for command in commands.iter().filter(|c| c.contains("--no-verify")) {
         found.push(Corner {
@@ -140,6 +143,47 @@ pub(crate) fn find(
         });
     }
     found
+}
+
+/// A file that is gone and a new one that holds most of its words are one
+/// file with another name: what the old one held stood there before.
+fn renamed(changed: &mut Vec<(String, String, Option<String>)>) {
+    let gone = |(_, before, after): &(String, String, Option<String>)| {
+        after.is_none() && !before.trim().is_empty()
+    };
+    while let Some((old, new)) = changed
+        .iter()
+        .enumerate()
+        .filter(|(_, file)| gone(file))
+        .find_map(|(old, (_, before, _))| {
+            let new = changed.iter().position(|(_, was, now)| {
+                was.is_empty() && now.as_ref().is_some_and(|now| alike(before, now))
+            })?;
+            Some((old, new))
+        })
+    {
+        changed[new].1 = std::mem::take(&mut changed[old].1);
+        changed.remove(old);
+    }
+}
+
+/// Whether at least half of the words of either text are in the other one
+/// too, as often: the share at which git calls it a rename. Words and not
+/// lines, since a rename often goes through every line.
+fn alike(a: &str, b: &str) -> bool {
+    let words = |text: &str| {
+        let mut count: HashMap<String, usize> = HashMap::new();
+        let split = text.split(|c: char| !c.is_alphanumeric());
+        for word in split.filter(|word| !word.is_empty()) {
+            *count.entry(word.to_string()).or_default() += 1;
+        }
+        count
+    };
+    let (a, b) = (words(a), words(b));
+    let both = |(word, n): (&String, &usize)| b.get(word).map_or(0, |m| *n.min(m));
+    let shared: usize = a.iter().map(both).sum();
+    let most = a.values().sum::<usize>().max(b.values().sum());
+    most > 0 && shared * 2 >= most
 }
 
 fn in_file(path: &str, before: &str, after: Option<&str>, found: &mut Vec<Corner>) {
@@ -334,6 +378,47 @@ mod tests {
             ["t.rs: deleted, with 2 tests in it"]
         );
         assert!(whys("t.rs", two, Some(&format!("// moved\n{two}"))).is_empty());
+    }
+
+    #[test]
+    fn a_renamed_file_is_not_a_deleted_one() {
+        let test = |name: &str| {
+            let one = |of: &str| {
+                let calls = format!("    b := New{name}()\n    b.Add(\"tea\", 2)\n");
+                format!("func Test{name}{of}(t *testing.T) {{\n{calls}    // TODO: more\n}}\n")
+            };
+            format!(
+                "package shop\n\n{}{}{}",
+                one("Add"),
+                one("Sum"),
+                one("Total")
+            )
+        };
+        let file = |path: &str, before: &str, after: Option<String>| {
+            (path.to_string(), before.to_string(), after)
+        };
+        let whys = |mut changed: Vec<(String, String, Option<String>)>| {
+            renamed(&mut changed);
+            let mut found = Vec::new();
+            for (path, before, after) in &changed {
+                in_file(path, before, after.as_deref(), &mut found);
+            }
+            let line = |c: Corner| format!("{}: {}", c.at, c.why);
+            found.into_iter().map(line).collect::<Vec<_>>()
+        };
+        let old = || file("basket_test.go", &test("Basket"), None);
+        // Its old TODOs are no new ones either.
+        let new = file("cart_test.go", "", Some(test("Cart")));
+        assert!(whys(vec![new, old()]).is_empty());
+        // One test less on the way is told, at its new place.
+        let mut half = test("Cart");
+        half.truncate(half.rfind("func").unwrap());
+        let got = whys(vec![old(), file("cart_test.go", "", Some(half))]);
+        assert_eq!(got, ["cart_test.go: a test fewer than before"]);
+        // Another file is another file.
+        let other = "package shop\n\nfunc TestNothing(t *testing.T) {}\n".to_string();
+        let got = whys(vec![old(), file("cart_test.go", "", Some(other))]);
+        assert_eq!(got, ["basket_test.go: deleted, with 3 tests in it"]);
     }
 
     #[test]

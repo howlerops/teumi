@@ -152,6 +152,51 @@ impl Word {
     }
 }
 
+/// These write with no option there is, whatever else is on the line.
+const READERS: [&str; 41] = [
+    "ls",
+    "cat",
+    "tac",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "egrep",
+    "fgrep",
+    "pwd",
+    "which",
+    "type",
+    "stat",
+    "du",
+    "df",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "test",
+    "whoami",
+    "uname",
+    "id",
+    "cut",
+    "tr",
+    "diff",
+    "cmp",
+    "comm",
+    "nl",
+    "column",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "cd",
+    "nproc",
+    "ps",
+    "md5sum",
+    "sha256sum",
+    "shasum",
+    "jq",
+];
+
 fn part_looks(words: &[Word]) -> Result<(), String> {
     let (first, rest) = words.split_first().ok_or("the command is empty")?;
     let name = first.text.as_str();
@@ -160,52 +205,11 @@ fn part_looks(words: &[Word]) -> Result<(), String> {
     if first.dynamic {
         return no(name);
     }
-    // These write with no option there is.
-    const READERS: [&str; 41] = [
-        "ls",
-        "cat",
-        "tac",
-        "head",
-        "tail",
-        "wc",
-        "grep",
-        "egrep",
-        "fgrep",
-        "pwd",
-        "which",
-        "type",
-        "stat",
-        "du",
-        "df",
-        "echo",
-        "printf",
-        "true",
-        "false",
-        "test",
-        "whoami",
-        "uname",
-        "id",
-        "cut",
-        "tr",
-        "diff",
-        "cmp",
-        "comm",
-        "nl",
-        "column",
-        "basename",
-        "dirname",
-        "realpath",
-        "readlink",
-        "cd",
-        "nproc",
-        "ps",
-        "md5sum",
-        "sha256sum",
-        "shasum",
-        "jq",
-    ];
     if READERS.contains(&name) {
         return Ok(());
+    }
+    if name == "xargs" {
+        return xargs_looks(rest);
     }
     // The others have options that write or start something.
     if any(&Word::may_be_an_option) {
@@ -234,6 +238,37 @@ fn part_looks(words: &[Word]) -> Result<(), String> {
         true => no(name),
         false => Ok(()),
     }
+}
+
+/// What `xargs` runs gets words that nobody knows here, and a file may be called
+/// `-delete` or `--pre=x`. So it runs only [`READERS`], after options that do no
+/// more than cut its input into calls.
+fn xargs_looks(words: &[Word]) -> Result<(), String> {
+    let count = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+    // Not any mark: with `-I cat cat` the input would name the program.
+    let mark = |word: &str| matches!(word, "{}" | "%" | "@");
+    let mut words = words.iter().map(|w| w.text.as_str());
+    let refused = |what: &str| Err(format!("`xargs {what}` may change something"));
+    while let Some(word) = words.next() {
+        if matches!(word, "-0" | "-r" | "--null" | "--no-run-if-empty") {
+            continue;
+        }
+        let takes: &dyn Fn(&str) -> bool = match word.get(..2) {
+            Some("-n" | "-L" | "-P") => &count,
+            Some("-I") => &mark,
+            _ if READERS.contains(&word) => return Ok(()),
+            _ => return refused(word),
+        };
+        let value = match &word[2..] {
+            "" => words.next().unwrap_or_default(),
+            joined => joined,
+        };
+        if !takes(value) {
+            return refused(word);
+        }
+    }
+    // With no program it is `echo`.
+    Ok(())
 }
 
 /// `80p`, `1,80p`, `10,$p`.
@@ -342,6 +377,13 @@ mod tests {
             "du -sh * | sort -rh | head",
             "date +%Y; uname -a",
             "ls >/dev/null 2>&1",
+            "find . -name '*.py' | xargs cat",
+            "find . -type f -not -path './.git/*' -print0 | xargs -0 -r wc -l | sort -n",
+            "git ls-files | xargs grep -n 'def '",
+            "ls | xargs -n1 -P 4 head -5",
+            "ls | xargs -I{} cat src/{}",
+            "ls | xargs -I % echo % is here",
+            "ls | xargs",
         ] {
             assert_eq!(only_looks(command), Ok(()), "{command}");
         }
@@ -368,6 +410,33 @@ mod tests {
             "(rm x)",
             "ls & rm x",
             "ls | xargs rm",
+            "ls | xargs -0 rm",
+            "ls | xargs -n1 rm cat",
+            "ls | xargs sh -c 'rm x'",
+            "ls | xargs -I{} sh -c 'cat {}'",
+            "ls | xargs -I{} {} x",
+            "ls | xargs -I cat cat x",
+            "ls | xargs -Icat cat x",
+            "ls | xargs -i cat x",
+            "ls | xargs -n rm cat",
+            "ls | xargs -n",
+            "ls | xargs -0r cat",
+            "ls | xargs -a f cat",
+            "ls | xargs -J % cat %",
+            "ls | xargs --replace=cat cat x",
+            "ls | xargs $CMD x",
+            "ls | xargs ${CMD} x",
+            "ls | xargs {rm,x}",
+            "ls | xargs xargs rm",
+            "ls | xargs env rm",
+            "ls | xargs find",
+            "ls | xargs rg foo",
+            "ls | xargs sort",
+            "ls | xargs git log",
+            "ls | xargs sed -n 1,5p",
+            "ls | xargs cat > out",
+            "ls | xargs cat | tee out",
+            "ls | xargs \u{e9}\u{e9} x",
             "ls | tee out",
             "ls; sh x.sh",
             "$CMD x",
