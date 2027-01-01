@@ -506,3 +506,106 @@ async fn the_self_check_goes_by_the_plan_of_the_run() {
         "{ask}"
     );
 }
+
+/// Planning that ended in questions, and a "go ahead" that answers none: the
+/// plan is recorded before the work, and gets its review there.
+#[tokio::test]
+async fn a_go_ahead_without_a_plan_records_one_and_has_it_reviewed() {
+    let turns = vec![say("Which colours may a note have?")];
+    let (mut engine, models) = engine(lead(turns), reviewed(PlanReview::Auto, Phase::Plan));
+    let id = engine.run_task("notes get a colour").await.unwrap();
+    let id = id.session_id;
+    engine.config.phase = Phase::Build;
+    engine.config.live = Default::default();
+    let steps = [
+        "any colour",
+        "old notes are grey",
+        "print as today",
+        "test it",
+    ];
+    let work = [plan(&steps), write("a.rs"), say("Built.")];
+    models.lead.lock().unwrap().extend(work);
+    let run = engine.run_task_resuming(id, "go ahead").await.unwrap();
+    assert_eq!(run.answer, "Built.");
+
+    let told = models.told();
+    assert!(told[1].starts_with("Phase: build"), "{}", told[1]);
+    assert!(told[1].contains("No plan was recorded."), "{}", told[1]);
+    // Once it is there, nobody asks for it any more.
+    assert!(told[2].contains("any colour") && !told[2].contains("No plan was"));
+    let readers = models.asked_by(READER);
+    assert_eq!(readers.len(), 3);
+    let shown = &readers[0].messages[0].content;
+    assert!(shown.contains("notes get a colour"), "{shown}");
+
+    // The next message is work like any other.
+    models.lead.lock().unwrap().push_back(say("Sure."));
+    engine.run_task_resuming(id, "thanks").await.unwrap();
+    assert!(!models.told().pop().unwrap().contains("No plan was"));
+}
+
+/// A plan that was built is no plan for what is planned next.
+#[tokio::test]
+async fn planning_after_a_finished_plan_asks_as_the_first_time() {
+    let turns = vec![plan(&["+add x"]), say("Done.")];
+    let (mut engine, models) = engine(lead(turns), EngineConfig::default());
+    let id = engine.run_task("add x").await.unwrap().session_id;
+    engine.config.phase = Phase::Plan;
+    engine.config.live = Default::default();
+    models.lead.lock().unwrap().push_back(say("Which y?"));
+    engine.run_task_resuming(id, "now y").await.unwrap();
+    let told = models.told().pop().unwrap();
+    assert!(told.contains("Then ask the user everything else"), "{told}");
+}
+
+/// A reviewer looks at the goal once it is claimed, and a run that waits for
+/// the user has nothing to claim: the lead does not look again on its own.
+#[tokio::test]
+async fn a_goal_needs_no_self_check() {
+    let config = EngineConfig {
+        self_check_on_finish: true,
+        ..EngineConfig::default()
+    };
+    let turns = vec![
+        write("a.rs"),
+        write("b.rs"),
+        say("Two of three.\nGOAL BLOCKED: the price of the lamp"),
+    ];
+    let (engine, models) = engine(judged(turns, &["VERDICT: PASS"]), config);
+    let run = engine.run_task("/goal all prices are in").await.unwrap();
+    assert!(matches!(run.goal, Some(GoalEnd::Blocked(_))));
+    let more = [write("a.rs"), write("b.rs"), say("All in.\nGOAL COMPLETE")];
+    models.lead.lock().unwrap().extend(more);
+    let run = engine.run_task_resuming(run.session_id, "it is 3900");
+    assert_eq!(run.await.unwrap().goal, Some(GoalEnd::Met));
+    let told = models.told();
+    assert!(!told.iter().any(|t| t.starts_with("Before finishing:")));
+}
+
+/// Whether work goes by a spec is read off what the user wrote. A plan that
+/// says to bring a README up to date is no such word.
+#[tokio::test]
+async fn the_files_a_plan_names_do_not_make_it_go_by_a_spec() {
+    for (asked, checks) in [("add x", 0), ("add x as SPEC.md says", 1)] {
+        let steps = ["add x", "say so in README.md"];
+        let (mut engine, models) = engine(
+            lead(vec![plan(&steps), say("Plan.")]),
+            reviewed(PlanReview::Off, Phase::Plan),
+        );
+        engine.config.spec_checks = teumi_core::SpecChecks::Auto;
+        let id = engine.run_task(asked).await.unwrap().session_id;
+        engine.config.phase = Phase::Build;
+        engine.config.live = Default::default();
+        let work = [
+            write("a.rs"),
+            plan(&["+add x", "+say so in README.md"]),
+            say("Added."),
+            say("Rules hold."),
+        ];
+        models.lead.lock().unwrap().extend(work);
+        engine.run_task_resuming(id, "go ahead").await.unwrap();
+        let told = models.told();
+        let spec = told.iter().filter(|t| t.starts_with("Spec check:"));
+        assert_eq!(spec.count(), checks, "{asked}: {told:?}");
+    }
+}

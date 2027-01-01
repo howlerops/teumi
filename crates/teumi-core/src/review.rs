@@ -174,13 +174,16 @@ pub fn changed_line_count(diff: &str) -> usize {
 
 /// Whether the task text cites a spec or contract: it names a doc file
 /// (`SPEC.md`, `docs/MIGRATION.md`) or uses the words spec, specification,
-/// contract or invariant.
+/// contract or invariant. The name of a table or of code is no such word:
+/// `contracts.csv` holds customers, and `cart.spec.ts` tests.
 pub fn task_cites_spec(task: &str) -> bool {
     if !referenced_spec_paths(task, "").is_empty() {
         return true;
     }
     task.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
+        .split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;:".contains(c))
+        .filter(|word| !names_data_or_code(word))
+        .flat_map(|word| word.split(|c: char| !c.is_ascii_alphanumeric()))
         .any(|w| {
             matches!(
                 w,
@@ -193,6 +196,15 @@ pub fn task_cites_spec(task: &str) -> bool {
                     | "invariants"
             )
         })
+}
+
+fn names_data_or_code(word: &str) -> bool {
+    let word = word.trim_end_matches(['.', '!', '?']);
+    let end = word.rsplit_once('.').map_or("", |(_, end)| end);
+    let text = ["txt", "adoc", "pdf", "html", "yaml", "yml", "json", "proto"];
+    (1..=5).contains(&end.len())
+        && end.chars().all(|c| c.is_ascii_alphanumeric())
+        && !text.contains(&end)
 }
 
 /// The leading doc comment of a source file (`//!`, `///`, `//`, `#`, a
@@ -2114,6 +2126,11 @@ mod gate_helper_tests {
         assert!(task_cites_spec("keep the invariants"));
         assert!(!task_cites_spec("rename foo to bar and fix the typo"));
         assert!(!task_cites_spec("respect the specific case"));
+        assert!(task_cites_spec("go by contract.yaml"));
+        assert!(task_cites_spec("It breaks the contract."));
+        assert!(!task_cites_spec(
+            "contracts.csv stays, and so does cart.spec.ts."
+        ));
     }
 }
 

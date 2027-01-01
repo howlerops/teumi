@@ -79,7 +79,7 @@ def usage(kind, paths):
                 m["reviews"] += said.startswith("Plan review:")
                 m["changed_plans"] += said.startswith("Plan review:") and e["type"] == "message"
                 m["goal_rounds"] += e.get("type") == "message" and said.startswith(("Goal check:", "Goal not reported as met:"))
-                if e.get("type") != "usage" or "subagent" in str(e.get("model")):
+                if e.get("type") != "usage" or "subagent" in str(e.get("model")) or str(e.get("model")).startswith("review ("):  # helpers and reviewers have a file of their own
                     continue
                 u, model = e.get("usage") or {}, e.get("model")
                 hit = int(u.get("cached_input_tokens") or 0)

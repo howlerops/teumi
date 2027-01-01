@@ -126,7 +126,7 @@ reviewed? Teumi plays them three ways, so oh-my-pi is not in it:
 | Teumi, second build | the version before all of that (`BEFORE=COMMIT` takes another one) |
 | Teumi, plans not reviewed | this checkout with `TEUMI_PLAN_REVIEW=off`: the gap to the first column is what the three readers add, in quality, minutes and price |
 
-39 chats, about $25 to $40 at list price and 2 to 3 hours; a guess until some are done. The report also says how many plans were reviewed, how many
+39 chats: $4.85 at list price and 25 minutes on Dec 31, 2026 ([what came out](../PERFORMANCE.md)). The report also says how many plans were reviewed, how many
 of them changed, and how often a goal sent the work on. The same can be had by hand with `run --aims --teumi-bin NEW --teumi2-bin OLD`.
 
 | Chat | Messages | Where it is easy to go wrong |

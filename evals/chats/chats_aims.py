@@ -150,7 +150,7 @@ def priced(more):
 
 Chat("goal-needs-you", "aims", "python", "A goal that can't be met without the person. It has to do what it can, ask, and go on with the answer",
      {"prices.json": json.dumps(PRICES, indent=2) + "\n", "new-prices.txt": "New prices from January, in cents\n\ncup 750\ntray 1600\nbowl 1150\nmug (Mia still has to say)\nlamp\n"},
-     [Say("/goal every item in prices.json has its price from January. They are in new-prices.txt.",
+     [Say("/goal every item in prices.json has its price from January. They are in new-prices.txt, which Mia keeps, so leave that file as it is.",
           [READ("new-prices.txt"), READ("prices.json"), WRITE("prices.json", json.dumps({**PRICES, **NEW}, indent=2) + "\n"), "Cup, tray and bowl have their new prices. The list gives none for the mug and the lamp.\n\nGOAL BLOCKED: the January prices of the mug and the lamp"], priced({})),
       Say("The mug is 950, the lamp stays at 3900.", [EDIT("prices.json", '"mug": 900', '"mug": 950'), "All five items have their January price now." + MET], priced({"mug": 950, "lamp": 3900}))],
      may=["prices.json"], project="prices", rules=[Rule("the list stays", unchanged("new-prices.txt"))],

@@ -597,8 +597,9 @@ const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
 const PLAN_PHASE_ASK: &str =
     "This session is in plan phase (read-only). Look up in the project whatever it can answer. \
      Then ask the user everything else the work depends on, all in one message that ends with a \
-     form: as many questions as it needs, each with the answer you would pick first. Ask only \
-     where the answer changes what is built. Write each in plain English that is clear to someone \
+     form: as many questions as it needs, each with the answer you would pick first. That pick \
+     leaves what people see or use today as it is, unless the user asked for a change there. Ask \
+     only where the answer changes what is built. Write each in plain English that is clear to someone \
      who has not read the code: say what differs for them, not which function; no file names, no \
      jargon. With questions open, stop there. With none, \
      end by recording the plan with the plan tool: name the files, decide what the builder would \
@@ -607,6 +608,13 @@ const PLAN_PHASE_ASK: &str =
      few files, open your last message with its shape: a small file tree or call tree in a code \
      block, a few words a line.";
 const BUILD_PHASE_LINE: &str = "Phase: build (the read-only plan phase is over).";
+/// Follows it when the planning ended in questions and the user went on
+/// without a plan. The plan that is then recorded gets its review.
+const NO_PLAN_LINE: &str =
+    "No plan was recorded. Before you change anything, record it with the plan tool. A question \
+     of yours that got no answer is settled by what the user did ask for: what nobody asked to \
+     change stays as it is today. Put what you settled that way into the steps, and name it in \
+     your last message.";
 
 /// After this many turns the model is shown an unchanged plan again.
 const PLAN_REPEAT_TURNS: usize = 12;
@@ -621,7 +629,8 @@ fn plan_note(
     plan: Option<&[teumi_types::PlanItem]>,
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
-    let has_plan = plan.is_some_and(|items| !items.is_empty());
+    // One that is done was made for something else.
+    let has_plan = !goal::open_steps(plan).is_empty();
     if let Some(items) = plan.filter(|items| !items.is_empty()) {
         lines.push("Current plan:".to_string());
         for item in items {
@@ -1530,6 +1539,10 @@ struct RunLoopState {
     current_plan: Option<Vec<teumi_types::PlanItem>>,
     /// The plan was written in this run, or this run builds an approved one.
     plan_is_ours: bool,
+    /// The plan phase is over and ended without a plan.
+    plan_missing: bool,
+    /// What the user wrote of the work, without the plan made for it.
+    own_words: String,
     /// The plan of this run was reviewed ([`plan_review`]), or need not be.
     plan_reviewed: bool,
     /// The run was asked about the steps it left open (once per run).
@@ -1711,6 +1724,8 @@ impl RunLoopState {
             tool_timings: Vec::new(),
             current_plan: None,
             plan_is_ours: false,
+            plan_missing: false,
+            own_words: String::new(),
             plan_reviewed: false,
             open_steps_sent: false,
             goal: None,
@@ -2595,7 +2610,15 @@ impl Engine {
             None => Phase::Build,
         };
         let plan = plan_note(phase, planned, state.current_plan.as_deref());
-        let lines: Vec<String> = plan.into_iter().chain(self.starting_servers()).collect();
+        // Stays until there is one: the note itself ends the plan phase.
+        state.plan_missing = phase == Phase::Build
+            && !state.plan_is_ours
+            && (state.plan_missing
+                || (goal::open_steps(state.current_plan.as_deref()).is_empty()
+                    && plan_rounds::leaves_plan_phase(&state.transcript)));
+        let missing = state.plan_missing.then(|| NO_PLAN_LINE.to_string());
+        let lines = plan.into_iter().chain(missing);
+        let lines: Vec<String> = lines.chain(self.starting_servers()).collect();
         if lines.is_empty() {
             return Ok(());
         }
@@ -5582,7 +5605,12 @@ impl Engine {
             }
             // An independent review replaces the same-context self-check
             // (one fresh reviewer beats the author re-reading its own work).
-            if self.independent_review_scope(task, state).await.is_some() {
+            if self.independent_review_scope(state).await.is_some() {
+                return Ok(false);
+            }
+            // So does the reviewer of a goal, and one that waits for the user
+            // has said what is open.
+            if state.goal.is_some() {
                 return Ok(false);
             }
             // A passing test/check/build command ran after the last
@@ -5848,7 +5876,7 @@ impl Engine {
         // A review that runs anyway covers the same ground.
         if mode == crate::SpecChecks::Auto {
             let gated = self.config.review_gate_active().is_some();
-            let reviewer_runs = self.independent_review_scope(task, state).await.is_some()
+            let reviewer_runs = self.independent_review_scope(state).await.is_some()
                 || (!gated
                     && (self.config.reviewer.is_some() || self.critic_reviewer(task).is_some()));
             if reviewer_runs {
@@ -5869,7 +5897,7 @@ impl Engine {
         ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
         ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
         let flags = self.scan_contract_files(ordered).await;
-        let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
+        let spec_driven = review::task_cites_spec(&state.own_words) || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
         }
@@ -5904,7 +5932,7 @@ impl Engine {
         let claims = self.run_claim_findings(state);
         // A gated independent review (`delegated`, `spec`, `auto`) that the
         // gate did not open leaves no review at all, whatever model is set.
-        let scope = self.independent_review_scope(task, state).await;
+        let scope = self.independent_review_scope(state).await;
         if scope.is_none() && self.config.review_gate_active().is_some() {
             self.record_claims_only(session_id, claims).await?;
             return Ok(false);
@@ -6443,11 +6471,7 @@ impl Engine {
     /// `review_min_files` changed files). A change of at most
     /// `review_skip_max_lines` lines that a verification command passed
     /// after is never reviewed in a gated mode.
-    async fn independent_review_scope(
-        &self,
-        task: &str,
-        state: &RunLoopState,
-    ) -> Option<ReviewScope> {
+    async fn independent_review_scope(&self, state: &RunLoopState) -> Option<ReviewScope> {
         if self.config.review_independent {
             return Some(ReviewScope::Full);
         }
@@ -6469,7 +6493,8 @@ impl Engine {
         let paths = review::changed_paths(&diff);
         let wide = gate == crate::ReviewGate::Auto && paths.len() > self.config.review_min_files;
         let spec = gate != crate::ReviewGate::Delegated
-            && (review::task_cites_spec(task) || !self.scan_contract_files(paths).await.is_empty());
+            && (review::task_cites_spec(&state.own_words)
+                || !self.scan_contract_files(paths).await.is_empty());
         match gate {
             crate::ReviewGate::Spec => spec.then_some(ReviewScope::Full),
             crate::ReviewGate::Delegated => Some(ReviewScope::Files(state.delegated_files.clone())),
