@@ -150,6 +150,8 @@ class Agent:
             text = (u.get("content") or {}).get("text") or ""
             t["said"] += text
             t["last"] += text
+        elif kind == "plan":
+            t["plan"] = "\n".join(str(e.get("content")) for e in u.get("entries") or [])
         elif kind in ("tool_call", "tool_call_update"):
             call = t["calls"].setdefault(u.get("toolCallId"), {"kind": "", "title": "", "input": "", "status": ""})
             for k in ("kind", "title", "status"):
@@ -218,4 +220,4 @@ class Agent:
 
 
 def blank():
-    return {"said": "", "last": "", "calls": {}, "first": None, "seconds": 0.0, "error": "", "stop": "", "why": "", "waits": []}
+    return {"said": "", "last": "", "plan": "", "calls": {}, "first": None, "seconds": 0.0, "error": "", "stop": "", "why": "", "waits": []}

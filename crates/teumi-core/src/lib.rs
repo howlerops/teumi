@@ -51,6 +51,7 @@ pub mod parallel;
 pub mod pause;
 pub mod permissions;
 mod plan_looks;
+pub mod plan_review;
 pub mod remembered;
 pub mod review;
 pub mod rewind;
@@ -467,6 +468,9 @@ pub struct TurnRequest {
 pub struct RunPlace {
     pub prompt: std::sync::Arc<str>,
     pub turns: u32,
+    /// The harness has sent the model on since, with what a reviewer found
+    /// or because its goal is not met: that message, and the turns after it.
+    pub sent_on: Option<(std::sync::Arc<str>, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -614,6 +618,16 @@ pub trait SessionStore: Send + Sync {
     /// kept.
     fn save_model_pick(&self, id: SessionId, pick: Option<teumi_types::ModelPick>) -> Result<()> {
         let _ = (id, pick);
+        Ok(())
+    }
+    /// What the session works toward (`/goal`), if anything. Default: nothing.
+    fn saved_goal(&self, id: SessionId) -> Option<String> {
+        let _ = id;
+        None
+    }
+    /// Save the goal of a session; `None` takes it off. Default: not kept.
+    fn save_goal(&self, id: SessionId, goal: Option<String>) -> Result<()> {
+        let _ = (id, goal);
         Ok(())
     }
     /// Whether the session only plans. Default: nothing saved.
@@ -1499,6 +1513,17 @@ pub struct EngineConfig {
     /// many changed lines is not reviewed once a verification command passed
     /// after it. Default 3.
     pub review_skip_max_lines: usize,
+    /// `[review] plan`: which plans readers in fresh contexts look at before
+    /// they are built from ([`plan_review`]). Default [`PlanReview::Off`];
+    /// the binary turns it on for tasks that are not simple.
+    ///
+    /// [`PlanReview::Off`]: plan_review::PlanReview::Off
+    pub plan_review: plan_review::PlanReview,
+    /// The goal a session gets with its next task ([`goal`]; `--goal`, and
+    /// what a client holds). `None` (default) leaves the session's own.
+    pub goal: Option<String>,
+    /// Rounds a run spends on a goal ([`goal::DEFAULT_ROUNDS`]).
+    pub goal_rounds: u32,
     /// `[pair] policy = "auto"` (pair mode only): after a turn whose tool
     /// output shows at least this many independent units (failing test files,
     /// search-hit files), send the lead ONE steer suggesting a parallel
@@ -1812,6 +1837,9 @@ impl Default for EngineConfig {
             delegation_policy: None,
             intercom: None,
             review_max_rounds: None,
+            plan_review: plan_review::PlanReview::Off,
+            goal: None,
+            goal_rounds: goal::DEFAULT_ROUNDS,
             review_diff_source: None,
             sandbox: SandboxPolicy::Off,
             approver: None,

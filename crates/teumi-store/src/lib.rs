@@ -251,6 +251,7 @@ impl Inner {
             forked_from: None,
             approval_mode: Some(ApprovalMode::Ask.word().to_string()),
             model_pick: None,
+            goal: None,
             plan_state: Default::default(),
             pinned: false,
             agent_of: None,
@@ -336,6 +337,7 @@ impl Inner {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
+            meta.goal = disk.goal;
             meta.plan_state = disk.plan_state;
             // A rename or pin from another process stands.
             meta.title = disk.title;
@@ -516,6 +518,7 @@ impl Inner {
             forked_from: None,
             approval_mode: self.new_session_mode.clone(),
             model_pick: None,
+            goal: None,
             plan_state: Default::default(),
             pinned: false,
             agent_of: None,
@@ -660,6 +663,7 @@ impl Inner {
             meta.message_count = meta.message_count.max(disk.message_count);
             meta.approval_mode = disk.approval_mode;
             meta.model_pick = disk.model_pick;
+            meta.goal = disk.goal;
             meta.plan_state = disk.plan_state;
             // A fork sets its own title just before this; a rename or pin
             // from another process stands too.
@@ -767,6 +771,7 @@ impl JsonlSessionStore {
             forked_from: None,
             approval_mode: None,
             model_pick: None,
+            goal: None,
             plan_state: Default::default(),
             pinned: false,
             agent_of: None,
@@ -920,6 +925,14 @@ impl SessionStore for JsonlSessionStore {
     }
 
     /// Read from the file, not the cache: another process may have set it.
+    fn saved_goal(&self, id: SessionId) -> Option<String> {
+        self.inner.read_meta(id).ok()?.goal
+    }
+
+    fn save_goal(&self, id: SessionId, goal: Option<String>) -> Result<()> {
+        self.inner.set_kept_sync(id, |meta| meta.goal = goal)
+    }
+
     fn saved_plan_state(&self, id: SessionId) -> PlanState {
         self.inner
             .read_meta(id)

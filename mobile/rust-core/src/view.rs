@@ -1514,11 +1514,14 @@ pub fn setting_note(vm: &SessionViewModel, patch: &ConfigPatch) -> Option<String
         });
     }
     if let Some(goal) = &patch.goal {
-        return Some(match (goal.trim(), vm.goal.trim()) {
-            ("", "") => "no goal is set: /goal and what must be true at the end".into(),
-            ("", was) => format!("goal taken off: {was}"),
-            _ => format!("goal set: every message works toward it{when}, /goal takes it off"),
-        });
+        return match (goal.trim(), vm.goal.trim()) {
+            // `/goal <text>` is a message, and one that is met is told of at
+            // the end of the work: both say so in the conversation.
+            _ if vm.running => None,
+            ("", "") => Some("no goal is set: /goal and what must be true at the end".into()),
+            ("", was) => Some(format!("goal taken off: {was}")),
+            _ => Some("goal set: work goes on until it is true, /goal off ends it".into()),
+        };
     }
     None
 }

@@ -110,6 +110,7 @@ pub async fn handoff(
     let patch = ConfigPatch {
         model: pick.as_ref().map(|pick| pick.model.clone()),
         provider: pick.map(|pick| pick.provider),
+        goal: state.store.saved_goal(id),
         style: config.style.as_ref().map(|style| style.name.clone()),
         effort: config.effort,
         approval_mode: state

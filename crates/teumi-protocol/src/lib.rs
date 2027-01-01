@@ -1141,7 +1141,8 @@ pub struct ConfigPatch {
     /// Echoed in `ConfigChanged`; `LiveState.style` reports the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
-    /// Standing goal prepended to submitted tasks (the /goal command).
+    /// What the session works toward, from its next task on; "" takes it off.
+    /// A task `/goal <text>` sets it as well.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
     /// The run phase for future runs: `plan` (read-only) or `build`.
@@ -1729,7 +1730,7 @@ pub struct LiveState {
     /// `ServingWire::auto`. Omitted when false, and by older servers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub model_auto: bool,
-    /// Standing goal (the /goal command).
+    /// What the session works toward (`/goal`); "" without one.
     pub goal: String,
     /// Messages held for the next run, front first (see `Enqueue`). UI
     /// effect: the queue chips above the composer; `QueueChanged` replaces
@@ -2260,6 +2261,7 @@ impl From<WireRunSummary> for RunSummary {
         Self {
             // Not on the wire: a client reads it from the run's last trace.
             stop_label: "end_turn",
+            goal: None,
             session_id: w.session_id,
             answer: w.answer,
             turns: w.turns,
@@ -3428,6 +3430,7 @@ mod tests {
             usage: Usage::default(),
             models_used: vec!["m".into()],
             stop_label: "end_turn",
+            goal: None,
         };
         let wire = WireRunSummary::from(&summary);
         let back: RunSummary = wire.into();

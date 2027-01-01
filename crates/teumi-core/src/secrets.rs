@@ -411,6 +411,15 @@ impl SessionStore for CleanStore {
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> Result<SessionId> {
         self.inner.fork_at(from, turn).await
     }
+
+    fn saved_goal(&self, id: SessionId) -> Option<String> {
+        self.inner.saved_goal(id)
+    }
+
+    fn save_goal(&self, id: SessionId, goal: Option<String>) -> Result<()> {
+        let goal = goal.map(|text| self.secrets.clean_text(&text).unwrap_or(text));
+        self.inner.save_goal(id, goal)
+    }
 }
 
 #[cfg(test)]
@@ -509,6 +518,7 @@ mod tests {
             place: Some(crate::RunPlace {
                 prompt: format!("use {VALUE}").into(),
                 turns: 0,
+                sent_on: None,
             }),
         };
         provider.turn(Arc::new(req)).await.unwrap();

@@ -15,12 +15,16 @@ green run you watched is.
    verify command, the app itself).
 2. Read the output - exit code AND body. A command that errored while
    you summarized it as passing is the cardinal failure.
-3. If verification covers only part of the claim, say exactly which
+3. For something people see or use, run the program itself as they would:
+   start it, call it, open it. Passing tests are not that. For a bug, show
+   the same steps failing before and working after.
+4. If verification covers only part of the claim, say exactly which
    part: "tests pass; I did not run the app manually."
 
 ## Language rules
 
 - "I did X and verified Y" only with evidence in hand.
+- Seen, concluded and guessed are three things: say which one it is.
 - Unknowns get stated as unknowns - not glossed, not assumed.
 - A partial claim honestly scoped beats a complete claim you can't back.
 

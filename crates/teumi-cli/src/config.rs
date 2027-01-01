@@ -617,6 +617,10 @@ pub struct ReviewConfig {
     /// delegate call (pair partner or any sub-agent) changed files: scoped to
     /// those files and their contract docs, with a smaller budget.
     pub independent: Option<IndependentReview>,
+    /// `"auto"` (default), `"always"` or `"off"`: readers in fresh contexts
+    /// look at a plan before it is built from, and the agent updates it
+    /// ([`teumi_core::plan_review`]). `auto` leaves out plans of simple tasks.
+    pub plan: Option<PlanReviewMode>,
     /// Model for the review: a model id, or `"partner"` = the pair partner's
     /// (cheaper) model in pair mode, else the lead model. Overrides the
     /// top-level `review_model`.
@@ -630,6 +634,22 @@ pub struct ReviewConfig {
     /// Feedback rounds a review may ask for (default 1). Overrides
     /// `review_max_rounds`.
     pub max_rounds: Option<u32>,
+}
+
+/// `[review] plan`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanReviewMode(pub teumi_core::plan_review::PlanReview);
+
+impl<'de> Deserialize<'de> for PlanReviewMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use teumi_core::plan_review::PlanReview;
+        let word = String::deserialize(d)?;
+        PlanReview::parse(&word).map(Self).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "`[review] plan` must be \"auto\", \"always\" or \"off\", not \"{word}\""
+            ))
+        })
+    }
 }
 
 /// `[review] independent`: `true`, `false`, `"delegated"`, `"spec"` or `"auto"`.

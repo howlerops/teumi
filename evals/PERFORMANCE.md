@@ -260,6 +260,33 @@ price. Eight more chats are kept out of this repository, and nobody tunes on the
 **What it can't show.** With 42 chats each, a gap of 7 or fewer in "right at once" can be luck. Price, minutes and corrections say more, sooner. How to read a
 run is in the [README](chats/README.md#how-to-read-it). Its scores and those of the long benchmark can't be added up.
 
+**Goals and plan reviews (first paid run Dec 31, 2026).** `evals/chats/aims.sh` plays 13 more chats with Teumi before and after goals that a reviewer
+checks, plans that ask first, and plans that three readers review, and once more with those readers off. Eleven are new, with a known mistake each that
+the checks find. One round each, Claude Opus 5.6, about 25 minutes in all:
+
+| | Right at once | Right in the end | Minutes | List price |
+|---|---|---|---|---|
+| Before | 13 of 13 | 13 | 5.9 | $1.24 |
+| With goals, questions and readers | 12 | 13 | 8.2 | $1.92 |
+| The same without readers | 12 | 13 | 8.3 | $1.69 |
+
+The report of that day said $2.27 and $1.78. The kit had counted each reviewer twice, from the chat's log and from its own. Fixed in both kits; older
+runs had no reviewer and stand. What was learned:
+
+- **No chat was hard enough to show a gain.** The version before got all of them right, so the run shows what it costs and not what it is worth. All
+  nine readers and six goal checks said "pass". Harder chats have to come first before the same question is asked again.
+- **Of the $0.68 more, half were the readers ($0.26) and the goal checks ($0.09).** Most of the rest was a check of the rules of a spec that ran after
+  three plans with no spec: it took `README.md` in the plan's own steps, and `contracts.csv`, for one. In two chats it is the difference between two
+  runs of the same build, about $0.07 each time. Now it goes by what the user wrote, and a table or a code file is no spec.
+- **The instructions themselves cost little:** played with the stand-in model, 8% more new input over all 13 chats, half of it the readers'.
+- **A goal had the lead look again right before a reviewer did**, and said twice what it needed from the user. That look is gone.
+- **The one chat that went wrong** (`critique-old-files`): its form recommended a change to the printout that nobody had asked for, and "go ahead"
+  passed for a yes. A recommended answer now leaves what people see as it is. After a "go ahead" with no plan there was none to review either; now
+  one is recorded first.
+- **`goal-needs-you` was unfair:** the person said "I asked you not to touch it" of a file nobody had mentioned. Now the goal says so.
+
+None of these fixes has played with a real model yet. See the [README](chats/README.md#goals-plans-and-their-reviews).
+
 **One thing seen on the way:** when the provider refuses for "too many at once" and asks for one second, omp tries again after about that. Teumi
 waits at least its own growing pause, up to 34 seconds in our trial. With several windows open that can cost minutes. Seen with the stand-in only, not changed.
 

@@ -16,8 +16,8 @@ CHATS = []
 PICTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pictures")
 KINDS = {"rules": "Rules that must hold", "corrections": "Corrections and changes of mind", "questions": "Questions that change nothing", "stops": "Stops and words in between",
          "hands": "Your own edits in between", "git": "Commits and branches", "debugging": "Debugging", "planning": "Plans and lists", "reviews": "Reviews", "pictures": "Pictures",
-         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "visuals": "Charts, tables and forms"}
-APART = {"modes", "visuals"}  # only played when named: what oh-my-pi has here works in other ways
+         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "visuals": "Charts, tables and forms", "aims": "Goals, plans and their reviews"}
+APART = {"modes", "visuals", "aims"}  # only played when named: what oh-my-pi has here works in other ways
 
 
 # ---- what an answer of the reference does: the same actions the stand-in model of evals/deepswe plays ------
@@ -35,6 +35,11 @@ def EDIT(path, old, new):
 
 def WRITE(path, text):
     return ["write", {"path": path, "text": text}]
+
+
+def PLAN(*steps):
+    """Teumi's own list of steps, as its plan tool writes it."""
+    return ["plan", {"items": list(steps), "done": 0, "active": None}]
 
 
 # ---- the steps of a chat ---------------------------------------------------------------------------------
@@ -197,6 +202,7 @@ class Seen:
         self.base = tree(root)   # the project as the person knows it: the start, and their own edits since
         self.first = dict(self.base)
         self.before = dict(self.base)  # as it was before the newest message
+        self.plan = ""  # the steps of the plan as it stands, for an agent that keeps one apart from its words
         self.said, self.answer = "", ""   # all words of the newest answer, and those after its last step
         self.all = []  # (message number, all words) of every answer
         self.calls = []  # every step so far: {"kind", "title", "input"}

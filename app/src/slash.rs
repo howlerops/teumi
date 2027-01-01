@@ -15,6 +15,7 @@
 
 use std::borrow::Cow;
 use std::sync::Mutex;
+use teumi_types::goal::GoalCommand;
 
 use teumi_mobile_core::view::{
     plan_task, PROJECT_COMMAND_ABOUT, SECRET_INLINE_NOTE, SLASH_NEEDS_ARG_PREFIX,
@@ -94,11 +95,6 @@ pub fn project_entries(names: &[CommandWire]) -> Vec<Entry> {
 /// Commands this app serves beyond the shared tables (`SLASH_COMMANDS`
 /// and teumi-view's `APP_COMMANDS`).
 pub const LOCAL: &[Entry] = &[
-    Entry {
-        name: Cow::Borrowed("goal"),
-        usage: Cow::Borrowed("/goal [condition]"),
-        about: Cow::Borrowed("stop condition for long runs"),
-    },
     Entry {
         name: Cow::Borrowed("agent"),
         usage: Cow::Borrowed("/agent [name]"),
@@ -592,6 +588,9 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "reasoning" | "thinking" => UiAction::ToggleReasoning,
         "plan" if args.is_empty() => UiAction::SetPhase(Phase::Plan),
         "plan" => UiAction::Plan(plan_task(args)),
+        "review" | "code-review" if args.split_whitespace().next() == Some("plan") => {
+            UiAction::Send(format!("/review {args}"))
+        }
         "review" | "code-review" => UiAction::Review(args.to_string()),
         "diff" => UiAction::Nav(NavStep::OpenDiff(args.to_string())),
         "release-notes" | "changelog" => page(PageKind::ReleaseNotes),
@@ -622,7 +621,12 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "init" | "learn" | "new-workflow" | "guided-goal" => {
             UiAction::Send(line.trim().to_string())
         }
-        "goal" => UiAction::SetGoal(args.to_string()),
+        // The engine reads it off the task, and keeps it with the session.
+        "goal" => match teumi_types::goal::parse_command(&format!("/goal {args}")) {
+            Some(GoalCommand::Set(goal)) => UiAction::Send(format!("/goal {goal}")),
+            Some(GoalCommand::Clear) => UiAction::SetGoal(String::new()),
+            _ => UiAction::ShowGoal,
+        },
         "agent" | "persona" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenPicker(PickerKind::Agent))
         }
@@ -1077,8 +1081,10 @@ mod tests {
         assert_eq!(run("/sandbox bubblewrap"), UiAction::SetSandbox(SandboxPolicy::Bubblewrap));
         assert_eq!(run("/sandbox bwrap"), UiAction::SetSandbox(SandboxPolicy::Bubblewrap));
         assert_eq!(run("/rc ws://x"), UiAction::RemoteControl("ws://x".into()));
-        assert_eq!(run("/goal ship it"), UiAction::SetGoal("ship it".into()));
-        assert_eq!(run("/goal"), UiAction::SetGoal(String::new()));
+        assert_eq!(run("/goal ship it"), UiAction::Send("/goal ship it".into()));
+        assert_eq!(run("/goal off"), UiAction::SetGoal(String::new()));
+        assert_eq!(run("/goal"), UiAction::ShowGoal);
+        assert_eq!(run("/review plan the undo"), UiAction::Send("/review plan the undo".into()));
         assert_eq!(run("/agent reviewer"), UiAction::SetPersona("reviewer".into()));
         assert_eq!(run("/review"), UiAction::Review(String::new()));
         assert_eq!(run("/changelog"), UiAction::Nav(NavStep::OpenPage(PageKind::ReleaseNotes)));

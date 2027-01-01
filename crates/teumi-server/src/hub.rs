@@ -250,6 +250,16 @@ impl SessionStore for BroadcastingStore {
         self.inner.saved_model_pick(id)
     }
 
+    fn saved_goal(&self, id: SessionId) -> Option<String> {
+        self.inner.saved_goal(id)
+    }
+
+    fn save_goal(&self, id: SessionId, goal: Option<String>) -> teumi_core::Result<()> {
+        self.inner.save_goal(id, goal.clone())?;
+        self.hub.on_goal(id, goal.unwrap_or_default());
+        Ok(())
+    }
+
     fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
         self.inner.saved_plan_state(id)
     }
@@ -411,6 +421,14 @@ impl SessionStore for PinnedCreateStore {
 
     fn saved_model_pick(&self, id: SessionId) -> Option<teumi_types::ModelPick> {
         self.inner.saved_model_pick(id)
+    }
+
+    fn saved_goal(&self, id: SessionId) -> Option<String> {
+        self.inner.saved_goal(id)
+    }
+
+    fn save_goal(&self, id: SessionId, goal: Option<String>) -> teumi_core::Result<()> {
+        self.inner.save_goal(id, goal)
     }
 
     fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
@@ -1987,6 +2005,18 @@ impl SessionHandle {
         self.publish_locked(&mut seq, Payload::Event { event: wire });
     }
 
+    /// Tell the clients of a goal that is new to them.
+    fn show_goal(&self, goal: String) {
+        if std::mem::replace(&mut *lock(&self.goal), goal.clone()) == goal {
+            return;
+        }
+        let patch = ConfigPatch {
+            goal: Some(goal),
+            ..ConfigPatch::default()
+        };
+        self.publish(Payload::ConfigChanged { patch });
+    }
+
     /// The `explain` lines for a hypothetical call under the session's
     /// current permission rules (the wire's `ExplainRule`), joined by
     /// newlines. Read-only.
@@ -2359,7 +2389,13 @@ impl SessionHandle {
             }
         }
         if let Some(goal) = goal_label {
-            *lock(&self.goal) = goal;
+            let goal = goal.trim().to_string();
+            // Shown first, so that saving it finds nothing new to tell.
+            *lock(&self.goal) = goal.clone();
+            let kept = Some(goal).filter(|goal| !goal.is_empty());
+            if let Err(error) = self.shared_store.save_goal(self.id, kept) {
+                tracing::warn!(session = %self.id, %error, "the goal was not saved with the session");
+            }
         }
         if let Some(base) = persona_base_commit {
             *lock(&self.persona_base) = base;
@@ -3028,6 +3064,8 @@ impl SessionHub {
             Err(_) => Vec::new(),
         };
 
+        let goal = shared_store.saved_goal(id).unwrap_or_default();
+
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
         let handle = Arc::new(SessionHandle {
             id,
@@ -3054,7 +3092,7 @@ impl SessionHub {
             reasoning: Mutex::new(String::new()),
             live_approval: Mutex::new(VecDeque::new()),
             usage: Mutex::new(Usage::default()),
-            goal: Mutex::new(String::new()),
+            goal: Mutex::new(goal),
             persona: Mutex::new(None),
             persona_base: Mutex::new(None),
             engine: Mutex::new(engine),
@@ -3080,6 +3118,13 @@ impl SessionHub {
     pub fn on_persisted(&self, id: SessionId, event: &SessionEvent) {
         if let Some(handle) = self.handle(&id) {
             handle.on_persisted(event);
+        }
+    }
+
+    /// The goal of a session was set, met or taken off.
+    fn on_goal(&self, id: SessionId, goal: String) {
+        if let Some(handle) = self.handle(&id) {
+            handle.show_goal(goal);
         }
     }
 
@@ -3451,19 +3496,6 @@ pub(crate) fn notify_wake_text(prompt: &str) -> String {
 
 pub use teumi_core::engine::session_title;
 
-/// The standing-goal wrapper (the TUI's `task_with_goal`): prepends the
-/// goal so the model keeps working across turns until it is met.
-pub fn task_with_goal(goal: &str, task: &str) -> String {
-    if goal.is_empty() {
-        task.to_string()
-    } else {
-        format!(
-            "{task}\n\n(Goal for this run: {goal}. Keep working across turns until it \
-             is met, then end your final message with the exact line: GOAL COMPLETE)"
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3474,9 +3506,11 @@ mod tests {
     #[test]
     fn a_goal_is_not_shown_as_what_the_user_typed() {
         let shown = |task: &str| teumi_types::typed_task(task).to_string();
-        assert_eq!(shown(&task_with_goal("all green", "fix it")), "fix it");
+        // As sessions of before have it.
+        let note = "\n\n(Goal for this run: all green. When it is met, end your reply with the exact line: GOAL COMPLETE)";
+        assert_eq!(shown(&format!("fix it{note}")), "fix it");
         let planned = format!("fix it\n\n{}", teumi_types::PLAN_SUFFIX);
-        assert_eq!(shown(&task_with_goal("all green", &planned)), "fix it");
+        assert_eq!(shown(&format!("{planned}{note}")), "fix it");
         assert_eq!(shown("(Goal for this run: x"), "(Goal for this run: x");
     }
 
@@ -3528,6 +3562,7 @@ mod tests {
                 usage: Default::default(),
                 models_used: vec![],
                 stop_label: "end_turn",
+                goal: None,
             })
         })
     }
@@ -4026,6 +4061,7 @@ mod tests {
                 usage: Default::default(),
                 models_used: vec![],
                 stop_label: "end_turn",
+                goal: None,
             })
         })
     }

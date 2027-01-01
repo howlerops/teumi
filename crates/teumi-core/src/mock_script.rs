@@ -145,9 +145,8 @@ impl ScriptedModel {
     /// The turn this request is for. `None` for one past the end of a run, and
     /// for one that no run is for.
     fn turn_for(&self, request: &TurnRequest) -> Option<&Turn> {
-        let RunPlace { prompt, turns } = request.place.as_ref()?;
-        let run = &self.script.runs[self.script.run_for(prompt)?];
-        run.turns.get(*turns as usize)
+        let (run, turn) = self.script.place(request.place.as_ref()?)?;
+        self.script.runs[run].turns.get(turn)
     }
 
     /// How this try fails, when it does. A request that is sent again is the
@@ -169,29 +168,30 @@ impl ScriptedModel {
 
     fn answer(&self, request: &TurnRequest) -> std::result::Result<TurnResponse, String> {
         let messages = &request.messages;
-        let Some(RunPlace { prompt, turns }) = &request.place else {
+        let Some(place) = &request.place else {
             return match &self.script.summary {
-                Some(summary) if compact::asks_for_summary(request) => Ok(TurnResponse {
-                    text: summary.clone(),
-                    tool_calls: Vec::new(),
-                    usage: Usage::default(),
-                    stop_reason: StopReason::EndTurn,
-                    provider_blocks: Vec::new(),
-                }),
+                Some(summary) if compact::asks_for_summary(request) => Ok(said(summary)),
                 _ if compact::asks_for_summary(request) => {
                     Err("asked for a summary, and the script has no `summary`".into())
                 }
                 _ => Err("asked for something beside a run, such as a review".into()),
             };
         };
-        let Some(number) = self.script.run_for(prompt) else {
+        let found = self.script.place(place);
+        // Who reads a plan, or checks a goal, agrees when no run is for that.
+        let reads = [crate::plan_review::ASK, crate::goal::ASK];
+        let asked = |text: &str| place.prompt.ends_with(text);
+        let has_own = found.is_some_and(|(run, _)| asked(&self.script.runs[run].prompt));
+        if !has_own && reads.iter().any(|ask| asked(ask)) {
+            return Ok(said("VERDICT: PASS"));
+        }
+        let Some((number, answered)) = found else {
             return Err(format!(
                 "no run has a `prompt` that stands in: {}",
-                short(prompt)
+                short(&place.prompt)
             ));
         };
         let run = &self.script.runs[number];
-        let answered = *turns as usize;
         // Teumi may ask the model to look over its work once it is done: then
         // it has nothing to add.
         let turn = &run.turns[answered.min(run.turns.len() - 1)];
@@ -268,7 +268,31 @@ impl ModelProvider for ScriptedModel {
     }
 }
 
+/// A turn that only says something.
+fn said(text: &str) -> TurnResponse {
+    TurnResponse {
+        text: text.to_string(),
+        tool_calls: Vec::new(),
+        usage: Usage::default(),
+        stop_reason: StopReason::EndTurn,
+        provider_blocks: Vec::new(),
+    }
+}
+
 impl Script {
+    /// The run and the turn in it that a request is for. A message that sent
+    /// the model on has a run of its own when one begins like it; else the
+    /// first one is over.
+    fn place(&self, place: &RunPlace) -> Option<(usize, usize)> {
+        if let Some((text, turns)) = &place.sent_on {
+            let own = |run: &Run| text.starts_with(&run.prompt);
+            if let Some(run) = self.runs.iter().position(own) {
+                return Some((run, *turns as usize));
+            }
+        }
+        Some((self.run_for(&place.prompt)?, place.turns as usize))
+    }
+
     fn check(&self) -> std::result::Result<(), String> {
         if self.runs.is_empty() {
             return Err("`runs` is empty".into());
@@ -482,6 +506,7 @@ mod tests {
             place: Some(RunPlace {
                 prompt: prompt.into(),
                 turns,
+                sent_on: None,
             }),
         })?;
         let mut said = Message::assistant(turn.text.clone());
@@ -561,6 +586,7 @@ mod tests {
             place: Some(RunPlace {
                 prompt: prompt.into(),
                 turns: 0,
+                sent_on: None,
             }),
         }
     }

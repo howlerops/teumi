@@ -39,6 +39,7 @@ def used(new, out):
     else: note({"type": "message", "message": {"role": "assistant", "model": "claude-opus-5-6", "usage": {"input": new, "output": out, "cacheRead": 0, "cacheWrite": 0}}})
 def update(u): tell({"method": "session/update", "params": {"sessionId": me, "update": u}})
 def step(n, op, a):
+    if op == "plan": return update({"sessionUpdate": "plan", "entries": [{"content": x, "priority": "medium", "status": "pending"} for x in a["items"]]})
     title = a.get("command") or a["path"]
     kind = "execute" if op == "run" else op
     update({"sessionUpdate": "tool_call", "toolCallId": "c%%d" %% n, "title": title, "kind": kind, "status": "pending", "rawInput": a})
@@ -50,12 +51,13 @@ for line in sys.stdin:
     m = json.loads(line)
     ask, n, p = m.get("method"), m.get("id"), m.get("params") or {}
     if ask == "initialize": tell({"id": n, "result": {"protocolVersion": 1, "agentCapabilities": {"_meta": {"com.howlerops.teumi/compact": True}}}})
-    elif ask == "session/new": tell({"id": n, "result": {"sessionId": me}})
+    elif ask == "session/new": tell({"id": n, "result": {"sessionId": me, "modes": {"currentModeId": "bypassPermissions"}}})
     elif ask == "session/load": me = p["sessionId"]; tell({"id": n, "result": {}})
+    elif ask == "session/set_mode": note({"type": "mode", "mode": p["modeId"], "review": os.environ.get("TEUMI_PLAN_REVIEW", "")}); tell({"id": n, "result": {}})
     elif ask == "session/prompt":
         text = p["prompt"][0]["text"]
         said = int(open(count).read()) if os.path.exists(count) else 0
-        open(count, "w").write(str(said + 1))
+        mine = "%%s.%%d" %% (count, os.getpid()); open(mine, "w").write(str(said + 1)); os.replace(mine, count)  # several at once never read half of it
         if mode in ("limit", "signin") and said >= int(after):
             tell({"id": n, "error": {"code": -32000, "message": "You have reached your usage limit." if mode == "limit" else "invalid x-api-key (401)"}}); continue
         if mode == "break" and said == int(after): sys.exit(3)
@@ -128,6 +130,19 @@ class Kit(unittest.TestCase):
         self.assertEqual([r["outcome"] for r in self.rows()][4:], ["set aside", "right at once"])
         left = [f for _, _, fs in os.walk(os.path.join(self.home, ".omp")) for f in fs]
         self.assertEqual(left, [], "oh-my-pi's own list of chats is as it was")
+
+    def test_plans_are_seen_and_modes_change_and_one_agent_goes_without_reviews(self):
+        chat = next(c for c in chats.load() if c.id == "plan-looks-up")
+        with open(self.plan, "w") as fh:
+            json.dump({m.text: m.good for m in chat.messages}, fh)
+        text = self.kit("run", "--aims", "--only", "plan-looks-up", "--agents", "teumi,teumi3", "--max-usd", "5")
+        self.assertEqual([r["outcome"] for r in self.rows("aims")], ["right at once"] * 2, text)
+        self.assertIn("How often goals and plan reviews were at work", text)
+        for name, review in (("teumi", ""), ("teumi3", "off")):
+            logs = live.glob.glob(os.path.join(self.home, "bench", "aims", "r1-plan-looks-up-%s" % name, "sessions", "*.jsonl"))
+            modes = [(e["mode"], e["review"]) for f in logs for e in live.bench.lines(f) if e["type"] == "mode"]
+            self.assertEqual(modes, [("plan", review), ("bypassPermissions", review)])
+        self.assertIn("what only Teumi has", self.kit("run", "--aims", "--agents", "teumi,omp", "--max-usd", "5", ok=False))
 
     def test_what_is_wrong_is_said_and_counted(self):
         text = self.kit("run", "--only", "one-line-fix", "--agents", "teumi", "--max-usd", "5", mode="lazy")
@@ -213,6 +228,14 @@ class Parts(unittest.TestCase):
                 self.assertGreaterEqual(m["most"], m["usd"])
             self.assertGreater(live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["most"], live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["usd"])
 
+    def test_a_reviewer_is_counted_once(self):
+        """Teumi charges it to the chat under `review (...)`, and it has a log of its own as well."""
+        use = lambda model: json.dumps({"type": "usage", "model": model, "usage": {"input_tokens": 1000, "output_tokens": 10, "cached_input_tokens": 0}}) + "\n"
+        with tempfile.TemporaryDirectory() as d:
+            live.bench.write(os.path.join(d, "chat.jsonl"), use("claude-opus-5-6") + use("review (claude-opus-5-6)"))
+            live.bench.write(os.path.join(d, "reviewer.jsonl"), use("claude-opus-5-6"))
+            self.assertEqual(live.usage("teumi", [d])["turns"], 2)
+
     def test_the_first_sign_is_one_of_the_model(self):
         agent = acp.Agent.__new__(acp.Agent)
         agent.turn, agent.pause = acp.blank(), None
@@ -234,6 +257,7 @@ class Parts(unittest.TestCase):
     def test_the_small_set_and_names(self):
         every = chats.load()
         self.assertEqual(sum(c.small for c in every), 12)
+        self.assertEqual(sum(c.kind not in chats.kit.APART for c in every), 42)
         self.assertTrue(all(re.fullmatch(r"[a-z-]+", c.id) and c.why for c in every))
 
 

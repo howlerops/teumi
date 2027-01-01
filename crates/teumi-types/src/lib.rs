@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod branch;
 pub mod brand;
 pub mod closing;
+pub mod goal;
 pub mod instances;
 pub mod model_names;
 pub mod remember;
@@ -354,6 +355,10 @@ pub struct SessionMeta {
     /// again goes on with that model. Absent while it follows the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_pick: Option<ModelPick>,
+    /// What the session works toward (`/goal`), until it is met or taken off
+    /// (additive). A fork starts without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     /// Whether it only plans (additive).
     #[serde(default, skip_serializing_if = "PlanState::is_empty")]
     pub plan_state: PlanState,
@@ -1090,6 +1095,12 @@ pub fn is_plan_note(text: &str) -> bool {
     PLAN_NOTE_PREFIXES.iter().any(|p| text.starts_with(p))
 }
 
+/// How a message or note of the review of a plan begins.
+pub const PLAN_REVIEW_PREFIX: &str = "Plan review:";
+
+/// The task that a yes to a plan starts. What the user adds follows it.
+pub const APPROVED_PLAN_TASK: &str = "Execute the approved plan.";
+
 /// How the task that `/retry` sends begins. Clients show it as a harness
 /// note, not as the user's words.
 pub const RETRY_PREFIX: &str = "[retry]";
@@ -1110,7 +1121,8 @@ pub const SKILL_BLOCK_CLOSE: &str = "\n</skill>";
 
 /// What `/plan <task>` puts under the task.
 pub const PLAN_SUFFIX: &str = "(Plan first: produce a concrete, step-by-step plan with file references. Do NOT edit any files yet \u{2014} wait for approval.)";
-/// How the note begins that a standing goal puts under each task, and ends.
+/// How the note begins and ends that a goal put under each task until Teumi
+/// 0.1.22. Sessions of then still have it.
 pub const GOAL_NOTE_OPEN: &str = "\n\n(Goal for this run: ";
 pub const GOAL_NOTE_CLOSE: &str = "with the exact line: GOAL COMPLETE)";
 
@@ -1145,6 +1157,9 @@ pub struct RunSummary {
     /// Why the run ended, as in its last `TurnTrace`: `end_turn`, a limit
     /// (`max_turns`, `budget_exhausted`, `spend_cap`) or `stuck`.
     pub stop_label: &'static str,
+    /// How the work toward the session's goal stands; `None` without a goal,
+    /// and when a limit ended the run.
+    pub goal: Option<goal::GoalEnd>,
 }
 
 impl RunSummary {

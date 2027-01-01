@@ -3,7 +3,7 @@ import random
 
 import kit
 
-SHOWN = {"teumi": "Teumi", "omp": "oh-my-pi", "teumi2": "Teumi, second build"}
+SHOWN = {"teumi": "Teumi", "omp": "oh-my-pi", "teumi2": "Teumi, second build", "teumi3": "Teumi, plans not reviewed"}
 ALONE, BESIDE = "one at a time", "at the same time"
 
 
@@ -145,6 +145,8 @@ def summary(rows, spent):
           "%s at %s effort. %d chats so far, %d messages of the person. The table counts the %d chats that every agent has had%s." % (rows[0]["model"], rows[0]["effort"], len(rows), sum(len(r["messages"]) for r in rows), len(even), " (a chat of another round counts again)" if len({k[0] for k in even}) > 1 else ""), ""]
     md += table(fair, agents)
     md += ["", "Teumi's price is a range, because its log doesn't say which new input was written to the cache: the lower figure takes none, the higher one all. The price is what the tokens cost on an API key, not what a plan is charged. All of it so far, repeats included: $%.2f." % spent]
+    if any(r["kind"] == "aims" for r in fair):
+        md += ["", "### How often goals and plan reviews were at work", ""] + ["- %s: %d plans reviewed, %d of them changed; sent on %d times toward a goal." % (shown(a), *(sum(r.get(k, 0) for r in fair if r["agent"] == a) for k in ("reviews", "changed_plans", "goal_rounds"))) for a in agents]
     if len(agents) > 1 and len({k[1] for k in even}) >= 3:
         for b in agents[1:]:
             md += compare(agents[0], b, by, even)

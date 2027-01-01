@@ -18,6 +18,11 @@ use teumi_core::{SessionEvent, Tool, ToolCtx, ToolOutcome, ToolSpec};
 const NAME: &str = "plan";
 const MAX_BYTES: usize = 8 * 1024;
 
+/// An update reads the latest plan and writes the whole of it. A model ticks
+/// off several steps in one message, and those calls run side by side: one at
+/// a time here, or the last to write would undo the others' ticks.
+static WRITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct PlanTool;
 
 impl Default for PlanTool {
@@ -113,6 +118,7 @@ impl Tool for PlanTool {
             return Ok(tool_err(NAME, "no engine handle", MAX_BYTES));
         };
 
+        let _one_at_a_time = WRITING.lock().await;
         match op.as_str() {
             "set" => {
                 let Some(items) = args.get("items").and_then(|v| v.as_array()) else {
@@ -244,6 +250,32 @@ mod tests {
             engine: Some(Arc::clone(engine)),
             session_id: Some(session),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ticks_in_one_message_all_stay() {
+        let store = Arc::new(InMemoryStore::default());
+        let session = store.create_session("plan test").await.unwrap().id;
+        let engine = engine_with_store(store.clone());
+        let steps: Vec<_> = (0..8)
+            .map(|n| serde_json::json!({"text": format!("step {n}"), "done_criteria": "seen"}))
+            .collect();
+        let set = serde_json::json!({"op": "set", "items": steps});
+        let ctx = ctx_with(&engine, session);
+        PlanTool.execute(set, &ctx).await.unwrap();
+        let ticks = (0..8).map(|index| {
+            let ctx = ctx_with(&engine, session);
+            let tick = serde_json::json!({"op": "update", "index": index, "status": "done"});
+            tokio::spawn(async move { PlanTool.execute(tick, &ctx).await.unwrap() })
+        });
+        for tick in ticks.collect::<Vec<_>>() {
+            assert!(!tick.await.unwrap().is_error);
+        }
+        let events = store.load(session).await.unwrap();
+        let Some(SessionEvent::Plan { items }) = events.last() else {
+            panic!("no plan: {events:?}")
+        };
+        assert!(items.iter().all(|item| item.status == "done"), "{items:?}");
     }
 
     #[tokio::test]

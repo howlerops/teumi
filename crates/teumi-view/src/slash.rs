@@ -190,8 +190,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "goal",
-        usage: "/goal [condition]",
-        about: "what must be true at the end: every message works toward it; bare takes it off",
+        usage: "/goal [what is to be true | off]",
+        about: "work until it is true and a reviewer agrees; bare: which goal is set",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -295,8 +295,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "review",
-        usage: "/review [security] [pull request, branch or commit]",
-        about: "a reviewer in a fresh context ranks what is wrong; bare: the uncommitted changes, or the branch",
+        usage: "/review [plan | security] [pull request, branch or commit]",
+        about: "a reviewer in a fresh context ranks what is wrong; bare: the uncommitted changes, or the branch; plan: the plan is read and updated",
         aliases: &["code-review"],
         scope: Scope::Session,
     },

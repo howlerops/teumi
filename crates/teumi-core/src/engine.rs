@@ -11,6 +11,7 @@ use crate::budget::BudgetGovernor;
 use crate::compact;
 use crate::context;
 use crate::fsguard;
+use crate::goal;
 use crate::hooks;
 use crate::instruction_guard::{By, Change, Guard, Seen, Watch};
 use crate::instructions::ProposedWrite;
@@ -18,6 +19,7 @@ use crate::leftover;
 use crate::other_agents;
 use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
+use crate::plan_review::{self, PlanReview};
 use crate::review;
 use crate::rewind::{Before, PriorFile};
 use crate::speculative;
@@ -31,7 +33,11 @@ use crate::{
 use std::collections::HashSet;
 use std::sync::Arc;
 use teumi_types::closing::{is_short_ack, ClosingCheck, SELF_CHECK_PREFIX, SPEC_CHECK_PREFIX};
-use teumi_types::ReviewVerdict;
+use teumi_types::goal::{Claim, GoalCommand, GoalEnd};
+use teumi_types::{ReviewVerdict, APPROVED_PLAN_TASK};
+
+mod goal_rounds;
+mod plan_rounds;
 
 /// Output-token ask for a provider turn when neither
 /// `EngineConfig::max_output_tokens` nor `EngineConfig::output_limit_lookup`
@@ -589,9 +595,26 @@ fn is_gated(name: &str) -> bool {
 /// how it reads after that phase is over.
 const PLAN_PHASE_LINE: &str = "Phase: plan (read-only).";
 const PLAN_PHASE_ASK: &str =
-    "This session is in plan phase (read-only) and must end by recording a plan \
-     with the plan tool, or first with a form that asks what only the user can decide.";
+    "This session is in plan phase (read-only). Look up in the project whatever it can answer. \
+     Then ask the user everything else the work depends on, all in one message that ends with a \
+     form: as many questions as it needs, each with the answer you would pick first. That pick \
+     leaves what people see or use today as it is, unless the user asked for a change there. Ask \
+     only where the answer changes what is built. Write each in plain English that is clear to someone \
+     who has not read the code: say what differs for them, not which function; no file names, no \
+     jargon. With questions open, stop there. With none, \
+     end by recording the plan with the plan tool: name the files, decide what the builder would \
+     have to decide, and give each step a done criterion that a command or an output can prove; \
+     for what people see or use, one from the running program. When the plan reaches more than a \
+     few files, open your last message with its shape: a small file tree or call tree in a code \
+     block, a few words a line.";
 const BUILD_PHASE_LINE: &str = "Phase: build (the read-only plan phase is over).";
+/// Follows it when the planning ended in questions and the user went on
+/// without a plan. The plan that is then recorded gets its review.
+const NO_PLAN_LINE: &str =
+    "No plan was recorded. Before you change anything, record it with the plan tool. A question \
+     of yours that got no answer is settled by what the user did ask for: what nobody asked to \
+     change stays as it is today. Put what you settled that way into the steps, and name it in \
+     your last message.";
 
 /// After this many turns the model is shown an unchanged plan again.
 const PLAN_REPEAT_TURNS: usize = 12;
@@ -606,7 +629,8 @@ fn plan_note(
     plan: Option<&[teumi_types::PlanItem]>,
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
-    let has_plan = plan.is_some_and(|items| !items.is_empty());
+    // One that is done was made for something else.
+    let has_plan = !goal::open_steps(plan).is_empty();
     if let Some(items) = plan.filter(|items| !items.is_empty()) {
         lines.push("Current plan:".to_string());
         for item in items {
@@ -689,6 +713,41 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
               --approve-all to allow mutating tools)"
             .to_string(),
     }
+}
+
+/// The injected self-check. With a plan of this run it goes by the plan's own
+/// criteria, which nothing else compares with what was done.
+fn self_check_message(ours: bool, plan: Option<&[teumi_types::PlanItem]>) -> String {
+    let plan = plan.filter(|plan| ours && !plan.is_empty());
+    let criteria = plan.map_or_else(String::new, |plan| {
+        format!(
+            " Then each step of the plan: which command or output of this run shows its criterion?\n{}",
+            goal::plan_lines(plan)
+        )
+    });
+    format!(
+        "{SELF_CHECK_PREFIX} silently re-check the ORIGINAL request against the work: file paths, \
+         exact names, passwords, ports, config locations and formats, expected content.{criteria} \
+         Then ask yourself what is not done, what was never run, and what works only for the \
+         cases of a test. Use tools only if something is unverified. If nothing is missing, reply \
+         with ONE short line (no table, no list, no recap). Else do what is missing, and reply \
+         with your whole summary again, that included; what you cannot do, name there."
+    )
+}
+
+/// The question about steps of the plan that are still open at the end.
+fn open_steps_message(open: &[&teumi_types::PlanItem]) -> String {
+    let steps: String = open
+        .iter()
+        .map(|item| format!("- {}\n", item.text))
+        .collect();
+    format!(
+        "{SELF_CHECK_PREFIX} these steps of your plan are still open:\n{steps}Do what is missing. \
+         Mark a step done with the plan tool once you have seen what its criterion asks for, and \
+         one that is not to be done now as blocked. If you did or left out anything, reply with \
+         your whole summary again, that included. If only the marks were missing, reply with ONE \
+         short line."
+    )
 }
 
 /// Turns the spec-check needs left: write the script, run it, reply.
@@ -1316,6 +1375,45 @@ struct CompletedTurn {
     speculative: std::collections::HashMap<String, ToolOutcome>,
 }
 
+/// What a run knows of the goal it works toward.
+#[derive(Default)]
+struct GoalWork {
+    text: String,
+    /// The model claimed it since it was last told that something is open.
+    claimed: bool,
+    /// Times the model ended its turn before the goal was met.
+    rounds: u32,
+    /// Those in a row that changed no file, and the count of changes at the
+    /// last one.
+    idle: u32,
+    mark: (u32, usize),
+    /// What the last check found open.
+    open: Vec<String>,
+}
+
+impl GoalWork {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+
+    /// Counts one more round. `Some` when there is no next one.
+    fn next_round(&mut self, mark: (u32, usize), most: u32) -> Option<GoalEnd> {
+        self.rounds += 1;
+        self.idle = match mark == self.mark {
+            true => self.idle + 1,
+            false => 0,
+        };
+        self.mark = mark;
+        if self.idle >= goal::MAX_IDLE_ROUNDS {
+            return Some(GoalEnd::NoProgress(self.idle));
+        }
+        (self.rounds >= most).then(|| GoalEnd::Rounds(self.rounds, self.open.clone()))
+    }
+}
+
 /// Per-run mutable state for one [`Engine::run_loop`] execution.
 struct RunLoopState {
     /// Conversation so far: rebuilt by compaction, extended by every
@@ -1323,6 +1421,11 @@ struct RunLoopState {
     transcript: Vec<Message>,
     /// What the run was asked for: the last message it began with.
     prompt: Arc<str>,
+    /// The model's own turns, without the reviewers' that `turns` counts too.
+    own_turns: u32,
+    /// The last message that sent the model on ([`Engine::send_on`]), and its
+    /// turns before that.
+    sent_on: Option<(Arc<str>, u32)>,
     /// The provider refused a prompt of this run as too long.
     long_prompt_refused: bool,
     /// Cumulative reported-usage budget for the whole run.
@@ -1434,6 +1537,19 @@ struct RunLoopState {
     /// start and refreshed after any turn whose tools included `plan`. It
     /// feeds [`Engine::show_plan`].
     current_plan: Option<Vec<teumi_types::PlanItem>>,
+    /// The plan was written in this run, or this run builds an approved one.
+    plan_is_ours: bool,
+    /// The plan phase is over and ended without a plan.
+    plan_missing: bool,
+    /// What the user wrote of the work, without the plan made for it.
+    own_words: String,
+    /// The plan of this run was reviewed ([`plan_review`]), or need not be.
+    plan_reviewed: bool,
+    /// The run was asked about the steps it left open (once per run).
+    open_steps_sent: bool,
+    /// The goal the run works toward ([`goal`]), and how that ended.
+    goal: Option<GoalWork>,
+    goal_end: Option<GoalEnd>,
     /// The provider and request of the latest model turn: what the cache
     /// keep-warm replays while that turn's tools run.
     warm_request: Option<(Arc<dyn ModelProvider>, Arc<TurnRequest>)>,
@@ -1545,7 +1661,11 @@ impl RunLoopState {
     fn place(&self) -> crate::RunPlace {
         crate::RunPlace {
             prompt: Arc::clone(&self.prompt),
-            turns: self.turns,
+            turns: self.own_turns,
+            sent_on: self
+                .sent_on
+                .as_ref()
+                .map(|(text, at)| (Arc::clone(text), self.own_turns - at)),
         }
     }
 
@@ -1556,6 +1676,8 @@ impl RunLoopState {
             .is_some_and(|task| task.attachments.iter().any(is_image));
         Self {
             prompt: prompt.into(),
+            own_turns: 0,
+            sent_on: None,
             transcript,
             governor: BudgetGovernor::new(max_total_tokens),
             turns: 0,
@@ -1601,6 +1723,13 @@ impl RunLoopState {
             stop_label: "end_turn",
             tool_timings: Vec::new(),
             current_plan: None,
+            plan_is_ours: false,
+            plan_missing: false,
+            own_words: String::new(),
+            plan_reviewed: false,
+            open_steps_sent: false,
+            goal: None,
+            goal_end: None,
             warm_request: None,
             warm: None,
             cache_used: Arc::new(std::sync::Mutex::new(std::time::Instant::now())),
@@ -1685,6 +1814,7 @@ impl Engine {
         // here, so every client that submits the line gets it (V1).
         let expanded = self.expand_command(task).await;
         let task = expanded.as_deref().unwrap_or(task);
+        self.check_goal_command(task)?;
         let title = session_title(task);
         let meta = match id {
             Some(id) => self.store.create_session_as(id, &title).await?,
@@ -1699,6 +1829,7 @@ impl Engine {
                 },
             )
             .await?;
+        self.take_goal(meta.id, task);
         let transcript = vec![Message::user_with_attachments(task, attachments)];
         self.run_loop(meta.id, task, transcript, None, 0).await
     }
@@ -1752,6 +1883,8 @@ impl Engine {
         }
         let expanded = self.expand_command(task).await;
         let task = expanded.as_deref().unwrap_or(task);
+        self.check_goal_command(task)?;
+        self.take_goal(session_id, task);
         if events.is_empty() {
             return Err(Error::Session(format!(
                 "session {session_id} has no events — nothing to resume; \
@@ -1846,6 +1979,17 @@ impl Engine {
                 .begin_run(Some(session_id), &self.config.working_dir);
         }
         self.run_session_start_hook(session_id).await;
+        let request = self.request_behind(session_id, task, &mut state).await?;
+        // What the closing checks and the reviewers are told was asked for.
+        let asked = request.as_str();
+        state.goal = self.goal_of(session_id, task);
+        if plan_review::is_command(task)
+            && !self
+                .review_plan_by_hand(session_id, task, &mut state)
+                .await?
+        {
+            return self.finalize_run(session_id, &mut state).await;
+        }
 
         loop {
             if state.turns >= self.config.max_turns {
@@ -1905,6 +2049,7 @@ impl Engine {
                 break;
             };
             state.turns += 1;
+            state.own_turns += 1;
             // A response cut off by the output cap never runs its tool
             // calls: the last one is incomplete, and a call recorded but
             // not answered would make the next request invalid.
@@ -2062,9 +2207,24 @@ impl Engine {
                     turn.response.tool_calls.len(),
                 )
                 .await;
+                // A plan is reviewed before anybody is asked to approve it.
+                if self.config.phase() == Phase::Plan
+                    && self.plan_review_round(session_id, &mut state).await?
+                {
+                    continue;
+                }
+                // Work that goes on needs no closing checks yet.
+                if replied
+                    && self
+                        .goal_goes_on(session_id, &turn.response.text, &mut state)
+                        .await?
+                {
+                    continue;
+                }
                 // First what a look at the change shows, so that the checks
                 // below see the work as it will stay.
                 if self.corners_round(session_id, &mut state).await?
+                    || self.open_steps_round(session_id, &mut state).await?
                     || self.answer_rule_round(session_id, &mut state).await?
                 {
                     continue;
@@ -2077,7 +2237,7 @@ impl Engine {
                 // configured); failures feed the output back verbatim and
                 // continue — StaminaBench's retry-with-test-feedback loop,
                 // bounded to MAX_VERIFY_ROUNDS per run.
-                if !self.run_finish_gate(session_id, task, &mut state).await? {
+                if !self.run_finish_gate(session_id, asked, &mut state).await? {
                     // Steer guard: a message typed during this run that is
                     // still waiting keeps the run going (the next iteration
                     // drains it and the model answers). Checked before the
@@ -2091,14 +2251,19 @@ impl Engine {
                     // Spec-check turn (G4, opt-in): spec-driven runs verify
                     // the spec rules the visible tests miss with a scratch
                     // script, unless the reviewer will cover them.
-                    if self.spec_check_round(session_id, task, &mut state).await? {
+                    if self.spec_check_round(session_id, asked, &mut state).await? {
                         continue;
                     }
                     // Independent reviewer (H4a, opt-in): one tool-less
                     // review of the diff at normal completion. NeedsFix
                     // findings feed back and the loop continues; the
                     // escalation below always exits, so it stays one-shot.
-                    if self.review_round(session_id, task, &mut state).await? {
+                    if self.review_round(session_id, asked, &mut state).await? {
+                        continue;
+                    }
+                    // Last, so that the reviewer of the goal sees the work
+                    // as it stays.
+                    if self.goal_check(session_id, asked, &mut state).await? {
                         continue;
                     }
                     // Escalation (ONE per run): the gate just exhausted its
@@ -2158,6 +2323,11 @@ impl Engine {
             // from the log so the next turn's tail shows the new value.
             if turn.response.tool_calls.iter().any(|c| c.name == "plan") {
                 state.current_plan = self.load_current_plan(session_id).await?;
+                state.plan_is_ours = true;
+                // In the build phase the work starts right after the plan.
+                if self.config.phase() == Phase::Build {
+                    self.plan_review_round(session_id, &mut state).await?;
+                }
             }
 
             // A main turn completed: it counts toward the compaction
@@ -2434,8 +2604,21 @@ impl Engine {
                 && teumi_types::is_plan_note(&m.content)
                 && (m.content.contains(PLAN_PHASE_LINE) || m.content.contains(PLAN_PHASE_ASK))
         });
-        let plan = plan_note(self.config.phase(), planned, state.current_plan.as_deref());
-        let lines: Vec<String> = plan.into_iter().chain(self.starting_servers()).collect();
+        // Who has no plan tool, like a reader of the plan, is not told to plan.
+        let phase = match self.tools.get("plan") {
+            Some(_) => self.config.phase(),
+            None => Phase::Build,
+        };
+        let plan = plan_note(phase, planned, state.current_plan.as_deref());
+        // Stays until there is one: the note itself ends the plan phase.
+        state.plan_missing = phase == Phase::Build
+            && !state.plan_is_ours
+            && (state.plan_missing
+                || (goal::open_steps(state.current_plan.as_deref()).is_empty()
+                    && plan_rounds::leaves_plan_phase(&state.transcript)));
+        let missing = state.plan_missing.then(|| NO_PLAN_LINE.to_string());
+        let lines = plan.into_iter().chain(missing);
+        let lines: Vec<String> = lines.chain(self.starting_servers()).collect();
         if lines.is_empty() {
             return Ok(());
         }
@@ -2490,6 +2673,11 @@ impl Engine {
         let mut taken = Vec::new();
         for text in inbox.drain() {
             let text = self.expand_command(&text).await.unwrap_or(text);
+            if let Some(GoalCommand::Set(goal)) = teumi_types::goal::parse_command(&text) {
+                self.take_goal(session_id, &text);
+                state.goal = Some(GoalWork::new(goal));
+                state.goal_end = None;
+            }
             state.transcript.push(Message::user(text.clone()));
             let attachments = Vec::new();
             taken.extend([
@@ -2575,6 +2763,17 @@ impl Engine {
             .await?;
         state.transcript.push(message);
         Ok(())
+    }
+
+    /// [`Self::push_harness_message`] with more work for the model.
+    async fn send_on(
+        &self,
+        session_id: SessionId,
+        text: String,
+        state: &mut RunLoopState,
+    ) -> Result<()> {
+        state.sent_on = Some((text.as_str().into(), state.own_turns));
+        self.push_harness_message(session_id, text, state).await
     }
 
     /// G8: before a lead turn, one compact digest of what the partners put on
@@ -2754,6 +2953,7 @@ impl Engine {
             // Shared by Arc: retries/escalation re-send it without
             // re-cloning the transcript.
             self.show_plan(session_id, state).await?;
+            self.show_goal(session_id, state).await?;
             let messages = self.turn_messages(state, &model);
             let request = std::sync::Arc::new(TurnRequest {
                 model: model.clone(),
@@ -2787,7 +2987,13 @@ impl Engine {
                 .then(|| self.config.on_delta.clone().map(speculative::Held::new))
                 .flatten();
             let sink = held.as_ref().map(speculative::Held::sink);
-            let response = match sink.or_else(|| self.config.on_delta.clone()) {
+            let sink = sink.or_else(|| self.config.on_delta.clone());
+            // The line that claims a goal is for the harness.
+            let sink = match state.goal {
+                Some(_) => sink.map(speculative::without_claim),
+                None => sink,
+            };
+            let response = match sink {
                 Some(sink) => {
                     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamDelta>();
                     // Speculative driver: forwards deltas to the sink,
@@ -3281,6 +3487,11 @@ impl Engine {
             }
             if call_mutates_files(call, outcome) && !self.spec_scratch_only(state, call, outcome) {
                 state.passing_check_since_mutation = false;
+                state
+                    .run_facts
+                    .ran
+                    .iter_mut()
+                    .for_each(|ran| ran.current = false);
                 state.file_mutations += 1;
                 state.only_small_writes &= is_small_file_write(call);
                 if call_changed_files(call, outcome) {
@@ -3303,6 +3514,13 @@ impl Engine {
                 "bash" => {
                     if let Some(command) = call.arguments.get("command").and_then(|c| c.as_str()) {
                         state.run_facts.commands.push(command.to_string());
+                        if job.is_none() {
+                            state.run_facts.ran.push(review::RanCommand {
+                                command: command.to_string(),
+                                ok: !outcome.is_error,
+                                current: true,
+                            });
+                        }
                         if job.is_none() && review::is_verification_command(command) {
                             state.passing_check_since_mutation = review::verification_passed(
                                 command,
@@ -3315,6 +3533,11 @@ impl Engine {
                 "verify" => {
                     state.run_facts.verify_ran = true;
                     state.run_facts.verify_passed = Some(!outcome.is_error);
+                    state.run_facts.ran.push(review::RanCommand {
+                        command: "the project's verify command".into(),
+                        ok: !outcome.is_error,
+                        current: true,
+                    });
                 }
                 _ => {}
             }
@@ -3557,6 +3780,7 @@ impl Engine {
         }
 
         self.tell_changes(session_id, state).await;
+        self.settle_goal(session_id, state).await;
 
         // Terminal trace record: the run's stop label lands in the log
         // (replay/audit material — the minimal-trace-record contract).
@@ -3587,6 +3811,7 @@ impl Engine {
             usage: std::mem::take(&mut state.total),
             models_used: std::mem::take(&mut state.models_used),
             stop_label: state.stop_label,
+            goal: state.goal_end.take(),
         })
     }
 
@@ -3685,7 +3910,9 @@ impl Engine {
     /// (`.claude/commands/<name>.md`) first, then a skill. `None` for any
     /// other task, and when the files do not answer.
     async fn expand_command(&self, task: &str) -> Option<String> {
-        if !task.trim_start().starts_with('/') {
+        // Teumi's own commands that reach the engine as typed.
+        let own = plan_review::is_command(task) || teumi_types::goal::parse_command(task).is_some();
+        if own || !task.trim_start().starts_with('/') {
             return None;
         }
         let (dir, task) = (self.config.working_dir.clone(), task.to_string());
@@ -5378,7 +5605,12 @@ impl Engine {
             }
             // An independent review replaces the same-context self-check
             // (one fresh reviewer beats the author re-reading its own work).
-            if self.independent_review_scope(task, state).await.is_some() {
+            if self.independent_review_scope(state).await.is_some() {
+                return Ok(false);
+            }
+            // So does the reviewer of a goal, and one that waits for the user
+            // has said what is open.
+            if state.goal.is_some() {
                 return Ok(false);
             }
             // A passing test/check/build command ran after the last
@@ -5409,14 +5641,7 @@ impl Engine {
             state.self_check_sent = true;
             state.self_check_turn_pending = true;
             state.mutated_this_run = false;
-            let ask = format!(
-                "{SELF_CHECK_PREFIX} silently re-check the ORIGINAL task instruction against \
-                 the work: file paths, exact names, passwords, ports, config locations \
-                 and formats, expected content. Use tools only if something is unverified. \
-                 If everything matches, reply with ONE short line (no table, no list, no \
-                 recap). Fix any mismatch you find, then reply with your whole summary again, \
-                 the fix included."
-            );
+            let ask = self_check_message(state.plan_is_ours, state.current_plan.as_deref());
             self.closing_check(session_id, state, ask).await?;
             return Ok(true);
         };
@@ -5651,7 +5876,7 @@ impl Engine {
         // A review that runs anyway covers the same ground.
         if mode == crate::SpecChecks::Auto {
             let gated = self.config.review_gate_active().is_some();
-            let reviewer_runs = self.independent_review_scope(task, state).await.is_some()
+            let reviewer_runs = self.independent_review_scope(state).await.is_some()
                 || (!gated
                     && (self.config.reviewer.is_some() || self.critic_reviewer(task).is_some()));
             if reviewer_runs {
@@ -5672,7 +5897,7 @@ impl Engine {
         ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
         ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
         let flags = self.scan_contract_files(ordered).await;
-        let spec_driven = review::task_cites_spec(task) || !flags.is_empty();
+        let spec_driven = review::task_cites_spec(&state.own_words) || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
         }
@@ -5707,7 +5932,7 @@ impl Engine {
         let claims = self.run_claim_findings(state);
         // A gated independent review (`delegated`, `spec`, `auto`) that the
         // gate did not open leaves no review at all, whatever model is set.
-        let scope = self.independent_review_scope(task, state).await;
+        let scope = self.independent_review_scope(state).await;
         if scope.is_none() && self.config.review_gate_active().is_some() {
             self.record_claims_only(session_id, claims).await?;
             return Ok(false);
@@ -6027,17 +6252,9 @@ impl Engine {
             .max_total_tokens
             .saturating_sub(state.total.total());
         let budget = remaining.min(max_tokens);
-        let label_model = if reviewer.model.is_empty() {
-            self.selector
-                .select(&SelectRequest {
-                    task: task.to_string(),
-                    action: ActionKind::Chat,
-                    context_tokens: 1_000,
-                    budget_remaining_usd: None,
-                })
-                .model
-        } else {
-            model_part(&reviewer.model).to_string()
+        let label_model = match reviewer.model.is_empty() {
+            true => self.reader_base(task).model,
+            false => model_part(&reviewer.model).to_string(),
         };
         if budget < INDEPENDENT_REVIEW_MIN_TOKENS {
             tracing::warn!(
@@ -6047,27 +6264,10 @@ impl Engine {
             return Ok(Some(ReviewedDiff::skipped(label_model)));
         }
 
-        // Persona: the reviewer's system prompt and, when a review model is
-        // set, its provider and wire model.
-        let mut persona = crate::PersonaSpec {
-            system: Some(review::INDEPENDENT_REVIEWER_SYSTEM.to_string()),
-            max_turns: Some(max_turns),
-            ..crate::PersonaSpec::default()
+        let system = review::INDEPENDENT_REVIEWER_SYSTEM;
+        let Some((_, persona)) = self.reader_persona(task, reviewer, system, max_turns) else {
+            return Ok(Some(ReviewedDiff::skipped(label_model)));
         };
-        if !reviewer.model.is_empty() {
-            let base = self.selector.select(&SelectRequest {
-                task: task.to_string(),
-                action: ActionKind::Chat,
-                context_tokens: 1_000,
-                budget_remaining_usd: None,
-            });
-            let Some((provider_id, wire)) = self.resolve_model_ref(&reviewer.model, &base.provider)
-            else {
-                return Ok(Some(ReviewedDiff::skipped(label_model)));
-            };
-            persona.model = Some(wire);
-            persona.provider = Some(provider_id);
-        }
 
         let (engine, task_text, diff_text) = (self.clone(), task.to_string(), diff.to_string());
         let specs =
@@ -6088,66 +6288,99 @@ impl Engine {
         let child = Box::pin(crate::subagent::review_child(
             owner, &handle, &prompt, &persona, budget,
         ));
-        let report = match child.await {
-            Ok(report) if !report.killed => report,
-            failed => {
-                tracing::warn!("independent review failed; review skipped");
-                // A reviewer that was stopped, or failed mid-run, still
-                // spent tokens: charge them like a finished review's.
-                let spent = match &failed {
-                    Ok(report) => Some(crate::subagent::ChildSpend::of(report)),
-                    Err(error) => crate::subagent::failed_spend(error),
-                };
-                if let Some(spent) = spent.filter(|s| s.usage.total() > 0) {
-                    add_usage(&mut state.total, &spent.usage);
-                    state.spend_usd += spent.spend_usd;
-                    let model = if spent.model.is_empty() {
-                        label_model.clone()
-                    } else {
-                        spent.model
-                    };
-                    self.store
-                        .append(
-                            session_id,
-                            &SessionEvent::Usage {
-                                model: format!("review ({model})"),
-                                usage: spent.usage,
-                            },
-                        )
-                        .await?;
-                }
-                return Ok(Some(ReviewedDiff::skipped(label_model)));
-            }
+        let report = child.await;
+        let Some((brief, model)) = self
+            .charge_reader(session_id, report, &label_model, state)
+            .await?
+        else {
+            tracing::warn!("independent review failed; review skipped");
+            return Ok(Some(ReviewedDiff::skipped(label_model)));
         };
-
-        let model = if report.model.is_empty() {
-            label_model
-        } else {
-            report.model.clone()
-        };
-        let usage = report.usage;
-        state.turns += 1;
-        state.governor.feed_turn(usage);
-        add_usage(&mut state.total, &usage);
-        state.spend_usd += report.spend_usd;
-        self.store
-            .append(
-                session_id,
-                &SessionEvent::Usage {
-                    model: format!("review ({model})"),
-                    usage,
-                },
-            )
-            .await?;
-        if !state.models_used.contains(&model) {
-            state.models_used.push(model.clone());
-        }
-        let (verdict, findings) = review::parse_independent_review(&report.brief);
+        let (verdict, findings) = review::parse_independent_review(&brief);
         Ok(Some(ReviewedDiff {
             verdict,
             findings,
             model,
         }))
+    }
+
+    /// What a reader in a fresh context runs on when no model is set for it.
+    fn reader_base(&self, task: &str) -> ModelChoice {
+        self.selector.select(&SelectRequest {
+            task: task.to_string(),
+            action: ActionKind::Chat,
+            context_tokens: 1_000,
+            budget_remaining_usd: None,
+        })
+    }
+
+    /// A reader in a fresh context: its system prompt, its turns and, when a
+    /// model is set for it, that model and its provider. The name is the
+    /// model's, for the log. `None` when that model does not resolve.
+    fn reader_persona(
+        &self,
+        task: &str,
+        reader: &crate::ReviewerConfig,
+        system: &str,
+        max_turns: u32,
+    ) -> Option<(String, crate::PersonaSpec)> {
+        let base = self.reader_base(task);
+        let mut persona = crate::PersonaSpec {
+            system: Some(system.to_string()),
+            max_turns: Some(max_turns),
+            ..crate::PersonaSpec::default()
+        };
+        if reader.model.is_empty() {
+            return Some((base.model, persona));
+        }
+        let (provider, wire) = self.resolve_model_ref(&reader.model, &base.provider)?;
+        persona.model = Some(wire);
+        persona.provider = Some(provider);
+        Some((model_part(&reader.model).to_string(), persona))
+    }
+
+    /// Charge a reader's run to this one, under `review (model)`: its reply
+    /// and its model. `None` when it failed or was stopped, which still spent
+    /// tokens.
+    async fn charge_reader(
+        &self,
+        session_id: SessionId,
+        report: Result<crate::subagent::ExploreReport>,
+        label_model: &str,
+        state: &mut RunLoopState,
+    ) -> Result<Option<(String, String)>> {
+        let (spent, brief) = match report {
+            Ok(report) => (
+                Some(crate::subagent::ChildSpend::of(&report)),
+                (!report.killed).then_some(report.brief),
+            ),
+            Err(error) => (crate::subagent::failed_spend(&error), None),
+        };
+        let mut model = label_model.to_string();
+        if let Some(spent) = spent.filter(|s| brief.is_some() || s.usage.total() > 0) {
+            if !spent.model.is_empty() {
+                model = spent.model;
+            }
+            add_usage(&mut state.total, &spent.usage);
+            state.spend_usd += spent.spend_usd;
+            self.store
+                .append(
+                    session_id,
+                    &SessionEvent::Usage {
+                        model: format!("review ({model})"),
+                        usage: spent.usage,
+                    },
+                )
+                .await?;
+            if brief.is_some() {
+                state.turns += 1;
+                state.governor.feed_turn(spent.usage);
+                if !state.models_used.contains(&model) {
+                    state.models_used.push(model.clone());
+                }
+            }
+        }
+        Ok(brief.map(|brief| (brief, model)))
     }
 
     /// Spec and contract texts for the independent reviewer: files the task
@@ -6238,11 +6471,7 @@ impl Engine {
     /// `review_min_files` changed files). A change of at most
     /// `review_skip_max_lines` lines that a verification command passed
     /// after is never reviewed in a gated mode.
-    async fn independent_review_scope(
-        &self,
-        task: &str,
-        state: &RunLoopState,
-    ) -> Option<ReviewScope> {
+    async fn independent_review_scope(&self, state: &RunLoopState) -> Option<ReviewScope> {
         if self.config.review_independent {
             return Some(ReviewScope::Full);
         }
@@ -6264,7 +6493,8 @@ impl Engine {
         let paths = review::changed_paths(&diff);
         let wide = gate == crate::ReviewGate::Auto && paths.len() > self.config.review_min_files;
         let spec = gate != crate::ReviewGate::Delegated
-            && (review::task_cites_spec(task) || !self.scan_contract_files(paths).await.is_empty());
+            && (review::task_cites_spec(&state.own_words)
+                || !self.scan_contract_files(paths).await.is_empty());
         match gate {
             crate::ReviewGate::Spec => spec.then_some(ReviewScope::Full),
             crate::ReviewGate::Delegated => Some(ReviewScope::Files(state.delegated_files.clone())),
@@ -10609,10 +10839,7 @@ mod tests {
             with(Phase::Build, true),
             format!("{bare}\n{BUILD_PHASE_LINE}")
         );
-        assert_eq!(
-            plan_note(Phase::Plan, false, None).unwrap(),
-            "This session is in plan phase (read-only) and must end by recording a plan with the plan tool, or first with a form that asks what only the user can decide."
-        );
+        assert_eq!(plan_note(Phase::Plan, false, None).unwrap(), PLAN_PHASE_ASK);
         assert_eq!(
             plan_note(Phase::Build, true, None).unwrap(),
             BUILD_PHASE_LINE
