@@ -43,6 +43,7 @@ teumi --config strict.toml "..."
 | `effort` | the provider's | How hard it thinks |
 | `output_style` | none | The style every session starts with |
 | `[verify] command` | none | The command that proves the work |
+| `[review] plan` | `auto` | When readers look at a plan first: `auto` for longer ones, `always` or `off` |
 | `[permissions] mode` | `yolo` | `yolo`, `ask` or `deny` |
 | `[pair] enabled` | automatic | A strong model leads, a cheap one helps |
 | `[tools] compress_output` | `true` | Trims noisy command output before the model reads it |

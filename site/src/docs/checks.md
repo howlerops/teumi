@@ -12,7 +12,18 @@ Give Teumi the command that proves your project works. It can run it at any time
 command = "cargo test --quiet"
 ```
 
-With no command set, Teumi reads your request again at the end and goes through each thing you named.
+With no command set, Teumi looks over a small job itself at the end: was the new code run, and does the answer hold what it says? It asks the model to look again only when something is in doubt. After a large change, it goes through your request once more.
+
+## A plan, read before the work
+
+`/plan` and a task looks around, asks what your request leaves open, and shows you a plan. Nothing changes until you say yes. When the plan has more than three steps or files, three readers who have not seen the chat look at it first, and Teumi updates it from what they find.
+
+```text In Teumi
+/plan move the settings page to the new form library
+/review plan
+```
+
+`/review plan` has it read again. `plan = "off"` under `[review]` in your [settings](@config) keeps the readers for when you ask.
 
 ## It reads its own lines
 

@@ -6,7 +6,7 @@
 == While it works | run1 | everyday
 Enter | Correct it in the middle of a job. It hears you at its next step.
 Alt+Enter | Line up the next job.
-/plan | Get a plan first. Nothing changes until you say build.
+/plan | Get a plan first. Nothing changes until you say yes.
 /btw | Ask something on the side, without adding to the conversation.
 /subtask | Give a side job to a copy that knows the conversation.
 /pause | Hold everything, sub-agents too.
@@ -17,8 +17,8 @@ F4 | Talk instead of typing. The words are worked out on your computer.
 == Long jobs | sleep | long-hunts
 /loop | Go again until a command passes.
 /schedule | Start at nine tomorrow, every Friday, or when a rate limit ends. Teumi has to be open.
-/goal | Keep working until something is true.
-/tasks | Slow commands move to the background and wake Teumi when they end.
+/goal | Keep working until something is true, and a fresh reviewer agrees.
+/tasks | All that runs beside the chat. Slow commands move there and wake Teumi when they end.
 /alerts | A bell or a notice when it's done or needs you.
 /cloud | Move the session to your own container, and back again.
 /remote-control | Watch and steer it from your phone.

@@ -31,17 +31,21 @@ art: sleep
 
 ## Keep going until it's true
 
-`/goal` sets a condition for the whole session. Teumi keeps working until it holds, or it runs out of tries.
+`/goal` and what is to be true starts the work. When Teumi says it is done, a reviewer who has not seen the work looks for itself, and what it finds open goes back to Teumi.
 
 ```text In Teumi
 /goal every endpoint in api/ checks its input, and cargo test passes
 ```
 
+It ends earlier when only you can go on, after ten rounds, after three that changed no file, or when you press Esc. The goal stays until it is met, so say what to do and the work goes on. `/goal` shows it, and `/goal off` ends it.
+
 Not sure how to word it? `/guided-goal` asks you a few short questions and writes it for you to send.
 
 ## Slow commands
 
-A command that takes more than two minutes moves to the background. Teumi carries on, and hears about it when the command ends. `/tasks` lists what is running, shows the output, and stops one with `x`.
+A command that takes more than two minutes moves to the background. Teumi carries on, and hears about it when the command ends. One that prints nothing and does nothing moves there after half a minute.
+
+`/tasks` is the page for all that runs beside the chat: these commands with their output, the loop or schedule, work in its own copy of the folder, and automations. `x` stops the one you pick.
 
 `/alerts on` rings the bell or shows a desktop notice when a job ends, or needs you, while you're in another window.
 

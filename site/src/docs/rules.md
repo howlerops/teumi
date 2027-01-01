@@ -5,7 +5,7 @@ art: sit
 ---
 ## Start with AGENTS.md
 
-`/init` reads your project and writes an `AGENTS.md`: how to build it, how to test it, and what to watch out for. Teumi reads that file at the start of every job. It asks before each write, in every mode.
+`/init` reads your project and writes an `AGENTS.md`: how to build it, how to test it, and what to watch out for. Teumi reads that file at the start of every chat, so a change to it counts from the next chat on, or after `/compact`. `/init` asks before each write, in every mode.
 
 If you have a `CLAUDE.md` and no `AGENTS.md`, that is read. Rules written for Cursor, Copilot, Gemini and Windsurf are read too.
 
@@ -67,7 +67,7 @@ What only the other tool can run is left out, and its row says why. Claude Code 
 
 ## What it remembers
 
-Teumi can note a fact about your project and know it next time. Nothing about this is hidden.
+Teumi can note a fact about your project and know it in the next chat. Nothing about this is hidden.
 
 ```sh
 teumi memory list
