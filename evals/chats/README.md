@@ -153,7 +153,8 @@ evals/chats/rules.sh         # builds two versions, tries them for free, then pl
 ```
 
 Does Teumi follow a count, a limit or a list more exactly when its own checks write the stated sentence beside each answer they expect, and try none,
-one and one too many? Two builds play the same jobs with Sonnet at medium effort, as in the run that showed the fault ([where](../PERFORMANCE.md#the-same-build-twice-dec-31-2026)):
+one and one too many? For miscounted arguments yes, for the rest it isn't shown ([result](../PERFORMANCE.md#miscounted-arguments-in-the-checks-dec-31-2026)).
+Two builds play the same jobs with Sonnet at medium effort, as in the run that showed the fault ([where](../PERFORMANCE.md#the-same-build-twice-dec-31-2026)):
 
 | Job | Where it is easy to go wrong |
 |---|---|
@@ -164,8 +165,8 @@ one and one too many? Two builds play the same jobs with Sonnet at medium effort
 | `plain-sums` | Nothing is stated. It is large enough for a last look, which should find nothing and stay short |
 | `careful-clean-up`, `moved-file`, `one-line-fix` | From the 42: small jobs that should cost what they did |
 
-The jobs with a rule are played eight times by each version, the others four times: 112 in all, with one correction here and there about $15 at list price (a guess) and one and a half
-hours. After the first four rounds it stops by itself when the version without the check got fewer than 4 of its 20 answers wrong, because then there is nothing to gain.
+The jobs with a rule are played eight times by each version, the others four times: 112 in all, $9.40 at list price and 42 minutes the first time.
+After the first four rounds it stops by itself when the version without the check got fewer than 4 of its 20 answers wrong, because then there is nothing to gain.
 
 `rules.py` holds what the result means, written down before the run:
 

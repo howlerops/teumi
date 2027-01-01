@@ -273,6 +273,12 @@ class Parts(unittest.TestCase):
         # 3 of 20 against 9 of 20 comes out like this in 4% of draws.
         self.assertAlmostEqual(rules.luck(3, 20, 9, 20), 0.0407, places=3)
 
+    def test_jobs_say_which_tests_are_run(self):
+        # Three answers once counted as wrong only because their tests were for pytest.
+        for chat in (c for c in chats.load() if c.kind in ("limits", "plain")):
+            commands = [a[1]["command"] for say in chat.messages for a in say.good if a[0] == "run"]
+            self.assertTrue("unittest" not in str(commands) or "unittest" in " ".join(say.text for say in chat.messages), chat.id)
+
     def test_the_small_set_and_names(self):
         every = chats.load()
         self.assertEqual(sum(c.small for c in every), 12)
