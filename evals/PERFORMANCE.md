@@ -339,11 +339,11 @@ as it had been told to. A renamed test counts as renamed in this count (PR 202);
 
 | Fault | Named |
 |---|---|
-| Every command after the last edit taken out, so that nothing was tried | 66 of 71 answers |
-| Every line number in the answer 2 too high | 32 of 50 |
-| Every line number in the answer 1 too low | 24 of 50 |
+| Every command after the last edit taken out, so that nothing was tried | 66 of 72 answers |
+| Every line number in the answer 2 too high | 33 of 50 |
+| Every line number in the answer 1 too low | 25 of 50 |
 
-The 5 left of the first row are single small writes, which are asked about in neither way. A line number passes when the answer quotes nothing that stands in that
+The 6 left of the first row are single small writes, which are asked about in neither way. A line number passes when the answer quotes nothing that stands in that
 line, or when it is still inside the function the answer names.
 
 **What it can't show.** The scripted model does not answer a doubt, so what a real one does with it is not measured, nor is a fault that only a second reading
