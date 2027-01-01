@@ -506,6 +506,7 @@ async fn the_self_check_goes_by_the_plan_of_the_run() {
         "{ask}"
     );
     assert!(ask.contains("write its sentence beside each answer"));
+    assert!(ask.contains("took out something useful because a list"));
 }
 
 /// Planning that ended in questions, and a "go ahead" that answers none: the

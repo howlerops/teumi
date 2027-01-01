@@ -765,6 +765,11 @@ const STATED_RULES: &str = "Where the request, a spec or a doc comment states a 
      sentence, not from the code. Try none, one and one too many. A list holds what it names, \
      nothing you added.";
 
+/// What a check takes out for [`STATED_RULES`] may be what somebody wants,
+/// so the answer after a fix says that it is gone.
+const NAME_EXTRAS: &str = "If you took out something useful because a list does not name it, say \
+     so there in one line.";
+
 /// The injected self-check. With a plan of this run it goes by the plan's own
 /// criteria, which nothing else compares with what was done.
 fn self_check_message(ours: bool, plan: Option<&[teumi_types::PlanItem]>) -> String {
@@ -782,7 +787,7 @@ fn self_check_message(ours: bool, plan: Option<&[teumi_types::PlanItem]>) -> Str
          works only for the cases of a test. Use tools only if something is unverified. If nothing \
          is missing, reply with ONE short line (no table, no list, no recap). Else do what is \
          missing, and reply with your whole summary again, that included; what you cannot do, name \
-         there."
+         there. {NAME_EXTRAS}"
     )
 }
 
@@ -822,7 +827,8 @@ fn spec_check_message(
          round-trips, edge inputs). {STATED_RULES} Assert each in a throwaway script written with \
          bash into {} (outside the repo; never in test dirs), run it, and fix the code for any \
          failure. {suite} Reply with ONE line: \
-         `spec checks: N rules, all pass`, or, after a fix, your whole summary again with it.",
+         `spec checks: N rules, all pass`, or, after a fix, your whole summary again with it. \
+         {NAME_EXTRAS}",
         dir.display()
     );
     // A checklist of the files whose doc comments state rules, delegated
@@ -12440,7 +12446,7 @@ mod review_pass_tests {
     async fn the_spec_check_instruction_is_short() {
         let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[], false);
         let words = text.split_whitespace().count();
-        assert!(words < 150, "{words} words");
+        assert!(words < 160, "{words} words");
     }
 
     #[test]
@@ -12456,7 +12462,7 @@ mod review_pass_tests {
             .collect();
         let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files, false);
         assert_eq!(text.matches("module_number_").count(), SPEC_CHECK_MAX_FILES);
-        assert!(text.split_whitespace().count() < 210, "{text}");
+        assert!(text.split_whitespace().count() < 225, "{text}");
     }
 
     #[tokio::test]
