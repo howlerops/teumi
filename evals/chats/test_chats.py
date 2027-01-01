@@ -16,6 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import acp  # noqa: E402
 import chats  # noqa: E402
+import gap  # noqa: E402
 import live  # noqa: E402
 import report  # noqa: E402
 import rules  # noqa: E402
@@ -272,6 +273,23 @@ class Parts(unittest.TestCase):
         self.assertEqual(len(rules.both(run(16, 5)[:60], True)["teumi"]), 20)
         # 3 of 20 against 9 of 20 comes out like this in 4% of draws.
         self.assertAlmostEqual(rules.luck(3, 20, 9, 20), 0.0407, places=3)
+
+    def test_when_the_gap_to_omp_is_closed(self):
+        def run(times, rounds=3, n=50):
+            row = lambda rnd, i, agent, seconds: {"round": rnd, "chat": "c%d" % i, "agent": agent, "seconds": seconds, "usd": 0.1, "turns": 9, "messages": [{}], "first_time": True, "right": True, "corrections": 0, "sealed": i < 8, "outcome": "right at once"}
+            return [row(rnd, i, a, s) for rnd in range(1, rounds + 1) for i in range(n) for a, s in (("teumi", 30 * times(i, rnd)), ("omp", 30))]
+        word = lambda rows: gap.judge(gap.pairs(rows))[0]
+        self.assertEqual(word(run(lambda i, rnd: 0.9 + 0.2 * (i % 2))), "CLOSED")
+        self.assertEqual(word(run(lambda i, rnd: 1.07 + 0.2 * (i % 2))), "STILL SLOWER")
+        self.assertEqual(word(run(lambda i, rnd: 8 if i == 20 else 0.9)), "NOT SETTLED")  # one chat that hung says little about the rest
+        self.assertEqual(word(run(lambda i, rnd: 4 if i % 10 == 0 else 0.7)), "NOT SETTLED")
+        # A round that only one of the two has finished counts for neither, and chats that are kept apart are never named.
+        both = gap.pairs(run(lambda i, rnd: 1.5)[:-1])
+        self.assertEqual((len(both["c49"]), len(both["c48"])), (2, 3))
+        named = gap.show(both).split("Where Teumi")[1]
+        self.assertFalse([i for i in range(8) if "| c%d |" % i in named])
+        worse = gap.pairs([dict(r, first_time=r["agent"] == "omp" or int(r["chat"][1:]) % 5 > 0) for r in run(lambda i, rnd: 1)])
+        self.assertIn("TEUMI IS WORSE", gap.answers(worse))
 
     def test_jobs_say_which_tests_are_run(self):
         # Three answers once counted as wrong only because their tests were for pytest.
