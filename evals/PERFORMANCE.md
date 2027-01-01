@@ -631,6 +631,7 @@ Sonnet at medium effort: 112 runs, $9.40 at list price, 42 minutes. What would m
 - **Trying the edge seems to do the work, not the quoting.** Both scripts that saved a `min()` quoted nothing.
 - **No false alarms** in the jobs that state nothing. About 10% dearer where something is stated, 6% where nothing is. Both are too small a run to tell from luck.
 - **A side effect, not scored:** in 7 of 8 runs of `limits-safe-list` the new check took out something useful that Teumi had added beyond the list, mostly `os.getenv`.
+  Since then the same checks ask for one line in the answer that names it. No run with a real model has tried that yet.
 - **A fault of the job, mended after the run:** three times Teumi wrote its tests for `pytest`, while the kit runs `python3 -m unittest` and the request never said so. It does now,
   there and in the two jobs beside it.
 

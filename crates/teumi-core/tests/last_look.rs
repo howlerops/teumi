@@ -369,6 +369,45 @@ async fn what_is_stated_is_asked_about_once_and_by_no_check_of_its_own() {
     }
 }
 
+/// What a check takes out because no list names it is told in the answer,
+/// however the model words its reply, and with no turn more than the check had.
+#[tokio::test]
+async fn what_a_check_takes_out_is_named_in_the_answer() {
+    const DONE: &str = "Written: a, b and c are safe.\n\nThe tests pass.";
+    const GONE: &str = "I took out `d`, which your list does not name.";
+    let whole = format!("{DONE}\n{GONE}");
+    let whole: &'static str = Box::leak(whole.into_boxed_str());
+    let code = |end: &str| -> &'static str {
+        Box::leak(format!("{}{end}", "def f():\n    return 1\n".repeat(80)).into_boxed_str())
+    };
+    let (with, without) = (code("SAFE = 'abcd'\n"), code("SAFE = 'abc'\n"));
+    for (after, task) in [
+        (None, "a, b and c are safe"),
+        (None, "As SPEC.md says"),
+        (Some("a, b and c are safe"), "go on"),
+    ] {
+        let first = || [Write("a.py", with), Run("pytest -q"), Say(DONE)];
+        for reply in [GONE, whole] {
+            let dir = tempfile::tempdir().unwrap();
+            let fix = [Write("a.py", without), Run("pytest -q"), Say(reply), OK];
+            let acts: Vec<Act> = first().into_iter().chain(fix).collect();
+            let (answer, asked) = job_after(dir.path(), after, task, &acts).await;
+            assert_eq!(asked.len(), 1, "{task}: {asked:#?}");
+            assert!(
+                asked[0].contains("took out something useful because a list"),
+                "{task}"
+            );
+            assert!(answer.starts_with(DONE), "{task}: {answer}");
+            assert!(answer.ends_with(GONE), "{task}: {answer}");
+        }
+        // Nothing was taken out, so the answer stays as it was.
+        let dir = tempfile::tempdir().unwrap();
+        let acts: Vec<Act> = first().into_iter().chain([OK]).collect();
+        let (answer, _) = job_after(dir.path(), after, task, &acts).await;
+        assert_eq!(answer, DONE, "{task}");
+    }
+}
+
 /// Nor does it say that all is well where it cannot see it.
 #[tokio::test]
 async fn settings_and_the_system_are_asked_about_as_ever() {
