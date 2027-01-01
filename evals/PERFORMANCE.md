@@ -279,8 +279,11 @@ must not be able to hide more than 10%, which just fails at 11%. The eight kept-
 1. **Failed steps**, twice omp's in both runs. Dec 31's were half harmless; nobody has sorted these yet. Each costs about a model turn.
 2. **No time limit on a new test that meets the old code.** A new test can hang there instead of failing. With a few seconds' limit on each of those runs from the start, the third `sometimes-fails`
    would have lost up to about 70 s less: half a minute until the command came back, and 40 s of trying again.
-3. **A look at tests that went away because the person took the wish back.** One check a round in `not-like-that`, where the [replay](#checks-after-the-answer-only-on-a-doubt-dec-31-2026) showed it too, and
+3. **`sleep 1` before its own checks** in `long-day`: seven times in the round that was read, about 7 s and all of the gap there. Teumi's instructions don't ask for it, and why the model does it isn't known.
+4. **A look at tests that went away because the person took the wish back.** One check a round in `not-like-that`, where the [replay](#checks-after-the-answer-only-on-a-doubt-dec-31-2026) showed it too, and
    probably the one in `undo-one-of-three` (its text wasn't read). A few seconds each.
+5. **The kit leaves the time of `/compact` out** of both programs' minutes: in `rule-after-summary` about 4 s for Teumi and 14 s for omp
+   in the rounds that were read. That is about half a percent of a round, in omp's favour.
 
 ### The first run (Dec 31, 2026)
 
