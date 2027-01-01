@@ -679,6 +679,21 @@ How far a build differs from itself on this suite is measured [below](#the-same-
 - **Tuning bias:** the suite was written while tuning Teumi. The held-out tasks and the omp comparison are the checks
   against tuning to it.
 
+## Requests that are read again in full (Jan 1, 2027)
+
+The instructions and the tool list stand before the chat in each request, so a change of them makes the provider read the whole
+chat again. Within a message only two things change them: the chat was summed up, or a tool server (MCP) was ready, or failed,
+after the message began. Seen with the scripted model and a server that takes 2 seconds, in the terminal app, a served session
+and ACP, in new chats, chats taken up again, after a crash and in sub-agents. A model switch, an approval mode and plan mode in
+the middle of a message change nothing there, and `/reload` and a new skill count from the next message on.
+
+At the catalog price of Opus ($4 per million) that is about $0.90 for a chat of 200,000 tokens. How often it happens in
+real use is open. This counts it, reads only the session logs and prints nothing but counts and sizes:
+
+```sh
+python3 scripts/prompt_changes.py                # ~/.teumi/sessions, or the folders given
+```
+
 ## Tool performance
 
 Harness overhead per tool call, p50 on a synthetic 50,000-file tree (`teumi bench tools --files 50000`):
