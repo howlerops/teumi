@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-cli"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1807,7 +1807,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-core"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1830,7 +1830,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-mcp"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-mobile-core"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "futures-timer",
  "futures-util",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-protocol"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "serde",
  "serde_json",
@@ -1877,7 +1877,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-providers"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-router"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "serde",
@@ -1913,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-server"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-store"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1960,7 +1960,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-tools"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1986,7 +1986,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-types"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "jiff",
  "serde",
@@ -1996,7 +1996,7 @@ dependencies = [
 
 [[package]]
 name = "teumi-view"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "js-sys",
  "serde",

@@ -15,6 +15,10 @@ You don't have to wait for the end to say something.
 | Hold everything, sub-agents too | `/pause`, and again to go on |
 | Try the last turn again after a failure | `/retry` |
 
+## When it asks you something
+
+A question with choices comes as a form in place of the message box. Pick with the arrows and Enter, or click, or type an answer of your own. Tab goes to the next set of questions. Nothing is sent before the last step.
+
 ## Point at things
 
 - `@` and a few letters finds a file by name. Tab puts it in your message.
@@ -52,8 +56,8 @@ Then type `/voice setup` in Teumi once.
 Models can only hold so much. When a conversation gets long, Teumi sums up the old part and carries on. `/context` shows what is taking up the space.
 
 - `/context drop` clears out old command output, without asking a model.
-- `/compact the date bug` sums up now and keeps the details you name.
-- `/handoff` starts a fresh session from a summary of this one.
+- `/compact the date bug` sums up now and keeps the details you name. Of a long paste it keeps the beginning and the end, and Teumi can read the rest in a file.
+- `/handoff` starts a fresh session from a summary of this one. Its loop, goal and plan go along.
 
 ## The side panel
 

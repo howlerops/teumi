@@ -22,7 +22,7 @@ If a job starts with a word that is also a command, put `--` in front: `teumi --
 | `--allow <tool>`, `--deny <tool>` | For this run. Can be used more than once | none |
 | `--sandbox <kind>` | `off`, `seatbelt` or `bubblewrap` | `off` |
 | `--attach <file>` | A picture, PDF or text file. Can be used more than once | none |
-| `--goal "<condition>"` | Keep going until this is true | none |
+| `--goal "<what is to be true>"` | [Keep going until this is true](@long-hunts#keep-going-until-it-s-true) | none |
 | `--resume` | Go on with the last session. `--resume=<id>` picks one | off |
 | `--agent <name>` | Run as one of your own agents | none |
 | `--max-cost <dollars>` | Stop at this estimated cost | no limit |

@@ -25,7 +25,8 @@ art: run2
 | Key | What it does |
 |---|---|
 | Esc | Stop, or back out of whatever is open |
-| Shift+Tab | Next mode: yolo, ask, deny |
+| Shift+Tab | How it works: without asking, asks first, plans first, only reads |
+| Tab in a form | The next set of questions. Esc puts the form away, and Tab brings it back |
 | Alt+P, F3 | Choose a model |
 | Ctrl+C | Stop. Twice quickly, or when idle, quits |
 

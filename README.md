@@ -177,7 +177,7 @@ Teumi updates itself while you work. As long as the app is open it looks for a
 newer release, at most once an hour, and gets it in the background: it is
 downloaded, checked, and waits next to `teumi`. On a Homebrew install Homebrew
 installs it beside the version you run. The bottom line then says
-`Teumi v0.1.22 is ready: /restart to switch`. `/restart` goes on with the same
+`Teumi v0.1.23 is ready: /restart to switch`. `/restart` goes on with the same
 session in the new version, and every window you open from then on is the new
 one. Windows that are open keep the version they started with.
 
@@ -628,10 +628,12 @@ switching branches, and restores the log. The cloud container accepts
   chat: its loop or schedule, tasks in their own copy of the folder (`n` adds one) and automations
   (`a` adds one).
 - **Patient retries:** provider transport errors (429, 5xx, timeouts, connection errors) are
-  attempted up to 5 times in total, with exponential backoff (500ms base, factor 4).
-- **Empty-stream replay:** a stream that dies before emitting anything observable is replayed
-  once. Once deltas have reached the terminal there is no replay, so partial output is never
-  duplicated.
+  attempted up to 5 times in total, with exponential backoff (500ms base, factor 4). When the
+  provider says how long to wait, that is the wait (at most 60s), with more attempts within the
+  same 40 seconds or so.
+- **Broken streams:** an answer that breaks off is asked for again in the same way, also when part
+  of it was shown already. The half answer is taken back. Tools start only once an answer is whole,
+  so none runs twice.
 - **Tool tiering:** 14 essential tools stay in the request schema: `read`, `write`, `edit`,
   `bash`, `grep`, `glob`, `tool_search`, `skill`, `memory_search`, `diagnostics`, `verify`,
   `interact`, `delegate` and `plan`. The rest stay callable but off-prompt, and are found with
