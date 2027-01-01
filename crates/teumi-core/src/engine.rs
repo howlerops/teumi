@@ -756,6 +756,15 @@ fn approval_block_hint(mode: ApprovalMode) -> String {
     }
 }
 
+/// How the checks of the model go about a count, a limit or a list that
+/// somebody wrote down. An author who makes up a case for a rule reads the
+/// rule the way the code does; with its sentence beside the case, the two can
+/// be told apart.
+const STATED_RULES: &str = "Where the request, a spec or a doc comment states a count, a limit or \
+     a list, write its sentence beside each answer you expect, and take the answer from that \
+     sentence, not from the code. Try none, one and one too many. A list holds what it names, \
+     nothing you added.";
+
 /// The injected self-check. With a plan of this run it goes by the plan's own
 /// criteria, which nothing else compares with what was done.
 fn self_check_message(ours: bool, plan: Option<&[teumi_types::PlanItem]>) -> String {
@@ -768,11 +777,12 @@ fn self_check_message(ours: bool, plan: Option<&[teumi_types::PlanItem]>) -> Str
     });
     format!(
         "{SELF_CHECK_PREFIX} silently re-check the ORIGINAL request against the work: file paths, \
-         exact names, passwords, ports, config locations and formats, expected content.{criteria} \
-         Then ask yourself what is not done, what was never run, and what works only for the \
-         cases of a test. Use tools only if something is unverified. If nothing is missing, reply \
-         with ONE short line (no table, no list, no recap). Else do what is missing, and reply \
-         with your whole summary again, that included; what you cannot do, name there."
+         exact names, passwords, ports, config locations and formats, expected content. \
+         {STATED_RULES}{criteria} Then ask yourself what is not done, what was never run, and what \
+         works only for the cases of a test. Use tools only if something is unverified. If nothing \
+         is missing, reply with ONE short line (no table, no list, no recap). Else do what is \
+         missing, and reply with your whole summary again, that included; what you cannot do, name \
+         there."
     )
 }
 
@@ -809,8 +819,8 @@ fn spec_check_message(
     let mut text = format!(
         "{SPEC_CHECK_PREFIX} list at most 8 concrete rules the spec or doc comment states that the \
          visible tests do not exercise (ordering, ties, error positions and types, limits, \
-         round-trips, edge inputs). Assert each in a throwaway script written with bash into \
-         {} (outside the repo; never in test dirs), run it, and fix the code for any \
+         round-trips, edge inputs). {STATED_RULES} Assert each in a throwaway script written with \
+         bash into {} (outside the repo; never in test dirs), run it, and fix the code for any \
          failure. {suite} Reply with ONE line: \
          `spec checks: N rules, all pass`, or, after a fix, your whole summary again with it.",
         dir.display()
@@ -12430,7 +12440,7 @@ mod review_pass_tests {
     async fn the_spec_check_instruction_is_short() {
         let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &[], false);
         let words = text.split_whitespace().count();
-        assert!(words < 90, "{words} words");
+        assert!(words < 150, "{words} words");
     }
 
     #[test]
@@ -12446,7 +12456,7 @@ mod review_pass_tests {
             .collect();
         let text = spec_check_message(std::path::Path::new("/tmp/teumi-spec-0123"), &files, false);
         assert_eq!(text.matches("module_number_").count(), SPEC_CHECK_MAX_FILES);
-        assert!(text.split_whitespace().count() < 160, "{text}");
+        assert!(text.split_whitespace().count() < 210, "{text}");
     }
 
     #[tokio::test]

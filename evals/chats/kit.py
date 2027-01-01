@@ -16,8 +16,9 @@ CHATS = []
 PICTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pictures")
 KINDS = {"rules": "Rules that must hold", "corrections": "Corrections and changes of mind", "questions": "Questions that change nothing", "stops": "Stops and words in between",
          "hands": "Your own edits in between", "git": "Commits and branches", "debugging": "Debugging", "planning": "Plans and lists", "reviews": "Reviews", "pictures": "Pictures",
-         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "visuals": "Charts, tables and forms", "aims": "Goals, plans and their reviews"}
-APART = {"modes", "visuals", "aims"}  # only played when named: what oh-my-pi has here works in other ways
+         "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "visuals": "Charts, tables and forms", "aims": "Goals, plans and their reviews",
+         "limits": "Jobs that state a count, a limit or a list", "plain": "Jobs of that size that state none"}
+APART = {"modes", "visuals", "aims", "limits", "plain"}  # only played when named: what oh-my-pi has here works in other ways, or two builds of Teumi are compared
 
 
 # ---- what an answer of the reference does: the same actions the stand-in model of evals/deepswe plays ------

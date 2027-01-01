@@ -505,6 +505,7 @@ async fn the_self_check_goes_by_the_plan_of_the_run() {
         ask.contains("1. [done] add x (done: a test shows add x)\n"),
         "{ask}"
     );
+    assert!(ask.contains("write its sentence beside each answer"));
 }
 
 /// Planning that ended in questions, and a "go ahead" that answers none: the

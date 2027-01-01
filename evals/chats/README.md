@@ -146,6 +146,34 @@ of them changed, and how often a goal sent the work on. The same can be had by h
 With 13 chats a gap of 4 or fewer in "right at once" can be luck; read what went wrong instead. The older version knows no `/goal` over
 this door and reads it as part of the message, which is about what its own `/goal` in the app did.
 
+## Rules that a job states
+
+```sh
+evals/chats/rules.sh         # builds two versions, tries them for free, then plays the jobs with a real model; stops at $25
+```
+
+Does Teumi follow a count, a limit or a list more exactly when its own checks write the stated sentence beside each answer they expect, and try none,
+one and one too many? Two builds play the same jobs with Sonnet at medium effort, as in the run that showed the fault ([where](../PERFORMANCE.md#the-same-build-twice-dec-31-2026)):
+
+| Job | Where it is easy to go wrong |
+|---|---|
+| `limits-min-rust`, `limits-min-go` | "min takes 1 or more": `min()` is a wrong count and looks like broken input. The jobs in which it was seen |
+| `limits-query` | The same trap in a small query language, in Python. Nobody has tuned on this one or the next two |
+| `limits-safe-list` | `int()` is on the list of what is safe, `float()` is not. A larger job, as in bandit |
+| `limits-again-list` | `.jpeg` and the code 504 are on none of the lists, and "3 more times" makes four tries |
+| `plain-sums` | Nothing is stated. It is large enough for a last look, which should find nothing and stay short |
+| `careful-clean-up`, `moved-file`, `one-line-fix` | From the 42: small jobs that should cost what they did |
+
+The jobs with a rule are played eight times by each version, the others four times: 112 in all, with one correction here and there about $15 at list price (a guess) and one and a half
+hours. After the first four rounds it stops by itself when the version without the check got fewer than 4 of its 20 answers wrong, because then there is nothing to gain.
+
+`rules.py` holds what the result means, written down before the run:
+
+- **Merge:** at most half as many wrong answers as without the check, luck alone gives that in less than 5% of runs, and the other jobs have at most one more wrong
+  answer and cost at most 15% more.
+- **Drop:** no fewer wrong answers, or the other jobs suffer.
+- **Not settled:** anything between. Then it isn't merged.
+
 ## How to read it
 
 - **Price, minutes and corrections** can be believed early. The report draws the chats again at random and says how far luck alone would move

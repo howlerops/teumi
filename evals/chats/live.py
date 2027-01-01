@@ -25,6 +25,8 @@ WORK = os.path.join(ROOT, "work")
 
 SETTINGS = {"teumi3": {"TEUMI_PLAN_REVIEW": "off"}}  # what sets an agent apart from another one with the same program
 
+CHECKS = ("Before finishing:", "Before you finish:", "Spec check:")  # how Teumi asks its model to look again once it has answered
+
 SIGNIN = re.compile(bench.SIGNIN.pattern + r"|no model selected|use /login", re.I)
 
 
@@ -64,7 +66,7 @@ def omp_files(session, home=bench.HOME):
 def usage(kind, paths):
     """Tokens and list price from the agent's own log. `most` is the price if all new input was written to the cache:
     Teumi doesn't log cache writes apart, so its real price is between the two."""
-    m = dict(bench.blank(), most=0.0, reviews=0, changed_plans=0, goal_rounds=0)
+    m = dict(bench.blank(), most=0.0, checks=0, reviews=0, changed_plans=0, goal_rounds=0)
     files = []
     for p in paths:
         files += [p] if p.endswith(".jsonl") else [os.path.join(d, f) for d, _, fs in os.walk(p) for f in fs if f.endswith(".jsonl")]
@@ -77,6 +79,7 @@ def usage(kind, paths):
                     m["compactions"] += 1
                 said = str((e.get("message") or {}).get("content") if e.get("type") == "message" else e.get("text") if e.get("type") == "progress" else "")
                 m["reviews"] += said.startswith("Plan review:")
+                m["checks"] += e.get("type") == "message" and said.startswith(CHECKS)
                 m["changed_plans"] += said.startswith("Plan review:") and e["type"] == "message"
                 m["goal_rounds"] += e.get("type") == "message" and said.startswith(("Goal check:", "Goal not reported as met:"))
                 if e.get("type") != "usage" or "subagent" in str(e.get("model")) or str(e.get("model")).startswith("review ("):  # helpers and reviewers have a file of their own
@@ -118,7 +121,7 @@ def hide(*more):
     def paths():
         names = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config/gh", ".netrc"]
         results = [os.path.join(ROOT, d) for d in os.listdir(ROOT) if os.path.join(ROOT, d) not in (WORK, CACHE)]
-        return [p for p in [HERE, *more, bench.SUITE, *results, *(os.path.join(bench.HOME, n) for n in names)] if os.path.exists(p)]
+        return [p for p in [HERE, os.path.join(os.path.dirname(HERE), "cross-harness"), *more, bench.SUITE, *results, *(os.path.join(bench.HOME, n) for n in names)] if os.path.exists(p)]
     bench.hidden_paths = paths
 
 
