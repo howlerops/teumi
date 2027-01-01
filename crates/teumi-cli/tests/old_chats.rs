@@ -69,6 +69,10 @@ fn open(folder: &Path) -> Old {
     let sessions = rig.dir.path().join("home").join(home).join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
     for file in ["chat.jsonl", "chat.meta.json", "chat.rewind"] {
+        // From 0.1.23 on a rewind stands in the log itself.
+        if file == "chat.rewind" && !folder.join(file).exists() {
+            continue;
+        }
         let text = std::fs::read_to_string(folder.join(file)).unwrap();
         let to = sessions.join(file.replace("chat", &id));
         std::fs::write(to, text.replace("/WORK", work)).unwrap();
