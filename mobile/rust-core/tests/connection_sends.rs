@@ -296,17 +296,27 @@ async fn a_send_on_a_dead_connection_is_an_error_and_says_why() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let url = format!("ws://{}", listener.local_addr().expect("addr"));
     let session = Uuid::new_v4();
+    let (arrived, seen) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let mut ws = accept_ws(&listener).await;
         greet(&mut ws).await;
         let attach = next_command(&mut ws).await.expect("attach");
         assert!(matches!(attach.payload, Payload::Attach { .. }));
         send(&mut ws, &snapshot(session, vec![], false)).await;
-        // The server goes away: the socket closes under the client.
+        // The server goes away: the socket closes under the client. Not before
+        // the client has the snapshot: a socket dropped with a ping still unread
+        // is reset, and that can take the snapshot with it.
+        seen.await.expect("the client got the snapshot");
         drop(ws);
     });
     let client = setup(&url).await;
     client.attach(session, 0).expect("attach while connected");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while client.attached_session().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "no snapshot");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    arrived.send(()).expect("the server waits");
     server.await.expect("server script");
     wait_disconnected(&client).await;
 
