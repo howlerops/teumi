@@ -392,6 +392,18 @@ pub struct ToolCallIds {
     pause: Option<String>,
     /// Tells the blocks of an answer as markdown. `None`: the client draws them.
     plain: Option<PlainStream>,
+    spoken: Spoken,
+}
+
+/// Where the text of the run stands. A client puts chunks together with nothing
+/// between them, so a message right after another one begins a paragraph.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Spoken {
+    /// Nothing was said since the start or the last step.
+    #[default]
+    Nothing,
+    Going,
+    Ended,
 }
 
 /// A sub-agent's call with a step of its own (see [`ToolCallIds::asked`]).
@@ -420,12 +432,21 @@ impl ToolCallIds {
     /// back when the message (or this try at it) is over.
     fn said(&mut self, update: &AcUpdate) -> Option<String> {
         let AcUpdate::Delta(delta) = update else {
+            if matches!(update, AcUpdate::Tool(ToolActivity::Start { .. })) {
+                self.spoken = Spoken::Nothing;
+            }
             return self.unsaid();
         };
         let text = match (delta, &mut self.plain) {
             (StreamDelta::Text(text), None) => text.clone(),
             (StreamDelta::Text(text), Some(plain)) => plain.push(text),
-            (StreamDelta::Done, _) => return self.unsaid(),
+            (StreamDelta::Done, _) => {
+                let rest = self.unsaid();
+                if rest.is_some() || self.spoken == Spoken::Going {
+                    self.spoken = Spoken::Ended;
+                }
+                return rest;
+            }
             // The answer broke off and comes again: half a block says nothing.
             (StreamDelta::Retrying { .. }, Some(plain)) => {
                 *plain = PlainStream::default();
@@ -433,7 +454,13 @@ impl ToolCallIds {
             }
             _ => return None,
         };
-        (!text.is_empty()).then_some(text)
+        if text.is_empty() {
+            return None;
+        }
+        match std::mem::replace(&mut self.spoken, Spoken::Going) {
+            Spoken::Ended => Some(format!("\n\n{}", text.trim_start_matches('\n'))),
+            _ => Some(text),
+        }
     }
 
     fn unsaid(&mut self) -> Option<String> {

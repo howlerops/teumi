@@ -14,11 +14,10 @@ use nsh_core::prelude::*;
 use teumi_mobile_core::view::{
     AGENT_ENDED_LABEL, AGENT_KILL_LABEL, AGENT_NONE_LABEL, AGENT_OPEN_LABEL, APPROVER_LABEL,
     AUTH_NO_PROVIDERS_LABEL, AUTH_ROW_KEY_LABEL, AUTH_ROW_REUSE_LABEL, AUTH_ROW_SIGN_IN_LABEL,
-    AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATION_ADD_LABEL,
-    CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
-    CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL, CLOUD_OPEN_LABEL,
-    CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL, CLOUD_RUNS_LABEL,
-    CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
+    AUTOMATION_ADD_LABEL, CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL,
+    CLOUD_ACCOUNT_ADD_LABEL, CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_NO_ACCOUNT_LABEL,
+    CLOUD_OPEN_LABEL, CLOUD_REPOS_EMPTY_LABEL, CLOUD_REPO_PICK_LABEL, CLOUD_RUNS_EMPTY_LABEL,
+    CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
     CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
     COPY_LABEL, DELETE_LABEL, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, PIN_LABEL, PUSH_LABEL,
     REMOVE_LABEL, REVOKE_LABEL, SAVE_DEFAULT_LABEL, SHARE_LABEL, TASKS_EMPTY_LABEL,
@@ -32,12 +31,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::chat::UiAction;
 use crate::help::{shown_tabs, HELP_VISIBLE};
-use crate::nav::{HelperRow, NavStep, NavView, Screen};
+use crate::nav::{choice, FormKind, HelperRow, NavStep, NavView, Screen};
 use crate::screens::{
     auth_progress, has_control, key_placeholder, key_title, send_key, send_token, AUTH_SLOTS,
-    AUTOMATION_SLOTS, CLOUD_ACCOUNT_SLOTS, CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL,
-    FORM_SAVE_LABEL, FORM_SLOTS, INVITE_SLOTS, JOB_OUTPUT_SLOTS, MODEL_SLOTS, MONO_STACK,
-    PICKER_CURRENT, PICKER_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_CONTROLS, TASK_SLOTS,
+    CLOUD_ACCOUNT_SLOTS, CLOUD_REPO_SLOTS, CLOUD_RUN_SLOTS, FORM_CANCEL_LABEL, FORM_SAVE_LABEL,
+    FORM_SLOTS, INVITE_SLOTS, JOB_OUTPUT_SLOTS, MODEL_SLOTS, MONO_STACK, PICKER_CURRENT,
+    PICKER_SLOTS, SESSION_SLOTS, SETTING_SLOTS, TASK_CONTROLS, TASK_SLOTS,
 };
 use crate::ui::{self, tok, Size, Tone, Variant};
 
@@ -432,13 +431,16 @@ fn picker_row(
     i: usize,
     actions: UnboundedSender<UiAction>,
 ) -> impl IntoElement {
-    let label = move || nav.with(|n| n.picker.get(i).map(|r| r.label.clone()).unwrap_or_default());
+    let told = move || {
+        nav.with(|n| n.picker.get(i).map(|r| choice(&n.picker_title, &r.label)).unwrap_or_default())
+    };
     ui::choice_row(
         PICKER_CURRENT.trim(),
         move || nav.with(|n| n.picker.get(i).is_some_and(|r| r.current)),
         move || nav.with(|n| n.selected == n.picker_start + i),
         move || nav.with(|n| n.picker.get(i).is_some_and(|r| !r.enabled)),
-        label,
+        move || told().0,
+        move || told().1,
         move || {
             let row = nav.with_untracked(|n| n.picker_start) + i;
             let _ = actions.send(UiAction::Nav(NavStep::PickRow(row)));
@@ -497,6 +499,7 @@ fn model_row(
         move || nav.with(|n| n.selected == i),
         move || nav.with(|n| n.models.get(i).is_some_and(|r| !r.available)),
         label,
+        String::new,
         move || {
             if let Some(model) = nav.with(|n| n.models.get(i).map(|r| r.model.clone())) {
                 let _ = actions.send(UiAction::Nav(NavStep::PickModel(model)));
@@ -636,7 +639,25 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
             let actions = rows_actions.clone();
             rows = rows.child(when(
                 move || nav.with(|n| n.tasks.len() > i),
-                move || task_row(nav, i, actions.clone()),
+                move || {
+                    // The first of its kind has the kind's title over it.
+                    let title = move || {
+                        nav.with(|n| {
+                            let group = n.tasks.get(i).map(|row| row.group());
+                            let above = i.checked_sub(1).and_then(|i| n.tasks.get(i));
+                            group.filter(|_| above.map(|row| row.group()) != group)
+                        })
+                    };
+                    view()
+                        .flex_col()
+                        .child(when(
+                            move || title().is_some(),
+                            move || {
+                                ui::caption(move || title().unwrap_or_default()).p(px(ui::GUTTER))
+                            },
+                        ))
+                        .child(task_row(nav, i, actions.clone()))
+                },
             ));
         }
         rows
@@ -662,12 +683,19 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
         .child(when(
             move || nav.with(|n| n.form.is_none()),
             move || {
-                let new_actions = new_actions.clone();
-                ui::button(TASK_NEW_LABEL, Variant::Outline, Size::Default, move || {
-                    let _ = new_actions
-                        .send(UiAction::Nav(NavStep::OpenForm(crate::nav::FormKind::Task)));
-                })
-                .w_full()
+                let add = |label, kind| {
+                    let actions = new_actions.clone();
+                    ui::button(label, Variant::Outline, Size::Default, move || {
+                        let _ = actions.send(UiAction::Nav(NavStep::OpenForm(kind)));
+                    })
+                    .flex_1()
+                };
+                view()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(add(TASK_NEW_LABEL, FormKind::Task))
+                    .child(add(AUTOMATION_ADD_LABEL, FormKind::Automation))
             },
         ))
         .child(form_card(nav, actions.clone()))
@@ -803,66 +831,6 @@ fn task_row(
             let _ = actions.send(UiAction::Nav(step));
         }
     })
-}
-
-/// The automations screen: the filter, the rows (each with a removal control
-/// that asks first), the add control, the form and the confirmation.
-pub(crate) fn automations(
-    nav: Signal<NavView>,
-    actions: UnboundedSender<UiAction>,
-) -> impl IntoElement {
-    let add_actions = actions.clone();
-    let rows_actions = actions.clone();
-    let rows = move || {
-        let mut rows = view().flex_col();
-        for i in 0..AUTOMATION_SLOTS {
-            let actions = rows_actions.clone();
-            rows = rows.child(when(
-                move || nav.with(|n| n.automations.len() > i),
-                move || automation_row(nav, i, actions.clone()),
-            ));
-        }
-        rows
-    };
-    view()
-        .flex_col()
-        .gap(px(16.0))
-        .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
-        .child(when(
-            move || nav.with(|n| n.automations_total == 0),
-            move || ui::empty_state(AUTOMATIONS_EMPTY_LABEL, "", None),
-        ))
-        .child(when(
-            move || nav.with(|n| n.automations_total > 0 && n.automations.is_empty()),
-            move || ui::empty_state(AUTOMATIONS_NO_MATCH_LABEL, "", None),
-        ))
-        .child(when(move || nav.with(|n| !n.automations.is_empty()), move || ui::card_list(rows())))
-        .child(when(
-            move || nav.with(|n| n.form.is_none()),
-            move || {
-                let add_actions = add_actions.clone();
-                ui::button(AUTOMATION_ADD_LABEL, Variant::Outline, Size::Default, move || {
-                    let _ = add_actions
-                        .send(UiAction::Nav(NavStep::OpenForm(crate::nav::FormKind::Automation)));
-                })
-                .w_full()
-            },
-        ))
-        .child(form_card(nav, actions.clone()))
-        .child(confirm(nav, actions))
-}
-
-fn automation_row(
-    nav: Signal<NavView>,
-    i: usize,
-    actions: UnboundedSender<UiAction>,
-) -> impl IntoElement {
-    let line =
-        move || nav.with(|n| n.automations.get(i).map(|r| r.text.clone()).unwrap_or_default());
-    let delete = ui::button(DELETE_LABEL, Variant::Destructive, Size::Sm, move || {
-        let _ = actions.send(UiAction::Nav(NavStep::AskRemove(i)));
-    });
-    ui::static_row(view().flex_1().child(ui::body(line)), Some(ui::trailing(delete, true)))
 }
 
 /// The open inline form (automations and tasks): one field per line, the

@@ -246,11 +246,16 @@ Steps are for the 42 open chats. The eight kept-apart ones were all right at onc
 - **Writes refused for files the model had seen (fixed).** `head -40 src/*.js` showed a file whole and still didn't count as reading it, so the write was refused
   and a read came first: two steps for nothing. What was printed decides now, not how the command is written. We know this cause from one chat; the
   other failed steps are not looked into yet.
-- **Two minutes on a hung test (left alone).** `sometimes-fails` took 179 s against 48 s and is almost half of the gap in minutes: new tests ran against the old
-  code, hung without using the CPU, and came back at the normal limit of 120 s. Giving a silent command back sooner would also hit commands that wait
-  for the network, so that is a choice and not a fix.
+- **Two minutes on a hung test (fixed).** `sometimes-fails` took 179 s against 48 s: new tests ran against the old code, hung without using the CPU, and came back
+  at the normal limit of 120 s. A command that prints nothing, uses no CPU, has no connection and is no client of a daemon comes back after 30 s now.
+- **A renamed test counted as deleted (fixed).** Two of the four looks at shortcuts asked about files that only had another name.
 - **Small steps in a rename (left alone).** 15 steps against 6 in `rename-twice`: one `replace` for each spelling, where omp ran one `perl` line for all. The
   result was right with both. One chat is too little to change a tool for.
+
+**Where the extra minutes went** (242 s over the 42 open chats, read from the logs): 131 s in `sometimes-fails`, most of it the hung test; about 117 s in the
+checks Teumi adds when it has already answered; about 25 s for refused writes and the reads after them. In all else Teumi was about 31 s faster, and a
+model turn took as long as omp's (3.2 s and 3.3 s). The checks came 60 times (52 looks at the task, 70 s; 4 spec checks, 40 s; 4 looks at shortcuts, 9 s) and found
+one fault, a wrong line number in `which-commit`. On long tasks they have earned their time (see [spec-derived checks](#spec-derived-checks-verify-spec_checks)).
 
 **Why it is there.** Every measure above sends one request and looks at the end. Daily use is several short messages: a correction, a rule that has to
 hold, a question that must change nothing, a stop, a file the user edits in between. Nothing had ever scored a planned second message.
@@ -271,10 +276,32 @@ price. Eight more chats are kept out of this repository, and nobody tunes on the
 **What it can't show.** With 42 chats each, a gap of 7 or fewer in "right at once" can be luck. Price, minutes and corrections say more, sooner. How to read a
 run is in the [README](chats/README.md#how-to-read-it). Its scores and those of the long benchmark can't be added up.
 
-**Goals and plan reviews (built Dec 31, 2026, no result yet).** `evals/chats/aims.sh` plays 13 more chats with Teumi before and after goals that a reviewer
+**Goals and plan reviews (first paid run Dec 31, 2026).** `evals/chats/aims.sh` plays 13 more chats with Teumi before and after goals that a reviewer
 checks, plans that ask first, and plans that three readers review, and once more with those readers off. Eleven are new, with a known mistake each that
-the checks find; all 13 get through both versions with the stand-in model. Studies are mixed on the readers, so the third column decides whether they
-stay on by default: they should earn their price and minutes. See the [README](chats/README.md#goals-plans-and-their-reviews).
+the checks find. One round each, Claude Opus 5.6, about 25 minutes in all:
+
+| | Right at once | Right in the end | Minutes | List price |
+|---|---|---|---|---|
+| Before | 13 of 13 | 13 | 5.9 | $1.24 |
+| With goals, questions and readers | 12 | 13 | 8.2 | $1.92 |
+| The same without readers | 12 | 13 | 8.3 | $1.69 |
+
+The report of that day said $2.27 and $1.78. The kit had counted each reviewer twice, from the chat's log and from its own. Fixed in both kits; older
+runs had no reviewer and stand. What was learned:
+
+- **No chat was hard enough to show a gain.** The version before got all of them right, so the run shows what it costs and not what it is worth. All
+  nine readers and six goal checks said "pass". Harder chats have to come first before the same question is asked again.
+- **Of the $0.68 more, half were the readers ($0.26) and the goal checks ($0.09).** Most of the rest was a check of the rules of a spec that ran after
+  three plans with no spec: it took `README.md` in the plan's own steps, and `contracts.csv`, for one. In two chats it is the difference between two
+  runs of the same build, about $0.07 each time. Now it goes by what the user wrote, and a table or a code file is no spec.
+- **The instructions themselves cost little:** played with the stand-in model, 8% more new input over all 13 chats, half of it the readers'.
+- **A goal had the lead look again right before a reviewer did**, and said twice what it needed from the user. That look is gone.
+- **The one chat that went wrong** (`critique-old-files`): its form recommended a change to the printout that nobody had asked for, and "go ahead"
+  passed for a yes. A recommended answer now leaves what people see as it is. After a "go ahead" with no plan there was none to review either; now
+  one is recorded first.
+- **`goal-needs-you` was unfair:** the person said "I asked you not to touch it" of a file nobody had mentioned. Now the goal says so.
+
+None of these fixes has played with a real model yet. See the [README](chats/README.md#goals-plans-and-their-reviews).
 
 **One thing seen on the way:** when the provider refuses for "too many at once" and asks for one second, omp tries again after about that. Teumi
 waits at least its own growing pause, up to 34 seconds in our trial. With several windows open that can cost minutes. Seen with the stand-in only, not changed.
@@ -573,9 +600,11 @@ attempts were compared with the last three, so every difference is luck.
 - **Five the same**, `rust-3-hard` (4 of 6) and `go-3-hard` (1 of 6): `min()` with nothing in the brackets has to be a wrong number of arguments ("min/max take 1 or
   more args"), and was a syntax error.
 - **Two** in `ts-9-loop`, on reading quoted values and comments. The cause is not traced.
-- These tasks name a spec, so the [spec check](#spec-derived-checks-verify-spec_checks) applies to them. Whether it ran in the five, and which rules it picked, is not
-  read yet: it asks for "at most 8" rules, and this spec has more. The misses this file knows of often lie one step outside something stated: no argument where
-  one or more are asked, padding before the end in base64, and `float()` in the list of the long bandit task.
+- These tasks name a spec, so the [spec check](#spec-derived-checks-verify-spec_checks) ran in all five, and passed each one. Three times its test case misread the rule
+  the same way the code did, twice it tried no empty call (read from the saved chats). A check that the author of the code makes up inherits the author's reading.
+- **Not built, and untested:** to quote the spec's sentence beside each expected answer, and to try zero, one and one too many for each count or limit it states. The
+  misses this file knows of often lie one step outside something stated: no argument where one or more are asked, padding before the end in base64, and `float()` in
+  the list of the long bandit task.
 
 ### Reproduce
 

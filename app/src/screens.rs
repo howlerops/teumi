@@ -26,7 +26,6 @@ use crate::ui::{self, tok, Bar, Tone};
 use crate::ui_chat;
 use crate::ui_screens;
 use teumi_mobile_core::view::{
-    AUTOMATIONS_EMPTY_LABEL, AUTOMATIONS_NO_MATCH_LABEL, AUTOMATIONS_TITLE_LABEL,
     AUTOMATION_ADD_LABEL, AUTOMATION_FORM_HINT, JOB_OUTPUT_LINES, JOB_STOP_LABEL,
     SAVE_DEFAULT_HINT, SAVE_DEFAULT_LABEL, SIGN_IN_HINT, TASKS_EMPTY_LABEL, TASKS_NO_MATCH_LABEL,
     TASKS_TITLE_LABEL, TASK_FORM_HINT, TASK_MERGE_LABEL, TASK_NEW_LABEL,
@@ -64,7 +63,6 @@ pub(crate) const AUTH_SLOTS: usize = 12;
 pub(crate) const MODEL_SLOTS: usize = 16;
 pub(crate) const PORTAL_SLOTS: usize = 24;
 pub(crate) const INVITE_SLOTS: usize = 8;
-pub(crate) const AUTOMATION_SLOTS: usize = 12;
 pub(crate) const TASK_SLOTS: usize = 12;
 /// The output's lines and the "earlier output" line above them.
 pub(crate) const JOB_OUTPUT_SLOTS: usize = JOB_OUTPUT_LINES + 1;
@@ -205,19 +203,6 @@ fn chat_frame(
                 )
             }
         }))
-        .child(when(move || nav.with(|n| n.screen == Screen::Automations), {
-            let actions = actions.clone();
-            move || {
-                ui::screen(
-                    scaffold(nav, actions.clone(), AUTOMATIONS_TITLE_LABEL),
-                    if WEB_CONTROLS {
-                        ui_screens::automations(nav, actions.clone()).into_element()
-                    } else {
-                        automations_body(nav, actions.clone()).into_element()
-                    },
-                )
-            }
-        }))
         .child(when(move || nav.with(|n| n.screen == Screen::Helpers), {
             let actions = actions.clone();
             move || {
@@ -329,44 +314,6 @@ fn status_dock(
         // status bar above keeps the whole width.
         .child(view().flex_row().child(chat::mascot_badge()).child(nav_bar(actions)))
         .into_element()
-}
-
-/// The automations screen (`/automations`): the filter, the rows (the core's
-/// text, from `view::automation_row`), the add control, the inline form, and
-/// the remove confirmation. The form's fields are text on both targets; the
-/// keys are `chat::route_key`'s.
-fn automations_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
-    let mut column = view().flex_col();
-    column = column.child(text(move || nav.with(|n| filter_line(&n.filter))).text_color(muted()));
-    column = column.child(text(AUTOMATIONS_TITLE_LABEL).text_color(muted()));
-    column = column.child(when(
-        move || nav.with(|n| n.automations_total == 0),
-        move || text(AUTOMATIONS_EMPTY_LABEL).text_color(muted()),
-    ));
-    column = column.child(when(
-        move || nav.with(|n| n.automations_total > 0 && n.automations.is_empty()),
-        move || text(AUTOMATIONS_NO_MATCH_LABEL).text_color(muted()),
-    ));
-    for i in 0..AUTOMATION_SLOTS {
-        let actions = actions.clone();
-        column = column.child(when(
-            move || nav.with(|n| n.automations.len() > i),
-            move || automation_row(nav, i, actions.clone()),
-        ));
-    }
-    column
-        .child(when(move || WEB_CONTROLS && nav.with(|n| n.form.is_none()), {
-            let actions = actions.clone();
-            move || {
-                tap(
-                    AUTOMATION_ADD_LABEL,
-                    actions.clone(),
-                    UiAction::Nav(NavStep::OpenForm(FormKind::Automation)),
-                )
-            }
-        }))
-        .child(form_body(nav, actions.clone()))
-        .child(confirm_line(nav, actions))
 }
 
 /// The window less this is the diff's height on the web: its header, the
@@ -547,55 +494,33 @@ fn tasks_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl 
         .child(when(move || WEB_CONTROLS && nav.with(|n| n.form.is_none()), {
             let actions = actions.clone();
             move || {
-                tap(
-                    TASK_NEW_LABEL,
-                    actions.clone(),
-                    UiAction::Nav(NavStep::OpenForm(FormKind::Task)),
-                )
+                view()
+                    .flex_row()
+                    .child(tap(
+                        TASK_NEW_LABEL,
+                        actions.clone(),
+                        UiAction::Nav(NavStep::OpenForm(FormKind::Task)),
+                    ))
+                    .child(tap(
+                        AUTOMATION_ADD_LABEL,
+                        actions.clone(),
+                        UiAction::Nav(NavStep::OpenForm(FormKind::Automation)),
+                    ))
             }
         }))
         .child(form_body(nav, actions.clone()))
         .child(confirm_line(nav, actions))
 }
 
-/// One automation row: the shared text, marked when selected. On the web its
-/// remove control asks first.
-fn automation_row(
-    nav: Signal<NavView>,
-    i: usize,
-    actions: UnboundedSender<UiAction>,
-) -> impl IntoElement {
-    let selected = move || nav.with(|n| n.selected == i);
-    let line = move || {
-        nav.with(|n| {
-            let row = n.automations.get(i).map(|r| r.text.clone()).unwrap_or_default();
-            if n.selected == i {
-                format!("> {row}")
-            } else {
-                row
-            }
-        })
-    };
-    let row = view().child(text(line).text_color(move || {
-        token_ink(style_token(if selected() { Style::Bold } else { Style::Plain }))
-    }));
-    if WEB_CONTROLS {
-        view().flex_row().child(row).child(tap(
-            DELETE_LABEL,
-            actions,
-            UiAction::Nav(NavStep::AskRemove(i)),
-        ))
-    } else {
-        row
-    }
-}
-
 /// What a click on a task row's control does, from the row index.
 type TaskControl = fn(usize) -> NavStep;
 
 /// The controls a tasks row can carry, and what each asks.
-pub(crate) const TASK_CONTROLS: [(&str, TaskControl); 2] =
-    [(TASK_MERGE_LABEL, NavStep::AskMerge), (JOB_STOP_LABEL, NavStep::AskStopJob)];
+pub(crate) const TASK_CONTROLS: [(&str, TaskControl); 3] = [
+    (TASK_MERGE_LABEL, NavStep::AskMerge),
+    (JOB_STOP_LABEL, NavStep::AskStop),
+    (DELETE_LABEL, NavStep::AskStop),
+];
 
 /// Whether row `i` carries the control `label` now.
 pub(crate) fn has_control(nav: &NavView, i: usize, label: &str) -> bool {

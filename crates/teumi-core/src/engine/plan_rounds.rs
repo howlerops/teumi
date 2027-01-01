@@ -21,20 +21,24 @@ impl Engine {
         task: &str,
         state: &mut RunLoopState,
     ) -> Result<String> {
+        state.own_words = without_suffix(task);
         if let Some(GoalCommand::Set(goal)) = teumi_types::goal::parse_command(task) {
+            state.own_words.clone_from(&goal);
             return Ok(goal);
         }
-        let Some(plan) = state.current_plan.clone() else {
-            return Ok(without_suffix(task));
-        };
+        let approved = task.starts_with(APPROVED_PLAN_TASK);
         let yes = self.config.phase() == Phase::Build
-            && (task.starts_with(APPROVED_PLAN_TASK) || leaves_plan_phase(&state.transcript));
+            && (approved || leaves_plan_phase(&state.transcript));
         if !yes {
             return Ok(without_suffix(task));
         }
-        state.plan_is_ours = true;
-        // It had its review before the user said yes.
-        state.plan_reviewed = true;
+        // A plan that is done was made for something else: the planning ended
+        // in questions, and the plan is still to come.
+        let plan = state.current_plan.clone();
+        let plan = plan.filter(|plan| approved || !goal::open_steps(Some(plan)).is_empty());
+        // One that is there had its review before the user said yes.
+        state.plan_is_ours = plan.is_some();
+        state.plan_reviewed = plan.is_some();
         let events = self.rewound_events(session_id).await?;
         let mut asked = requests(&events, true);
         if asked.is_empty() {
@@ -47,13 +51,17 @@ impl Engine {
                 return Ok(without_suffix(task));
             };
             asked = review::cut_bytes(summary, REQUEST_BYTES);
+        } else {
+            state.own_words = format!("{asked}\n\n{}", without_suffix(task));
         }
-        let _ = write!(
-            asked,
-            "\n\nThe plan made for it:\n{}\nThe user then said: {}",
-            goal::plan_lines(&plan),
-            task.trim()
-        );
+        if let Some(plan) = plan {
+            let _ = write!(
+                asked,
+                "\n\nThe plan made for it:\n{}",
+                goal::plan_lines(&plan)
+            );
+        }
+        let _ = write!(asked, "\n\nThe user then said: {}", task.trim());
         Ok(asked)
     }
 
@@ -267,7 +275,7 @@ fn without_suffix(task: &str) -> String {
 
 /// Whether the last the model was told of its phase is that it plans, so that
 /// this run is the one that builds.
-fn leaves_plan_phase(transcript: &[Message]) -> bool {
+pub(super) fn leaves_plan_phase(transcript: &[Message]) -> bool {
     let plans = |text: &str| text.contains(PLAN_PHASE_LINE) || text.contains(PLAN_PHASE_ASK);
     let notes = transcript.iter().rev().filter(|m| m.role == Role::User);
     let mut notes = notes

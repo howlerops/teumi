@@ -10,7 +10,7 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 most=${1:-40}
-before=${BEFORE:-f5acbd8a}
+before=${BEFORE:-50da8fb1}
 kept=${XDG_CACHE_HOME:-$HOME/.cache}/teumi-aims   # not in the bench folder: agents can't read that, their own program included
 mkdir -p "$kept"
 

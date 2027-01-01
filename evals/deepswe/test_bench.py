@@ -90,7 +90,7 @@ class Bench(unittest.TestCase):
 
     def test_reads_teumi_and_counts_helpers_once(self):
         use = lambda model, i, c, o=2: {"type": "usage", "model": model, "usage": {"input_tokens": i, "output_tokens": o, "cached_input_tokens": c}}
-        self.put("sessions/teumi/1.jsonl", [{"type": "task", "text": bench.PROMPT[:60]}, use("claude-opus-5-6", 100, 80), use("subagent (delegate: claude-haiku-5-5)", 50, 0),
+        self.put("sessions/teumi/1.jsonl", [{"type": "task", "text": bench.PROMPT[:60]}, use("claude-opus-5-6", 100, 80), use("subagent (delegate: claude-haiku-5-5)", 50, 0), use("review (claude-haiku-5-5)", 50, 0),
                                           {"type": "message", "message": {"role": "assistant", "content": "All done.", "tool_calls": [{}, {}]}}, {"type": "turn_trace", "failure_label": "end_turn"}])
         self.put("sessions/teumi/2.jsonl", [{"type": "task", "text": "help"}, use("claude-haiku-5-5", 50, 0), use("claude-haiku-5-5", 900, 900, 1), {"type": "tool_result", "outcome": {"is_error": True}}])
         m = bench.read_teumi(self.dir)

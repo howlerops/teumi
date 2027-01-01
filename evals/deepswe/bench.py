@@ -284,7 +284,7 @@ def read_teumi(run):
         main = any(e.get("type") == "task" and str(e.get("text", "")).startswith(PROMPT[:40]) for e in rows[:3])
         for e in rows:
             t = e.get("type")
-            if t == "usage" and "subagent" not in str(e.get("model")):  # each helper has a file of its own
+            if t == "usage" and "subagent" not in str(e.get("model")) and not str(e.get("model")).startswith("review ("):  # each helper and reviewer has a file of its own
                 u = e.get("usage") or {}
                 hit = int(u.get("cached_input_tokens") or 0)
                 add(m, e.get("model"), {"input": int(u.get("input_tokens") or 0) - hit, "cache_read": hit, "output": u.get("output_tokens")})

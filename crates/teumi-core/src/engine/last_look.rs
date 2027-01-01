@@ -59,6 +59,7 @@ impl Engine {
         let seen = seen_since(&state.transcript, task);
         let (dir, facts) = (self.config.working_dir.clone(), state.run_facts.clone());
         let (task, answer) = (task.to_string(), state.answer.clone());
+        let own_words = state.own_words.clone();
         // What was not tried is no question where Teumi runs the project's
         // check itself, nor after one small write.
         let tried = state.passing_check_since_mutation
@@ -79,7 +80,7 @@ impl Engine {
                 tried,
                 seen: &seen,
             };
-            if !size.is_small() || doubts::has_spec(&task, &changed) {
+            if !size.is_small() || doubts::has_spec(&own_words, &changed) {
                 return Looked::Left(size.is_large());
             }
             let doubts = doubts::find(&work);

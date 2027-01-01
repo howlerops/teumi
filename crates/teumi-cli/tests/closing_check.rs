@@ -89,3 +89,12 @@ fn a_fix_is_told_with_the_whole_job() {
     let both = |said: &str| said.contains(SUMMARY) && said.ends_with("The port is now 9090.");
     assert!(both(&live) && both(&again), "{live}\n{again}");
 }
+
+/// A client puts what comes together as it is, and no step stands between the
+/// summary and a word that is added to it.
+#[test]
+fn a_word_added_to_the_summary_begins_a_paragraph() {
+    let added = "The old test is gone:\nit asked for port 80.";
+    let (live, _) = in_an_editor(&[text(added)]);
+    assert_eq!(live, format!("{SUMMARY}\n\n{added}"));
+}

@@ -228,6 +228,14 @@ class Parts(unittest.TestCase):
                 self.assertGreaterEqual(m["most"], m["usd"])
             self.assertGreater(live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["most"], live.usage("teumi", [os.path.join(d, "teumi.jsonl")])["usd"])
 
+    def test_a_reviewer_is_counted_once(self):
+        """Teumi charges it to the chat under `review (...)`, and it has a log of its own as well."""
+        use = lambda model: json.dumps({"type": "usage", "model": model, "usage": {"input_tokens": 1000, "output_tokens": 10, "cached_input_tokens": 0}}) + "\n"
+        with tempfile.TemporaryDirectory() as d:
+            live.bench.write(os.path.join(d, "chat.jsonl"), use("claude-opus-5-6") + use("review (claude-opus-5-6)"))
+            live.bench.write(os.path.join(d, "reviewer.jsonl"), use("claude-opus-5-6"))
+            self.assertEqual(live.usage("teumi", [d])["turns"], 2)
+
     def test_the_first_sign_is_one_of_the_model(self):
         agent = acp.Agent.__new__(acp.Agent)
         agent.turn, agent.pause = acp.blank(), None

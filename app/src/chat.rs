@@ -388,7 +388,7 @@ pub enum UiAction {
     Clear,
     /// `/context`: a local note from the snapshot's context and token numbers.
     Context,
-    /// Automations (`/automations`): the core's `list_automations`, then
+    /// Automations (on `/tasks`): the core's `list_automations`, then
     /// `add_automation` (a prompt on an interval) and `remove_automation`.
     ListAutomations,
     AddAutomation {
@@ -1476,7 +1476,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
                 _ => Routed::Ignored,
             };
         }
-        Screen::Automations | Screen::Tasks => return route_list_screen_key(key, facts),
+        Screen::Tasks => return route_tasks_key(key, facts),
         Screen::Diff => return route_diff_key(key, facts),
         Screen::Cloud => {
             // The masked token entry and the branch field have the DOM focus
@@ -1558,47 +1558,35 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
     }
 }
 
-/// Keys on the automations and tasks screens. An open form takes its own
-/// keys: Enter moves to the next field (and submits on the last), Tab moves
-/// on, Backspace edits, Esc closes it. Otherwise the list types a filter (Esc
-/// clears it first), arrows move, and the letters act only while the filter
-/// is empty: `a` adds and `d` removes an automation; `n` creates, `m` merges,
-/// and Enter attaches a task.
-fn route_list_screen_key(key: Key, facts: &KeyFacts) -> Routed {
+/// Keys on the tasks screen. An open form takes its own keys: Enter moves to
+/// the next field (and submits on the last), Tab moves on, Backspace edits,
+/// Esc closes it. Otherwise the list types a filter (Esc clears it first),
+/// arrows move, and the letters act only while the filter is empty: `n` starts
+/// a task, `a` an automation, `x` (or `d`) stops or removes the row, `m`
+/// merges a task, and Enter attaches it.
+fn route_tasks_key(key: Key, facts: &KeyFacts) -> Routed {
     use crate::nav::FormKind;
     if facts.form_open {
         return route_form_key(key);
     }
-    let automations = facts.screen == Screen::Automations;
-    let tasks = facts.screen == Screen::Tasks;
-    match key {
-        Key::Escape if facts.filter_active => Routed::Nav(NavStep::ClearFilter),
-        Key::Escape => Routed::Nav(NavStep::Back),
-        Key::Up => Routed::Nav(NavStep::Move(-1)),
-        Key::Down => Routed::Nav(NavStep::Move(1)),
-        Key::Backspace => Routed::Nav(NavStep::FilterBack),
-        Key::Enter if tasks => match facts.selected_task {
-            Some(id) => Routed::Nav(NavStep::Attach(id)),
-            None => Routed::Ignored,
+    let row = facts.selected_index;
+    Routed::Nav(match key {
+        Key::Escape if facts.filter_active => NavStep::ClearFilter,
+        Key::Escape => NavStep::Back,
+        Key::Up => NavStep::Move(-1),
+        Key::Down => NavStep::Move(1),
+        Key::Backspace => NavStep::FilterBack,
+        Key::Enter => match facts.selected_task {
+            Some(id) => NavStep::Attach(id),
+            None => return Routed::Ignored,
         },
-        Key::Char('a') if automations && !facts.filter_active => {
-            Routed::Nav(NavStep::OpenForm(FormKind::Automation))
-        }
-        Key::Char('d') if automations && !facts.filter_active => {
-            Routed::Nav(NavStep::AskRemove(facts.selected_index))
-        }
-        Key::Char('n') if tasks && !facts.filter_active => {
-            Routed::Nav(NavStep::OpenForm(FormKind::Task))
-        }
-        Key::Char('m') if tasks && !facts.filter_active => {
-            Routed::Nav(NavStep::AskMerge(facts.selected_index))
-        }
-        Key::Char('x') if tasks && !facts.filter_active => {
-            Routed::Nav(NavStep::AskStopJob(facts.selected_index))
-        }
-        Key::Char(c) => Routed::Nav(NavStep::Filter(c)),
-        _ => Routed::Ignored,
-    }
+        Key::Char('n') if !facts.filter_active => NavStep::OpenForm(FormKind::Task),
+        Key::Char('a') if !facts.filter_active => NavStep::OpenForm(FormKind::Automation),
+        Key::Char('m') if !facts.filter_active => NavStep::AskMerge(row),
+        Key::Char('x' | 'd') if !facts.filter_active => NavStep::AskStop(row),
+        Key::Char(c) => NavStep::Filter(c),
+        _ => return Routed::Ignored,
+    })
 }
 
 /// The keys while an inline form is open.
@@ -3537,7 +3525,6 @@ impl Host {
             | Screen::Models
             | Screen::Picker
             | Screen::Auth
-            | Screen::Automations
             | Screen::Tasks
             | Screen::Helpers
                 if !self.nav.confirming() && !self.nav.form_open() && !self.nav.auth_keying() =>

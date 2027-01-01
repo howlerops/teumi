@@ -265,7 +265,6 @@ const GROUPS: &[(&str, &[&str])] = &[
             "guided-goal",
             "loop",
             "schedule",
-            "automations",
             "worktree",
             "tasks",
         ],
@@ -566,6 +565,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             "ask" => UiAction::SetApprovalMode(ApprovalModeWire::Ask),
             "yolo" => UiAction::SetApprovalMode(ApprovalModeWire::ApproveAll),
             "deny" => UiAction::SetApprovalMode(ApprovalModeWire::Deny),
+            "plan" => UiAction::SetPhase(Phase::Plan),
             _ => usage("mode"),
         },
         "sandbox" => match args {
@@ -611,6 +611,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "research" | "deep-research" if args.is_empty() => usage("research"),
         "research" | "deep-research" => UiAction::Workflow(format!("research {args}")),
         "new-workflow" if args.is_empty() => usage("new-workflow"),
+        "loop" | "schedule" if args.is_empty() => UiAction::Nav(NavStep::ShowTimer(word == "loop")),
         "loop" => UiAction::Timer(true, args.to_string()),
         "schedule" => UiAction::Timer(false, args.to_string()),
         "recap" => UiAction::Recap,
@@ -719,7 +720,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
             Ok(turn) => UiAction::Fork(Some(turn)),
             Err(_) => usage("fork"),
         },
-        "tasks" => UiAction::Nav(NavStep::Open(Screen::Tasks)),
+        "tasks" | "automations" => UiAction::Nav(NavStep::Open(Screen::Tasks)),
         "helpers" | "subagents" => UiAction::Nav(NavStep::OpenHelpers),
         "allow" | "deny" if args.is_empty() => {
             UiAction::Nav(NavStep::OpenToolList(word == "allow"))
@@ -739,7 +740,6 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
                 _ => UiAction::Notice(SECRET_INLINE_NOTE.to_string()),
             }
         }
-        "automations" => UiAction::Nav(NavStep::Open(Screen::Automations)),
         // Bare `/worktree` opens the tasks screen; with a title it creates the task.
         "worktree" | "worktrees" if args.is_empty() => UiAction::Nav(NavStep::Open(Screen::Tasks)),
         "worktree" | "worktrees" => UiAction::CreateTask(args.to_string()),
@@ -1119,7 +1119,7 @@ mod tests {
         assert_eq!(run("/handoff the UI"), UiAction::Handoff(Some("the UI".into())));
         assert_eq!(run("/pause"), UiAction::Pause);
         assert_eq!(run("/remote-control ws://x"), UiAction::RemoteControl("ws://x".into()));
-        assert_eq!(run("/automations"), UiAction::Nav(NavStep::Open(Screen::Automations)));
+        assert_eq!(run("/automations"), UiAction::Nav(NavStep::Open(Screen::Tasks)));
         assert_eq!(run("/tasks"), UiAction::Nav(NavStep::Open(Screen::Tasks)));
         assert_eq!(run("/worktree"), UiAction::Nav(NavStep::Open(Screen::Tasks)));
         assert_eq!(run("/worktree fix parser"), UiAction::CreateTask("fix parser".into()));
@@ -1127,7 +1127,7 @@ mod tests {
 
     #[test]
     fn bad_arguments_show_the_usage_line() {
-        assert_eq!(run("/mode maybe"), UiAction::Notice("use /mode [ask|yolo|deny]".into()));
+        assert_eq!(run("/mode maybe"), UiAction::Notice("use /mode [ask|yolo|plan|deny]".into()));
         assert!(matches!(run("/remote-control"), UiAction::Notice(s) if s.starts_with("use ")));
     }
 

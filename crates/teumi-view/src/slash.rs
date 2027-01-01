@@ -50,8 +50,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "mode",
-        usage: "/mode [ask|yolo|deny]",
-        about: "what it may do: ask you first, work without asking, or only read (permissions)",
+        usage: "/mode [ask|yolo|plan|deny]",
+        about: "what it may do: ask you first, work without asking, plan first, or only read (permissions)",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -114,8 +114,8 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "tasks",
         usage: "/tasks",
-        about: "commands in the background, and work in its own copy of the folder: output, stop, merge",
-        aliases: &[],
+        about: "all that runs beside the chat: commands, work in its own copy of the folder, loops, schedules, automations; see, stop, merge, add",
+        aliases: &["automations"],
         scope: Scope::Session,
     },
     SlashSpec {
@@ -128,7 +128,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "worktree",
         usage: "/worktree [title]",
-        about: "have a task done in its own copy of the folder; bare lists them, like /tasks",
+        about: "have a task done in its own copy of the folder; bare opens /tasks",
         aliases: &["worktrees"],
         scope: Scope::Session,
     },
@@ -268,7 +268,7 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "handoff",
         usage: "/handoff [focus]",
-        about: "go on in a fresh session that starts from a summary of this one",
+        about: "go on in a fresh session that starts from a summary of this one; its loop or schedule goes along",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -282,14 +282,14 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
     SlashSpec {
         name: "loop",
         usage: "/loop [5m] [x10] <what to do> [until `<command>`]",
-        about: "do it again and again until the command succeeds; bare shows it, off stops it",
+        about: "do it again and again until the command succeeds; bare shows it in /tasks, off stops it",
         aliases: &[],
         scope: Scope::Session,
     },
     SlashSpec {
         name: "schedule",
         usage: "/schedule <30m|17:30|daily 9:00|reset> <what to do>",
-        about: "do it at a time, or when the rate limit ends (reset); bare shows it, off removes it",
+        about: "do it at a time, or when the rate limit ends (reset); bare shows it in /tasks, off removes it",
         aliases: &[],
         scope: Scope::Session,
     },
@@ -410,13 +410,6 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         usage: "/remote-control <bridge-url>",
         about: "watch and drive this chat from another device, through a bridge",
         aliases: &["rc"],
-        scope: Scope::Server,
-    },
-    SlashSpec {
-        name: "automations",
-        usage: "/automations",
-        about: "what Teumi runs by itself, every so often",
-        aliases: &[],
         scope: Scope::Server,
     },
     SlashSpec {
