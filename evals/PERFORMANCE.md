@@ -602,9 +602,37 @@ attempts were compared with the last three, so every difference is luck.
 - **Two** in `ts-9-loop`, on reading quoted values and comments. The cause is not traced.
 - These tasks name a spec, so the [spec check](#spec-derived-checks-verify-spec_checks) ran in all five, and passed each one. Three times its test case misread the rule
   the same way the code did, twice it tried no empty call (read from the saved chats). A check that the author of the code makes up inherits the author's reading.
-- **Not built, and untested:** to quote the spec's sentence beside each expected answer, and to try zero, one and one too many for each count or limit it states. The
-  misses this file knows of often lie one step outside something stated: no argument where one or more are asked, padding before the end in base64, and `float()` in
-  the list of the long bandit task.
+- **Fixed since:** the spec check and the last look also try none, one and one too many of what is counted ([next section](#miscounted-arguments-in-the-checks-dec-31-2026)).
+
+### Miscounted arguments in the checks (Dec 31, 2026)
+
+The spec check and the last look now ask to write the stated sentence beside each expected answer, to try none, one and one too many of each stated count or limit, and to
+add nothing to a stated list. No extra turn: only the text of the two checks changed. `evals/chats/rules.sh` played nine jobs with the version before and with this one,
+Sonnet at medium effort: 112 runs, $9.40 at list price, 42 minutes. What would mean a merge was [written down before](chats/README.md#rules-that-a-job-states).
+
+| | Runs | Wrong at first | List price | Minutes |
+|---|---|---|---|---|
+| State a count, a limit or a list, before | 40 | 10 | $3.80 | 34 |
+| The same, with the change | 40 | **1** | $4.19 | 36 |
+| State none, before | 16 | 0 | $0.69 | 6 |
+| The same, with the change | 16 | 0 | $0.73 | 6 |
+
+| Wrong at first, of 8 | Before | With the change |
+|---|---|---|
+| `limits-min-rust` | 5 | 0 |
+| `limits-min-go` | 2 | 0 |
+| `limits-safe-list` | 3 | 1 |
+| `limits-query`, `limits-again-list` | 0 | 0 |
+
+- **It fixes miscounted arguments.** Luck alone gives 1 against 10 in 0.3% of runs. But it is proven for `min()` only: two other jobs were never wrong in either version, and
+  in the third, three of the four misses were a fault of the job (below). Without those three it is 8 against 0, and 7 of the 8 are `min()`.
+- **Part of the gain was luck in the first draft.** 8 of the 16 drafts with `min()` were wrong before and 3 of 16 with the change, and the check has no say in a first draft.
+  Of the mistakes that were there to find, the new text caught 3 of 3 and the old one 1 of 8.
+- **Trying the edge seems to do the work, not the quoting.** Both scripts that saved a `min()` quoted nothing.
+- **No false alarms** in the jobs that state nothing. About 10% dearer where something is stated, 6% where nothing is. Both are too small a run to tell from luck.
+- **A side effect, not scored:** in 7 of 8 runs of `limits-safe-list` the new check took out something useful that Teumi had added beyond the list, mostly `os.getenv`.
+- **A fault of the job, mended after the run:** three times Teumi wrote its tests for `pytest`, while the kit runs `python3 -m unittest` and the request never said so. It does now,
+  there and in the two jobs beside it.
 
 ### Reproduce
 

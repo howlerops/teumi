@@ -76,6 +76,16 @@ fn turn(act: &Act) -> TurnResponse {
 
 /// The answer of the job, and what the model was asked after it had answered.
 async fn job(dir: &Path, task: &str, acts: &[Act]) -> (String, Vec<String>) {
+    job_after(dir, None, task, acts).await
+}
+
+/// The same in a chat that goes on from the summary of a handoff.
+async fn job_after(
+    dir: &Path,
+    handoff: Option<&str>,
+    task: &str,
+    acts: &[Act],
+) -> (String, Vec<String>) {
     let mock = Arc::new(MockProvider::with_script(acts.iter().map(turn).collect()));
     let mut tools = ToolRegistry::new();
     tools.register(Arc::new(Hand("write")));
@@ -99,7 +109,20 @@ async fn job(dir: &Path, task: &str, acts: &[Act]) -> (String, Vec<String>) {
             ..EngineConfig::default()
         },
     };
-    let answer = engine.run_task(task).await.unwrap().answer;
+    let run = match handoff {
+        Some(summary) => {
+            let id = engine.store.create_session("fresh").await.unwrap().id;
+            let event = teumi_core::SessionEvent::Compaction {
+                summary: summary.into(),
+                summarized_events: 9,
+            };
+            engine.store.append(id, &event).await.unwrap();
+            engine.run_task_resuming(id, task).await
+        }
+        None => engine.run_task(task).await,
+    }
+    .unwrap();
+    let answer = run.answer;
     let asked = mock.requests();
     let last = asked.iter().map(|r| r.messages.last().unwrap());
     let asked = last.filter(|m| m.content.starts_with("Before") || m.content.starts_with("Spec"));
@@ -273,6 +296,76 @@ async fn a_large_job_is_asked_about_once_though_its_tests_pass() {
         let (_, asked) = job(dir.path(), "Write it", &acts).await;
         assert_eq!(asked.len(), 1, "{asked:#?}");
         assert!(asked[0].starts_with(starts), "{}", asked[0]);
+    }
+}
+
+/// The checks that are there anyway ask about what is stated, in one of them
+/// and never in two. A small job with nothing to doubt and a goal, which has
+/// a reviewer, are not asked at all.
+#[tokio::test]
+async fn what_is_stated_is_asked_about_once_and_by_no_check_of_its_own() {
+    let large =
+        || -> &'static str { Box::leak("def f():\n    return 1\n".repeat(80).into_boxed_str()) };
+    let met = || Say("Written.\nGOAL COMPLETE");
+    let pass = Say("VERDICT: PASS");
+    let (small, list) = ("def f():\n    return 1\n", "a, b and c are safe");
+    for (after, task, text, done, next, asks) in [
+        (None, "Write f()", small, Say("Done."), OK, None),
+        (
+            None,
+            list,
+            large(),
+            Say("Done."),
+            OK,
+            Some("Before finishing:"),
+        ),
+        (
+            None,
+            "As SPEC.md says",
+            small,
+            Say("Done."),
+            OK,
+            Some("Spec check:"),
+        ),
+        (
+            None,
+            "As SPEC.md says",
+            large(),
+            Say("Done."),
+            OK,
+            Some("Spec check:"),
+        ),
+        (
+            Some(list),
+            "go on",
+            large(),
+            Say("Done."),
+            OK,
+            Some("Before finishing:"),
+        ),
+        (
+            None,
+            "/goal a, b and c are safe",
+            large(),
+            met(),
+            pass,
+            None,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let acts = [Write("a.py", text), Run("pytest -q"), done, next, OK, OK];
+        let (_, asked) = job_after(dir.path(), after, task, &acts).await;
+        let stated = |ask: &&String| ask.contains("write its sentence beside each answer");
+        assert_eq!(asked.iter().filter(stated).count(), asked.len(), "{task}");
+        assert_eq!(
+            asked.len(),
+            usize::from(asks.is_some()),
+            "{task}: {asked:#?}"
+        );
+        if let Some(start) = asks {
+            assert!(asked[0].starts_with(start), "{task}: {}", asked[0]);
+            assert!(asked[0].contains("none, one and one too many"), "{task}");
+        }
     }
 }
 

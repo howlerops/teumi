@@ -18,6 +18,7 @@ import acp  # noqa: E402
 import chats  # noqa: E402
 import live  # noqa: E402
 import report  # noqa: E402
+import rules  # noqa: E402
 
 FAKE = r'''#!%s
 import glob, json, os, re, sys, threading, time, uuid
@@ -253,6 +254,30 @@ class Parts(unittest.TestCase):
             by = {(1, "c%d" % i, a): row("c%d" % i, a, dear(i) if a == "teumi" else 1.0) for i in range(12) for a in ("teumi", "omp")}
             price = next(x for x in report.compare("teumi", "omp", by, keys) if x.startswith("| Price"))
             self.assertTrue(price.endswith("| %s |" % word), price)
+
+    def test_checks_after_the_answer_are_counted(self):
+        say = lambda role, text: json.dumps({"type": "message", "message": {"role": role, "content": text}}) + "\n"
+        with tempfile.TemporaryDirectory() as d:
+            live.bench.write(os.path.join(d, "chat.jsonl"), say("user", "Write it. Before finishing: test it.") + say("assistant", "Done.") + say("user", "Spec check: list at most 8") + say("user", "Before finishing: silently re-check"))
+            self.assertEqual(live.usage("teumi", [d])["checks"], 2)
+
+    def test_when_the_rule_check_is_merged_and_when_dropped(self):
+        def run(old, new, dearer=1.0, spoiled=0, checks=1, slower=1.0):
+            row = lambda chat, kind, n, agent, right, usd=1.0, more=1.0: {"round": n, "chat": chat, "kind": kind, "agent": agent, "usd": usd, "seconds": 60 * more, "checks": checks, "messages": [{}], "first_time": right, "outcome": "right at once" if right else "not right"}
+            jobs = [row("limits-x", "limits", n, a, n >= wrong) for a, wrong in (("teumi2", old), ("teumi", new)) for n in range(40)]
+            return jobs + [row("plain-x", "plain", n, a, n >= wrong, usd, more) for a, wrong, usd, more in (("teumi2", 0, 1.0, 1.0), ("teumi", spoiled, dearer, slower)) for n in range(16)]
+        for word, rows in (("MERGE", run(16, 5)), ("MERGE", run(8, 1)), ("NOT SETTLED", run(16, 9)), ("NOT SETTLED", run(4, 2)), ("DROP", run(8, 8)), ("DROP", run(16, 5, dearer=1.3)), ("DROP", run(16, 5, slower=1.3)), ("DROP", run(16, 5, spoiled=2)), ("NOT SETTLED", run(16, 5, checks=0)), ("NOT SETTLED", run(16, 5)[:80])):
+            self.assertEqual(rules.judge(rows)[0], word, rules.show(rows))
+        # A round that only one of the two has finished counts for neither.
+        self.assertEqual(len(rules.both(run(16, 5)[:60], True)["teumi"]), 20)
+        # 3 of 20 against 9 of 20 comes out like this in 4% of draws.
+        self.assertAlmostEqual(rules.luck(3, 20, 9, 20), 0.0407, places=3)
+
+    def test_jobs_say_which_tests_are_run(self):
+        # Three answers once counted as wrong only because their tests were for pytest.
+        for chat in (c for c in chats.load() if c.kind in ("limits", "plain")):
+            commands = [a[1]["command"] for say in chat.messages for a in say.good if a[0] == "run"]
+            self.assertTrue("unittest" not in str(commands) or "unittest" in " ".join(say.text for say in chat.messages), chat.id)
 
     def test_the_small_set_and_names(self):
         every = chats.load()
