@@ -175,6 +175,27 @@ After the first four rounds it stops by itself when the version without the chec
 - **Drop:** no fewer wrong answers, or the other jobs suffer.
 - **Not settled:** anything between. Then it isn't merged.
 
+## Is Teumi as fast as oh-my-pi?
+
+```sh
+evals/chats/omp.sh           # builds this checkout, tries it for free, then plays all chats three times with both; stops at $60
+```
+
+On Dec 31, 2026 Teumi took 17% longer over the 50 chats with the same right answers ([result](../PERFORMANCE.md#everyday-chats-built-dec-31-2026)).
+This asks whether that gap is gone. Going by that run, a round takes an hour and $12.50 at list price, so three are about 3 hours and $38. It wants
+the file with the chats that are kept apart (`SEALED=FILE`; `SEALED=` in front plays without them). `gap.py` holds what the result means, written
+down before the run:
+
+- **Closed:** Teumi takes at most 5% more minutes over all chats, and luck can't hide more than 10%.
+- **Still slower:** more than 5%, and more than luck explains.
+- **Not settled:** anything between. `ROUNDS=5` in front of the same command plays two more.
+
+Right answers and price are judged beside it, each against its own luck. After every round it shows how the two stand and where Teumi lost the most time,
+with model turns, failed steps and checks after the answer. The verdict comes after the last round only, so that a lucky first one doesn't end it.
+
+**Why three rounds:** played through on a computer with about the spread of Dec 31, one round finds a gap that is really gone in half of the cases, three in
+about 7 of 10. A real gap of 10% passes for closed in 7 of 100 runs, one of 17% in 1 or none.
+
 ## How to read it
 
 - **Price, minutes and corrections** can be believed early. The report draws the chats again at random and says how far luck alone would move

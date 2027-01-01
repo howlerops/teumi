@@ -257,6 +257,20 @@ checks Teumi adds when it has already answered; about 25 s for refused writes an
 model turn took as long as omp's (3.2 s and 3.3 s). The checks came 60 times (52 looks at the task, 70 s; 4 spec checks, 40 s; 4 looks at shortcuts, 9 s) and found
 one fault, a wrong line number in `which-commit`. On long tasks they have earned their time (see [spec-derived checks](#spec-derived-checks-verify-spec_checks)).
 
+**The next run, written down before it starts (Jan 1, 2027).** `evals/chats/omp.sh`: the newest main next to omp, all 50 chats three times.
+[What counts as closed](chats/README.md#is-teumi-as-fast-as-oh-my-pi) is fixed in `gap.py`. What should be seen if the fixes do what they are for:
+
+| A round | Dec 31 | Expected | The fix behind it |
+|---|---|---|---|
+| Minutes, Teumi next to omp | +17% (luck: +6% to +33%) | 0 to +5% | All of them together |
+| `sometimes-fails`, Teumi | 179 s | under 90 s | A hung command comes back after 30 s (#202) |
+| Checks after the answer, 42 open chats | 60 | under 15 | Only on a doubt (#204) |
+| Failed steps, 42 open chats | 20, omp 9 | about 15 | Writes of files that were seen are no longer refused (#201) |
+| Right at once, of 50 | 48, omp 48 | level | Nothing here should change it; fewer checks must not cost answers |
+| Price next to omp | -5% | level or cheaper | Fewer checks, but goals, plans and their readers came in (#198) |
+
+Two things could eat up the gain: plans of more than three steps are now read by three reviewers (`plan-first`, `list-with-changes`), and large jobs get a last look on purpose.
+
 **Why it is there.** Every measure above sends one request and looks at the end. Daily use is several short messages: a correction, a rule that has to
 hold, a question that must change nothing, a stop, a file the user edits in between. Nothing had ever scored a planned second message.
 
