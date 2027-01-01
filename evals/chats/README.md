@@ -170,7 +170,7 @@ hours. After the first four rounds it stops by itself when the version without t
 `rules.py` holds what the result means, written down before the run:
 
 - **Merge:** at most half as many wrong answers as without the check, luck alone gives that in less than 5% of runs, and the other jobs have at most one more wrong
-  answer and cost at most 15% more.
+  answer and take at most 15% more money and time.
 - **Drop:** no fewer wrong answers, or the other jobs suffer.
 - **Not settled:** anything between. Then it isn't merged.
 

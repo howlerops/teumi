@@ -13,7 +13,7 @@ import live  # noqa: E402
 OLD, NEW = "teumi2", "teumi"
 ROOM = 4          # so many wrong answers of the version without the check, or there is nothing to gain
 LUCK = 0.05       # a difference that luck makes less often than this counts
-DEARER = 0.15     # what the jobs that state nothing may cost more at most
+MORE = 0.15       # by how much the jobs that state nothing may get dearer or slower at most
 WORSE = 1         # and so many more of them may go wrong, which is luck
 
 
@@ -44,9 +44,9 @@ def judge(rows):
     if not sum(r.get("checks", 0) for r in jobs[NEW]):
         return "NOT SETTLED", "No check was asked in any of these jobs, so the run says nothing about it."
     more = wrong(rest[NEW]) - wrong(rest[OLD])
-    dearer = sum(r["usd"] for r in rest[NEW]) / max(sum(r["usd"] for r in rest[OLD]), 1e-9) - 1
-    if more > WORSE or dearer > DEARER:
-        return "DROP", "It gets in the way of jobs that state nothing: %+d wrong, %+.0f%% in price." % (more, 100 * dearer)
+    dearer, slower = (sum(r[what] for r in rest[NEW]) / max(sum(r[what] for r in rest[OLD]), 1e-9) - 1 for what in ("usd", "seconds"))
+    if more > WORSE or max(dearer, slower) > MORE:
+        return "DROP", "It gets in the way of jobs that state nothing: %+d wrong, %+.0f%% in price, %+.0f%% in time." % (more, 100 * dearer, 100 * slower)
     if new >= old:
         return "DROP", "It doesn't make the answers better."
     chance = luck(new, n, old, n)

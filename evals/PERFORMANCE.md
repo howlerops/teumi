@@ -602,7 +602,8 @@ attempts were compared with the last three, so every difference is luck.
 - **Two** in `ts-9-loop`, on reading quoted values and comments. The cause is not traced.
 - These tasks name a spec, so the [spec check](#spec-derived-checks-verify-spec_checks) ran in all five, and passed each one. Three times its test case misread the rule
   the same way the code did, twice it tried no empty call (read from the saved chats). A check that the author of the code makes up inherits the author's reading.
-- **Not built, and untested:** to quote the spec's sentence beside each expected answer, and to try zero, one and one too many for each count or limit it states. The
+- **Built since, and not yet tested with a model:** the spec check and the last look ask to write the stated sentence beside each expected answer and to try none, one and
+  one too many. `evals/chats/rules.sh` compares it with the version before, and it is merged only if that shows [what was written down](chats/README.md#rules-that-a-job-states). The
   misses this file knows of often lie one step outside something stated: no argument where one or more are asked, padding before the end in base64, and `float()` in
   the list of the long bandit task.
 

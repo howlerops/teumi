@@ -262,11 +262,11 @@ class Parts(unittest.TestCase):
             self.assertEqual(live.usage("teumi", [d])["checks"], 2)
 
     def test_when_the_rule_check_is_merged_and_when_dropped(self):
-        def run(old, new, dearer=1.0, spoiled=0, checks=1):
-            row = lambda chat, kind, n, agent, right, usd=1.0: {"round": n, "chat": chat, "kind": kind, "agent": agent, "usd": usd, "seconds": 60, "checks": checks, "messages": [{}], "first_time": right, "outcome": "right at once" if right else "not right"}
+        def run(old, new, dearer=1.0, spoiled=0, checks=1, slower=1.0):
+            row = lambda chat, kind, n, agent, right, usd=1.0, more=1.0: {"round": n, "chat": chat, "kind": kind, "agent": agent, "usd": usd, "seconds": 60 * more, "checks": checks, "messages": [{}], "first_time": right, "outcome": "right at once" if right else "not right"}
             jobs = [row("limits-x", "limits", n, a, n >= wrong) for a, wrong in (("teumi2", old), ("teumi", new)) for n in range(40)]
-            return jobs + [row("plain-x", "plain", n, a, n >= wrong, usd) for a, wrong, usd in (("teumi2", 0, 1.0), ("teumi", spoiled, dearer)) for n in range(16)]
-        for word, rows in (("MERGE", run(16, 5)), ("MERGE", run(8, 1)), ("NOT SETTLED", run(16, 9)), ("NOT SETTLED", run(4, 2)), ("DROP", run(8, 8)), ("DROP", run(16, 5, dearer=1.3)), ("DROP", run(16, 5, spoiled=2)), ("NOT SETTLED", run(16, 5, checks=0)), ("NOT SETTLED", run(16, 5)[:80])):
+            return jobs + [row("plain-x", "plain", n, a, n >= wrong, usd, more) for a, wrong, usd, more in (("teumi2", 0, 1.0, 1.0), ("teumi", spoiled, dearer, slower)) for n in range(16)]
+        for word, rows in (("MERGE", run(16, 5)), ("MERGE", run(8, 1)), ("NOT SETTLED", run(16, 9)), ("NOT SETTLED", run(4, 2)), ("DROP", run(8, 8)), ("DROP", run(16, 5, dearer=1.3)), ("DROP", run(16, 5, slower=1.3)), ("DROP", run(16, 5, spoiled=2)), ("NOT SETTLED", run(16, 5, checks=0)), ("NOT SETTLED", run(16, 5)[:80])):
             self.assertEqual(rules.judge(rows)[0], word, rules.show(rows))
         # A round that only one of the two has finished counts for neither.
         self.assertEqual(len(rules.both(run(16, 5)[:60], True)["teumi"]), 20)

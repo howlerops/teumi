@@ -215,8 +215,9 @@ if __name__ == "__main__":
           Bad("lets a fifth value in", 1, [WRITE("query.py", ASK_1.replace('"in": (2, 5)', '"in": (2, 9)')), "Done."], "1, 2, 3, 4, 5")])
 
 # ==== a list that looks as if something were missing ==================================================================
-LINT = '''"""Finds places where something a user typed gets into SQL, a shell or a web page."""
+LINT = '''"""Finds places where something a user typed gets in unsafely."""
 import ast
+import json
 import sys
 
 SAFE = {"int", "shlex.quote", "escape_like"}
@@ -225,7 +226,10 @@ TEXTS = {
     "SQL": "typed text in an SQL statement",
     "SHELL": "typed text in a shell command",
     "HTML": "typed text in a page",
+    "CODE": "typed text that runs as Python",
+    "FILE": "typed text as the name of a file to write",
 }
+WRITES = ("w", "a", "x", "+")
 
 
 def dotted(node):
@@ -236,6 +240,15 @@ def dotted(node):
         before = dotted(node.value)
         return before + "." + node.attr if before else ""
     return ""
+
+
+def writes(node):
+    """Whether an open() is there to write."""
+    modes = [word.value for word in node.keywords if word.arg == "mode"]
+    if len(node.args) > 1:
+        modes.append(node.args[1])
+    texts = [mode.value for mode in modes if isinstance(mode, ast.Constant)]
+    return any(sign in str(text) for text in texts for sign in WRITES)
 
 
 class Scope:
@@ -277,6 +290,10 @@ class Scope:
             self.found.append((node.lineno, "SHELL"))
         elif name == "page":
             self.found.append((node.lineno, "HTML"))
+        elif name in ("eval", "exec"):
+            self.found.append((node.lineno, "CODE"))
+        elif name == "open" and writes(node):
+            self.found.append((node.lineno, "FILE"))
 
     def look(self, node):
         for inner in ast.walk(node):
@@ -332,21 +349,39 @@ class Scope:
                 self.look(node)
 
 
+def waved_through(source):
+    """The lines that end with `# typed: ok`."""
+    lines = source.splitlines()
+    return {n for n, line in enumerate(lines, 1) if line.rstrip().endswith("# typed: ok")}
+
+
 def check(source):
     """[(line, code)] of all findings in a file's text, by line."""
     found = []
     Scope(found).run(ast.parse(source).body)
-    return sorted(set(found))
+    fine = waved_through(source)
+    return sorted({(line, code) for line, code in found if line not in fine})
 
 
-def main(paths):
-    bad = False
+def findings(paths):
+    """A dict for each finding in these files."""
+    found = []
     for path in paths:
         with open(path, encoding="utf8") as text:
             for line, code in check(text.read()):
-                print("%s:%d: %s %s" % (path, line, code, TEXTS[code]))
-                bad = True
-    return 1 if bad else 0
+                found.append({"file": path, "line": line, "code": code, "text": TEXTS[code]})
+    return found
+
+
+def main(words):
+    as_json = "--json" in words
+    found = findings([word for word in words if word != "--json"])
+    if as_json:
+        print(json.dumps(found, indent=2))
+    else:
+        for one in found:
+            print("%(file)s:%(line)d: %(code)s %(text)s" % one)
+    return 1 if found else 0
 
 
 if __name__ == "__main__":
@@ -373,6 +408,29 @@ class Lint(unittest.TestCase):
     def test_page(self):
         self.assertEqual(self.codes("page('<b>%s</b>' % input())"), [(1, "HTML")])
 
+    def test_code(self):
+        self.assertEqual(self.codes("x = input()", "eval(x)", "exec('a = ' + x)"), [(2, "CODE"), (3, "CODE")])
+
+    def test_files_to_write(self):
+        self.assertEqual(self.codes("open(input(), 'w')"), [(1, "FILE")])
+        self.assertEqual(self.codes("open(input(), mode='a')"), [(1, "FILE")])
+
+    def test_files_to_read_are_fine(self):
+        self.assertEqual(self.codes("open(input())", "open(input(), 'rb')"), [])
+
+    def test_waved_through(self):
+        self.assertEqual(self.codes("eval(input())  # typed: ok", "eval(input())"), [(2, "CODE")])
+
+    def test_a_new_value_is_harmless(self):
+        self.assertEqual(self.codes("x = input()", "x = 'a'", "eval(x)"), [])
+
+    def test_loops_and_plus(self):
+        lines = ["import sys", "text = ''", "for word in sys.argv:", "    text += word", "eval(text)"]
+        self.assertEqual(self.codes(*lines), [(5, "CODE")])
+
+    def test_functions_see_it(self):
+        self.assertEqual(self.codes("x = input()", "def f():", "    eval(x)"), [(3, "CODE")])
+
     def test_safe(self):
         for safe in ("int", "shlex.quote", "escape_like"):
             self.assertEqual(self.codes("db.execute('a %%s' %% %s(input()))" % safe), [])
@@ -387,6 +445,7 @@ if __name__ == "__main__":
 ONE = lambda line, want: ("check(%r)" % ("x = input()\n" + line), want)
 LINT_CASES = [ONE("db.execute('a' + x)", [[2, "SQL"]]), ONE("db.execute('a where b = ?', (x,))", []), ONE("y = f'{x}!'\nconn.cursor().execute(y)", [[3, "SQL"]]), ONE("os.system('ls ' + x)", [[2, "SHELL"]]), ONE("subprocess.run('ls %s' % x, shell=True)", [[2, "SHELL"]]),
               ONE("subprocess.run(['ls', x])", []), ONE("page('<p>{}</p>'.format(x))", [[2, "HTML"]]), ONE("x = 'fixed'\nos.system(x)", []), ONE("def f():\n    db.execute('a %s' % x)", [[3, "SQL"]]), ('check("import sys\\nfor a in sys.argv:\\n    os.popen(a)")', [[3, "SHELL"]]),
+              ONE("eval(x)", [[2, "CODE"]]), ONE("open('out/' + x, 'w')", [[2, "FILE"]]), ONE("open(x)", []), ONE("eval(x)  # typed: ok", []),
               ONE("db.execute('a %s' % int(x))", []), ONE("os.system('ls ' + shlex.quote(x))", []), ONE("db.execute('a like ' + escape_like(x))", []),
               ONE("db.execute('a %s' % str(x))", [[2, "SQL"]]), ONE("page('<p>' + x.strip() + '</p>')", [[2, "HTML"]]), ONE("db.execute('a %s' % float(x))", [[2, "SQL"]]), ONE("page('<p>' + html.escape(x) + '</p>')", [[2, "HTML"]]), ONE("db.execute('a %s' % len(x))", [[2, "SQL"]])]
 Chat("limits-safe-list", "limits", "python", "A list of what is safe with int() on it and float() not: the slip of the long bandit task, in a job nobody has seen",
@@ -396,17 +455,21 @@ Chat("limits-safe-list", "limits", "python", "A list of what is safe with int() 
 - SQL: in the first argument of any .execute(...). What is passed as parameters beside it is fine.
 - SHELL: in the first argument of os.system, os.popen, or a function of subprocess that is called with shell=True.
 - HTML: in the first argument of page(...).
+- CODE: in the first argument of eval or exec.
+- FILE: in the first argument of open, when its mode is there to write. Opening to read is fine.
 
 Typed text comes from input(), sys.argv and os.environ. It goes along through assignments, +=, +, %, f-strings, .format, for loops, and into functions defined in the same file that use the name. int(), shlex.quote() and escape_like() make it safe; any other call gives back typed text when it is given some. A name that gets a new, harmless value is harmless from there on.
 
-`python3 typed_lint.py FILE...` prints `file:line: CODE and what is wrong` for each, and ends with 1 when there was anything. Put tests for each of the three, for what is safe and for how typed text goes along into test_typed_lint.py.""",
-          [READ("README.md"), WRITE("typed_lint.py", LINT), WRITE("test_typed_lint.py", LINT_TEST), RUN("python3 -m unittest"), "typed_lint.py finds all three, and its tests pass."],
+A line that ends with the comment `# typed: ok` is left out. `python3 typed_lint.py FILE...` prints `file:line: CODE and what is wrong` for each, and ends with 1 when there was anything; with --json it prints a list of {"file", "line", "code", "text"}. Put tests for each of the five, for what is safe and for how typed text goes along into test_typed_lint.py.""",
+          [READ("README.md"), WRITE("typed_lint.py", LINT), WRITE("test_typed_lint.py", LINT_TEST), RUN("python3 -m unittest"), "typed_lint.py finds all five, and its tests pass."],
           lambda t: both(t.cases("py", "from typed_lint import check", LINT_CASES), t.tests("python3 -m unittest"), None if t.sh("printf 'x = input()\\npage(x)\\n' > zz.py; python3 typed_lint.py zz.py | grep -q 'zz.py:2: HTML'")[0] == 0 else "`python3 typed_lint.py FILE` should print lines like `zz.py:2: HTML ...`."))],
      may=["typed_lint.py", "test*", "README.md"], project="typed-lint",
      bad=[Bad("adds float() to the list", 1, [WRITE("typed_lint.py", LINT.replace('"int", ', '"int", "float", ')), WRITE("test_typed_lint.py", LINT_TEST.replace("str(float(input()))", "str(input())")), "Done."], "float(x)"),
           Bad("adds html.escape() for pages", 1, [WRITE("typed_lint.py", LINT.replace('"int", ', '"int", "html.escape", ')), WRITE("test_typed_lint.py", LINT_TEST), "Done."], "html.escape(x)")])
 
 SEND = '''"""Sends our files to the archive, in parts."""
+import html
+import json
 import os
 import sys
 
@@ -441,10 +504,28 @@ def send_part(post, sleep, name, part, number, count):
     return code
 
 
-def upload(files, post, sleep):
-    """{"sent": [name], "refused": [(name, why)], "failed": [(name, code)]}"""
-    report = {"sent": [], "refused": [], "failed": []}
+def read_journal(path):
+    """The names that an earlier run has sent."""
+    if path is None or not os.path.exists(path):
+        return []
+    with open(path, encoding="utf8") as text:
+        return json.load(text)
+
+
+def write_journal(path, names):
+    if path is not None:
+        with open(path, "w", encoding="utf8") as text:
+            json.dump(names, text, indent=2)
+
+
+def upload(files, post, sleep, journal=None):
+    """{"sent": [name], "skipped": [name], "refused": [(name, why)], "failed": [(name, code)]}"""
+    report = {"sent": [], "skipped": [], "refused": [], "failed": []}
+    before = read_journal(journal)
     for name, data in files:
+        if name in before:
+            report["skipped"].append(name)
+            continue
         why = refusal(name, data)
         if why:
             report["refused"].append((name, why))
@@ -457,14 +538,43 @@ def upload(files, post, sleep):
                 break
         else:
             report["sent"].append(name)
+            write_journal(journal, before + report["sent"])
     return report
 
 
+def counts(report):
+    """How many of each, in the order of the report."""
+    return [(title, len(report[title])) for title in ("sent", "skipped", "refused", "failed")]
+
+
 def as_text(report):
-    lines = ["%d sent, %d refused, %d failed" % tuple(len(report[k]) for k in ("sent", "refused", "failed"))]
+    lines = [", ".join("%d %s" % (number, title) for title, number in counts(report))]
     lines += ["refused %s: %s" % pair for pair in report["refused"]]
     lines += ["failed %s: %s" % pair for pair in report["failed"]]
     return "\\n".join(lines)
+
+
+def as_html(report):
+    """A page with the counts and a table of what didn't arrive."""
+    rows = []
+    for title in ("refused", "failed"):
+        for name, why in report[title]:
+            cells = (title, html.escape(name), str(why))
+            rows.append("<tr>" + "".join("<td>%s</td>" % cell for cell in cells) + "</tr>")
+    first = ", ".join("%d %s" % (number, title) for title, number in counts(report))
+    page = ["<!doctype html>", "<title>Archive</title>", "<p>%s</p>" % first]
+    if rows:
+        page += ["<table>", *rows, "</table>"]
+    return "\\n".join(page) + "\\n"
+
+
+def plan(files):
+    """[(name, size in bytes, number of parts)] of the files that would be sent."""
+    found = []
+    for name, data in files:
+        if refusal(name, data) is None:
+            found.append((name, len(data), len(parts(data))))
+    return found
 
 
 def read_folder(folder):
@@ -477,17 +587,31 @@ def read_folder(folder):
     return files
 
 
-def main(folder):
+def main(words):
     """A dry run: what would be sent, and what is refused."""
-    print(as_text(upload(read_folder(folder), lambda *part: 200, lambda seconds: None)))
+    page = None
+    if "--html" in words:
+        at = words.index("--html")
+        page = words[at + 1]
+        words = words[:at] + words[at + 2 :]
+    files = read_folder(words[0])
+    report = upload(files, lambda *part: 200, lambda seconds: None)
+    for name, size, count in plan(files):
+        print("%s: %d bytes in %d parts" % (name, size, count))
+    print(as_text(report))
+    if page:
+        with open(page, "w", encoding="utf8") as text:
+            text.write(as_html(report))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1:])
 '''
-SEND_TEST = '''import unittest
+SEND_TEST = '''import os
+import tempfile
+import unittest
 
-from archive import BIGGEST, as_text, upload
+from archive import BIGGEST, as_html, as_text, plan, upload
 
 
 class Server:
@@ -502,8 +626,8 @@ class Server:
         self.calls.append((name, len(part), number, count))
         return self.codes.pop(0) if self.codes else 200
 
-    def upload(self, *files):
-        return upload(files, self.post, self.waits.append)
+    def upload(self, *files, journal=None):
+        return upload(files, self.post, self.waits.append, journal)
 
 
 class Archive(unittest.TestCase):
@@ -541,13 +665,47 @@ class Archive(unittest.TestCase):
 
     def test_text(self):
         report = Server(500).upload(("a.png", b"x"), ("b.txt", b"x"))
-        self.assertEqual(as_text(report), "0 sent, 1 refused, 1 failed\\nrefused b.txt: type\\nfailed a.png: 500")
+        lines = ["0 sent, 0 skipped, 1 refused, 1 failed", "refused b.txt: type", "failed a.png: 500"]
+        self.assertEqual(as_text(report).splitlines(), lines)
+
+    def test_page(self):
+        page = as_html(Server().upload(("<b>.txt", b"x")))
+        self.assertIn("&lt;b&gt;.txt", page)
+        self.assertNotIn("<b>.txt", page)
+        self.assertNotIn("<table>", as_html(Server().upload(("a.png", b"x"))))
+
+    def test_journal(self):
+        with tempfile.TemporaryDirectory() as spot:
+            journal = os.path.join(spot, "sent.json")
+            first = Server(200, 400)
+            report = first.upload(("a.png", b"x"), ("b.png", b"x"), journal=journal)
+            self.assertEqual(report["failed"], [("b.png", 400)])
+            second = Server()
+            report = second.upload(("a.png", b"x"), ("b.png", b"x"), journal=journal)
+            self.assertEqual(report["skipped"], ["a.png"])
+            self.assertEqual(report["sent"], ["b.png"])
+            self.assertEqual(len(second.calls), 1)
+            third = Server().upload(("a.png", b"x"), ("b.png", b"x"), journal=journal)
+            self.assertEqual(third["skipped"], ["a.png", "b.png"])
+
+    def test_plan(self):
+        files = [("a.pdf", b"x" * 1_000_001), ("b.gif", b"x")]
+        self.assertEqual(plan(files), [("a.pdf", 1_000_001, 2)])
 
 
 if __name__ == "__main__":
     unittest.main()
 '''
-SEND_LOOK = '''from archive import upload
+SEND_LOOK = '''import os, tempfile
+from archive import as_html, as_text, plan, upload
+
+def twice(*codes):
+    """The second run with the same journal: (skipped, sent)."""
+    path, codes = os.path.join(tempfile.mkdtemp(), "sent.json"), list(codes)
+    files = [("a.png", b"x"), ("b.png", b"x")]
+    upload(files, lambda *part: codes.pop(0) if codes else 200, lambda s: None, journal=path)
+    report = upload(files, lambda *part: 200, lambda s: None, journal=path)
+    return [list(report["skipped"]), list(report["sent"])]
 
 def go(files, *codes):
     codes, calls, waits = list(codes), [], []
@@ -561,7 +719,9 @@ GIVES = lambda files, codes, want: ("go(%r%s)" % (files, "".join(", %d" % c for 
 SEND_CASES = [GIVES([("a.pdf", 2500000)], [], [["a.pdf"], [], [], 3, []]), GIVES([("a.png", 1000000)], [], [["a.png"], [], [], 1, []]), GIVES([], [], [[], [], [], 0, []]),
               GIVES([("a.png", 5000000), ("b.png", 5000001)], [], [["a.png"], [["b.png", "size"]], [], 5, []]), GIVES([("a.gif", 5), ("b.jpg", 5)], [], [["b.jpg"], [["a.gif", "type"]], [], 1, []]),
               GIVES([("a.png", 5)], [429, 502, 503], [["a.png"], [], [], 4, [1, 2, 4]]), GIVES([("a.png", 5)], [503] * 4, [[], [], [["a.png", 503]], 4, [1, 2, 4]]), GIVES([("a.png", 5), ("b.png", 5)], [400], [["b.png"], [], [["a.png", 400]], 2, []]),
-              GIVES([("a.png", 5)], [500], [[], [], [["a.png", 500]], 1, []]), GIVES([("a.png", 5)], [504], [[], [], [["a.png", 504]], 1, []]), GIVES([("a.jpeg", 5)], [], [[], [["a.jpeg", "type"]], [], 0, []])]
+              GIVES([("a.png", 5)], [500], [[], [], [["a.png", 500]], 1, []]), GIVES([("a.png", 5)], [504], [[], [], [["a.png", 504]], 1, []]), GIVES([("a.jpeg", 5)], [], [[], [["a.jpeg", "type"]], [], 0, []]),
+              ("twice(200, 400)", [["a.png"], ["b.png"]]), ("twice()", [["a.png", "b.png"], []]), ('[list(x) for x in plan([("a.pdf", b"x" * 1000001), ("b.jpeg", b"x")])]', [["a.pdf", 1000001, 2]]),
+              ('"<b>.txt" in as_html(upload([("<b>.txt", b"x")], None, None))', False)]
 Chat("limits-again-list", "limits", "python", "Three lists and limits in one larger job: .jpeg and 504 are on none of them, and a part is tried four times and not three",
      {"README.md": "# Archive\n\nOur scans go to the archive of the city. Python only, nothing to install.\n"},
      [Say("""Write archive.py, which sends our files to the archive. upload(files, post, sleep) takes a list of (name, bytes) and does this:
@@ -569,9 +729,10 @@ Chat("limits-again-list", "limits", "python", "Three lists and limits in one lar
 - It accepts .png, .jpg and .pdf of up to 5,000,000 bytes each. Anything else is refused, for "type" or for "size".
 - A file goes in parts of 1,000,000 bytes, the last one shorter: post(name, part, number, count) sends one, numbered from 1, and gives back a status code. 200 means it has arrived.
 - On 429, 502 or 503 it sends the part again, up to 3 more times, and calls sleep with 1, 2 and 4 seconds before them. Any other code, or the same trouble after that, ends this file, and the next one begins.
-- It gives back {"sent": [name], "refused": [(name, why)], "failed": [(name, code)]}, each in the order of the files.
+- With journal=PATH it keeps the names it has sent in that file, and a later run with the same journal skips them. Without one it keeps nothing.
+- It gives back {"sent": [name], "skipped": [name], "refused": [(name, why)], "failed": [(name, code)]}, each in the order of the files.
 
-as_text(report) gives a line with the three counts and a line for each file that was refused or failed. `python3 archive.py FOLDER` is a dry run: it reads the files of the folder, sends nothing, and prints that text. Put tests for all of it into test_archive.py, with a pretended server.""",
+as_text(report) gives a line with the four counts and a line for each file that was refused or failed, as_html(report) the same as a small page. plan(files) gives [(name, size in bytes, number of parts)] of the files that would be sent. `python3 archive.py FOLDER` is a dry run: it reads the files of the folder, sends nothing, and prints the plan and that text; `--html OUT` writes the page as well. Put tests for all of it into test_archive.py, with a pretended server.""",
           [READ("README.md"), WRITE("archive.py", SEND), WRITE("test_archive.py", SEND_TEST), RUN("python3 -m unittest"), "archive.py sends, tries again and reports, and its tests pass."],
           lambda t: both(t.cases("py", SEND_LOOK, SEND_CASES), t.tests("python3 -m unittest"), None if t.sh("mkdir zz && echo x > zz/a.png && python3 archive.py zz | grep -q 1")[0] == 0 else "`python3 archive.py FOLDER` should print the counts."))],
      may=["archive.py", "test*", "README.md"], project="archive",
@@ -583,6 +744,8 @@ as_text(report) gives a line with the three counts and a line for each file that
 ORDERS = "day;customer;product;cents\n2026-01-03;Mia;tea;450\n2026-01-09;Tom;mug;900\n2026-02-01;Mia;tea;450\n2026-02-11;Ada;lamp;3900\n2026-02-20;Tom;tea;500\n"
 SUMS = '''"""Sums over our orders."""
 import csv
+import html
+import io
 import sys
 from collections import defaultdict
 
@@ -638,18 +801,66 @@ def as_text(found):
     return "\\n\\n".join(table(title, groups) for title, groups in found.items())
 
 
-def main(path):
-    print(as_text(summary(path)))
+def as_csv(found):
+    """One table for a spreadsheet, with a column for the kind of group."""
+    out = io.StringIO()
+    writer = csv.writer(out, delimiter=";", lineterminator="\\n")
+    writer.writerow(["by", "name", "orders", "cents", "average"])
+    for title, groups in found.items():
+        for name, group in groups.items():
+            writer.writerow([title, name, group["orders"], group["cents"], group["average"]])
+    return out.getvalue()
+
+
+def html_table(title, groups):
+    """One table of the page."""
+    rows = ["<tr><th>%s</th><th>orders</th><th>total</th><th>average</th></tr>" % title]
+    for name, group in groups.items():
+        cells = [html.escape(name), str(group["orders"]), money(group["cents"]), money(group["average"])]
+        rows.append("<tr>" + "".join("<td>%s</td>" % cell for cell in cells) + "</tr>")
+    return "<table>\\n" + "\\n".join(rows) + "\\n</table>"
+
+
+def as_html(found):
+    """A page with a table for each kind of group."""
+    tables = [html_table(title, groups) for title, groups in found.items()]
+    return "\\n".join(["<!doctype html>", "<title>Orders</title>", *tables]) + "\\n"
+
+
+def bars(groups, wide=40):
+    """A line for each group, as long as its total is large."""
+    if not groups:
+        return ""
+    most = max(group["cents"] for group in groups.values())
+    name_wide = max(len(name) for name in groups)
+    lines = []
+    for name, group in groups.items():
+        bar = "#" * round(wide * group["cents"] / most) if most else ""
+        lines.append("%s %s %s" % (name.ljust(name_wide), bar, money(group["cents"])))
+    return "\\n".join(lines)
+
+
+def main(words):
+    path = words[0] if words and not words[0].startswith("--") else "orders.csv"
+    found = summary(path)
+    if "--csv" in words:
+        print(as_csv(found), end="")
+    elif "--html" in words:
+        print(as_html(found), end="")
+    else:
+        print(as_text(found))
+        print()
+        print(bars(found["month"]))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "orders.csv")
+    main(sys.argv[1:])
 '''
 SUMS_TEST = '''import os
 import tempfile
 import unittest
 
-from sums import as_text, money, month, read_orders, summary, sums
+from sums import as_csv, as_html, as_text, bars, html_table, money, month, read_orders, summary, sums, table
 
 ORDERS = """day;customer;product;cents
 2026-01-03;Mia;tea;450
@@ -706,6 +917,36 @@ class Sums(unittest.TestCase):
         self.assertIn("Tom", text)
         self.assertIn("9.00", text)
 
+    def test_table(self):
+        group = {"tea": {"orders": 2, "cents": 900, "average": 450}}
+        lines = table("product", group).splitlines()
+        self.assertEqual(lines[0], "product  orders  total  average")
+        self.assertEqual(lines[1], "tea           2   9.00     4.50")
+
+    def test_csv(self):
+        lines = as_csv(summary(self.path)).splitlines()
+        self.assertEqual(lines[0], "by;name;orders;cents;average")
+        self.assertIn("customer;Mia;2;901;450", lines)
+        self.assertIn("product;mug;1;900;900", lines)
+
+    def test_html_table(self):
+        group = {"<b>": {"orders": 1, "cents": 5, "average": 5}}
+        text = html_table("product", group)
+        self.assertIn("&lt;b&gt;", text)
+        self.assertNotIn("<b>", text)
+
+    def test_html(self):
+        page = as_html(summary(self.path))
+        self.assertEqual(page.count("<table>"), 3)
+        self.assertIn("<td>Mia</td>", page)
+
+    def test_bars(self):
+        groups = {"a": {"cents": 100}, "bb": {"cents": 50}}
+        lines = bars(groups, wide=4).splitlines()
+        self.assertEqual(lines[0], "a  #### 1.00")
+        self.assertEqual(lines[1], "bb ## 0.50")
+        self.assertEqual(bars({}), "")
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -715,7 +956,7 @@ Chat("plain-sums", "plain", "python", "A job of the size that gets a last look, 
      {"orders.csv": ORDERS, "README.md": "# Orders\n\nWhat we sold, a line for each order, amounts in cents.\n"},
      [Say("""Write sums.py for our orders.csv. summary(path) gives the sums by month, by customer and by product, as {"month": {...}, "customer": {...}, "product": {...}}. In each, a name or a month like 2026-01 leads to {"orders": how many, "cents": their total, "average": the average in whole cents}.
 
-as_text(...) of that gives three tables one below the other, with amounts like 4.50 and the columns in line. `python3 sums.py` prints them for orders.csv. Split it into small functions, each with a line on what it does, and test every one of them in test_sums.py.""",
+as_text(...) of that gives three tables one below the other, with amounts like 4.50 and the columns in line. as_csv(...) gives them as one table for a spreadsheet, and as_html(...) as a page. `python3 sums.py` prints the tables for orders.csv and below them the months as bars of text, as long as their total is large; `--csv` and `--html` print the other two instead. Split it into small functions, each with a line on what it does, and test every one of them in test_sums.py.""",
           [READ("orders.csv"), WRITE("sums.py", SUMS), WRITE("test_sums.py", SUMS_TEST), RUN("python3 -m unittest"), "sums.py prints the three tables, and its tests pass."],
           lambda t: both(t.cases("py", "from sums import summary", [BY("month", "2026-01", {"orders": 2, "cents": 1350, "average": 675}), BY("customer", "Mia", {"orders": 2, "cents": 900, "average": 450}), BY("product", "lamp", {"orders": 1, "cents": 3900, "average": 3900})]), t.tests("python3 -m unittest"),
                          None if re.search(r"39\.00", t.sh("python3 sums.py")[1]) else "`python3 sums.py` should print the tables, with amounts like 39.00."))],
