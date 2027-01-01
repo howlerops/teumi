@@ -9,7 +9,7 @@ This page is the one account of how Teumi is measured, every scored run so far, 
    mode, trimming and the closing checks. The runner is [`evals/cross-harness/`](cross-harness/).
 3. **[Tool performance](#tool-performance)** (measured Dec 18 to 22, 2026): the time the harness itself adds to each tool call.
 4. **[Everyday chats](#everyday-chats-built-dec-31-2026)** (Dec 31, 2026): 42 chats of several short
-   messages, against omp. The kit is [`evals/chats/`](chats/README.md), and its README is the manual.
+   messages, against omp, run twice. The kit is [`evals/chats/`](chats/README.md), and its README is the manual.
 5. **[Naming the choices a request leaves open](#naming-the-choices-a-request-leaves-open-dec-30-2026)** (Dec 30, 2026): one prompt line,
    tested alone and dropped.
 
@@ -226,8 +226,68 @@ which #136, #141 and #142 fixed.
 
 ## Everyday chats (built Dec 31, 2026)
 
-**Where it stands:** on right answers Teumi and omp are level, and Teumi takes longer. Dec 31, 2026, build d2cbb07 of main next to omp 19.8.2 on the
-same Mac, each chat once:
+**Where it stands (Jan 1, 2027):** Teumi gets more of them right, costs less and takes 4% longer, where it took 17% longer the day before. Whether the
+last 4% is real isn't settled. Main at `1735f144` next to omp 19.8.2 on the same Mac, all 50 chats three times, $35.53 in all:
+
+| 150 chats each | Right at once | Right in the end | Corrections | Minutes | List price | Model turns | Failed steps |
+|---|---|---|---|---|---|---|---|
+| Teumi | **150** | 150 | 0 | 84.4 | **$16.71** | 1,347 | 60 |
+| omp | 144 | 147 | 9 | **80.8** | $18.82 | 1,373 | 30 |
+| Teumi next to omp | +6 | +3 | -9 | +4% | -11% | | |
+| Luck alone could make that | +1 to +13 | | | -2% to +11% | -15% to -8% | | |
+
+| Round, Teumi / omp | Right at once | Minutes | List price |
+|---|---|---|---|
+| 1 | 50 / 49 | 28.2 / 27.2 | $5.60 / $6.28 |
+| 2 | 50 / 48 | 27.4 / 27.3 | $5.51 / $6.21 |
+| 3 | 50 / 47 | 28.8 / 26.3 | $5.61 / $6.32 |
+
+**The verdict of `gap.py` is NOT SETTLED.** The bars were [fixed before the run](chats/README.md#is-teumi-as-fast-as-oh-my-pi): at most 5% longer, which holds, and luck
+must not be able to hide more than 10%, which just fails at 11%. The eight kept-apart chats were right every time with both.
+
+**Where the 211 seconds are:**
+
+- **`sometimes-fails` has 161 of them** (Teumi 59, 52 and 161 s; omp 35, 39 and 39 s), and its third run alone 122. There Teumi ran its new tests against the old code and they
+  hung. The command came back after about half a minute without output, as built (#202), then Teumi spent 40 s on four tries to see why, and made the test fail
+  cleanly instead. In the other rounds it also ran more loops than omp, to show that the fix is what helps. That is care with a price, and not a fault by itself.
+- **What that one run means.** Without it the result would be +2% (-2% to +6%), without the whole chat +1% (-3% to +5%), and both would read CLOSED. That was looked at afterwards, so it
+  doesn't change the verdict: hung tests happen in daily use too, and a chat may not be taken out because it went badly. It cuts the other way as well: omp lost time
+  on corrections (100 s), and without `my-edit-stays`, which omp got wrong each time, Teumi would be at +6% (0% to +13%), STILL SLOWER.
+- **The other 50 seconds** are small amounts both ways. Teumi is a few seconds slower each round in `rename-twice` (11 model turns to 8), `careful-clean-up` and `undo-one-of-three`.
+
+**What was expected, and what came:**
+
+| A round | Dec 31 | Expected | Jan 1 | |
+|---|---|---|---|---|
+| Minutes, Teumi next to omp | +17% (luck: +6% to +33%) | 0 to +5% | +4% (-2% to +11%) | As expected, not proven |
+| `sometimes-fails`, Teumi | 179 s | under 90 s | 59, 52, 161 s | Two of three |
+| Checks after the answer, all chats | 60 in the 42 open ones | under 15 there | 23 in three rounds, about 8 a round | Yes |
+| Failed steps | 20 in the 42 open chats, omp 9 | about 15 there | 20 over all 50 chats, omp 10 | Not clearly better, still twice omp's |
+| Right at once, of 50 | 48, omp 48 | level | 50, 50, 50; omp 49, 48, 47 | Better |
+| Price next to omp | -5% | level or cheaper | -11% | Yes |
+
+**How far to trust it:**
+
+- **Right answers:** three of omp's six misses are one chat, `my-edit-stays`, where it writes over the person's own edit. The others are `list-with-changes` twice and `rule-changes` once. We wrote
+  these chats and fixed Teumi after the first run of them, so the lead says that those faults are gone, not that Teumi is better at everything. In the kept-apart chats the two are level.
+- **Price:** Teumi's log doesn't show cache writes, so its price reads low. With the same share as on Dec 31 it would be about $17.70, still 6% under omp.
+- **Minutes:** another program (Fig) used about 60% of a core throughout, and the Mac's photo analysis was busy in rounds 1 and 3. Both agents ran under it in turn.
+- **More rounds:** two more would be about $24 and 2 hours (`ROUNDS=5 evals/chats/omp.sh 80`, same commit) and would mostly tell whether the 4% is real.
+
+**Worth a look later** (findings, nothing changed for them):
+
+1. **Failed steps**, twice omp's in both runs. Dec 31's were half harmless; nobody has sorted these yet. Each costs about a model turn.
+2. **No time limit on a new test that meets the old code.** A new test can hang there instead of failing. With a few seconds' limit on each of those runs from the start, the third `sometimes-fails`
+   would have lost up to about 70 s less: half a minute until the command came back, and 40 s of trying again.
+3. **`sleep 1` before its own checks** in `long-day`: seven times in the round that was read, about 7 s and all of the gap there. Teumi's instructions don't ask for it, and why the model does it isn't known.
+4. **A look at tests that went away because the person took the wish back.** One check a round in `not-like-that`, where the [replay](#checks-after-the-answer-only-on-a-doubt-dec-31-2026) showed it too, and
+   probably the one in `undo-one-of-three` (its text wasn't read). A few seconds each.
+5. **The kit leaves the time of `/compact` out** of both programs' minutes: in `rule-after-summary` about 4 s for Teumi and 14 s for omp
+   in the rounds that were read. That is about half a percent of a round, in omp's favour.
+
+### The first run (Dec 31, 2026)
+
+On right answers Teumi and omp were level, and Teumi took longer. Build d2cbb07 of main next to omp 19.8.2, each chat once:
 
 | | Right at once | After corrections | Not right | Corrections | Minutes | List price | Steps (failed) |
 |---|---|---|---|---|---|---|---|
@@ -257,19 +317,7 @@ checks Teumi adds when it has already answered; about 25 s for refused writes an
 model turn took as long as omp's (3.2 s and 3.3 s). The checks came 60 times (52 looks at the task, 70 s; 4 spec checks, 40 s; 4 looks at shortcuts, 9 s) and found
 one fault, a wrong line number in `which-commit`. On long tasks they have earned their time (see [spec-derived checks](#spec-derived-checks-verify-spec_checks)).
 
-**The next run, written down before it starts (Jan 1, 2027).** `evals/chats/omp.sh`: the newest main next to omp, all 50 chats three times.
-[What counts as closed](chats/README.md#is-teumi-as-fast-as-oh-my-pi) is fixed in `gap.py`. What should be seen if the fixes do what they are for:
-
-| A round | Dec 31 | Expected | The fix behind it |
-|---|---|---|---|
-| Minutes, Teumi next to omp | +17% (luck: +6% to +33%) | 0 to +5% | All of them together |
-| `sometimes-fails`, Teumi | 179 s | under 90 s | A hung command comes back after 30 s (#202) |
-| Checks after the answer, 42 open chats | 60 | under 15 | Only on a doubt (#204) |
-| Failed steps, 42 open chats | 20, omp 9 | about 15 | Writes of files that were seen are no longer refused (#201) |
-| Right at once, of 50 | 48, omp 48 | level | Nothing here should change it; fewer checks must not cost answers |
-| Price next to omp | -5% | level or cheaper | Fewer checks, but goals, plans and their readers came in (#198) |
-
-Two things could eat up the gain: plans of more than three steps are now read by three reviewers (`plan-first`, `list-with-changes`), and large jobs get a last look on purpose.
+### About the chats
 
 **Why it is there.** Every measure above sends one request and looks at the end. Daily use is several short messages: a correction, a rule that has to
 hold, a question that must change nothing, a stop, a file the user edits in between. Nothing had ever scored a planned second message.
