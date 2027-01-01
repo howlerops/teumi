@@ -26,6 +26,7 @@ pub mod context_use;
 mod corners;
 pub mod credential_overlay;
 pub mod delegation;
+mod doubts;
 pub mod engine;
 pub mod first_read;
 pub mod fsguard;
@@ -1463,6 +1464,9 @@ pub struct EngineConfig {
     /// `[verify] corners`: one more turn when what a run added looks like a
     /// shortcut (unfinished code, tests or checks switched off).
     pub catch_corners: bool,
+    /// Teumi itself looks at a small job first, and asks the model to look
+    /// again only at what gives reason to doubt ([`doubts`]).
+    pub look_first: bool,
     /// `[verify] spec_checks`: one scratch-script turn on spec-driven runs
     /// (see [`SpecChecks`]). Default [`SpecChecks::Off`].
     pub spec_checks: SpecChecks,
@@ -1823,6 +1827,7 @@ impl Default for EngineConfig {
             resume_skip_ranges: Vec::new(),
             self_check_on_finish: false,
             catch_corners: false,
+            look_first: false,
             spec_checks: SpecChecks::Off,
             bash_interceptor: true,
             other_agents: false,

@@ -37,6 +37,7 @@ use teumi_types::goal::{Claim, GoalCommand, GoalEnd};
 use teumi_types::{ReviewVerdict, APPROVED_PLAN_TASK};
 
 mod goal_rounds;
+mod last_look;
 mod plan_rounds;
 
 /// Output-token ask for a provider turn when neither
@@ -136,6 +137,46 @@ fn call_changed_files(call: &ToolCall, outcome: &ToolOutcome) -> bool {
         "verify" => false,
         _ => !outcome.is_error && call_mutates_files(call, outcome),
     }
+}
+
+/// One small file write, nothing delegated, and a task that names no check:
+/// there is nothing to re-check that the model did not just type, so a forced
+/// turn would only re-read the file. A run that started a check of its own is
+/// not that case.
+fn one_small_write(task: &str, state: &RunLoopState) -> bool {
+    let checks = |command: &String| review::is_verification_command(command);
+    state.file_mutations == 1
+        && state.only_small_writes
+        && !state.delegated_work
+        && !task_names_a_check(task)
+        && !state.run_facts.commands.iter().any(checks)
+}
+
+/// Whether a call says that it changed a file of code: a note or a cache that
+/// goes leaves what was tried as it was.
+fn call_changed_code(call: &ToolCall, outcome: &ToolOutcome) -> bool {
+    if !call_changed_files(call, outcome) {
+        return false;
+    }
+    if call.name != "bash" {
+        let path = call.arguments.get("path").and_then(|path| path.as_str());
+        return path.is_none_or(crate::corners::is_code);
+    }
+    // `src/a.rs:12 (+1 -1)`, with the lines of the change below it.
+    let listed = outcome
+        .content
+        .rsplit_once("files changed by this command:\n");
+    listed.is_none_or(|(_, listed)| {
+        listed.lines().any(|line| {
+            let path = line.rsplit_once(" (").map_or(line, |(path, _)| path);
+            let path = match path.rsplit_once(':') {
+                Some((path, at)) if at.parse::<usize>().is_ok() => path,
+                _ => path,
+            };
+            let row = line.starts_with(['-', '+']);
+            !row && crate::corners::is_code(path) || line.ends_with(" more files changed")
+        })
+    })
 }
 
 /// Tools known to leave workspace files alone. A speculative read computed
@@ -1474,6 +1515,8 @@ struct RunLoopState {
     closing: ClosingCheck,
     /// Whether the run was sent back to its shortcuts (once per run).
     corners_sent: bool,
+    /// What Teumi's own look settled, so that no other check asks.
+    look: last_look::Look,
     /// Whether the spec-check turn was already injected (once per run).
     spec_check_sent: bool,
     /// Open from the spec-check injection until the reply that carries no
@@ -1700,6 +1743,7 @@ impl RunLoopState {
             long_prompt_refused: false,
             closing: ClosingCheck::default(),
             corners_sent: false,
+            look: last_look::Look::default(),
             spec_check_sent: false,
             spec_check_open: false,
             run_tier_override: None,
@@ -2223,7 +2267,8 @@ impl Engine {
                 }
                 // First what a look at the change shows, so that the checks
                 // below see the work as it will stay.
-                if self.corners_round(session_id, &mut state).await?
+                if self.look_round(session_id, asked, &mut state).await?
+                    || self.corners_round(session_id, &mut state).await?
                     || self.open_steps_round(session_id, &mut state).await?
                     || self.answer_rule_round(session_id, &mut state).await?
                 {
@@ -2252,6 +2297,9 @@ impl Engine {
                     // the spec rules the visible tests miss with a scratch
                     // script, unless the reviewer will cover them.
                     if self.spec_check_round(session_id, asked, &mut state).await? {
+                        continue;
+                    }
+                    if self.large_round(session_id, asked, &mut state).await? {
                         continue;
                     }
                     // Independent reviewer (H4a, opt-in): one tool-less
@@ -3499,6 +3547,10 @@ impl Engine {
                     state.closing.changed();
                 }
             }
+            if call_changed_code(call, outcome) {
+                let ran = state.run_facts.ran.iter_mut();
+                ran.for_each(|ran| ran.code_same = false);
+            }
             // Still running in the background: no result to judge yet.
             let job = outcome
                 .meta
@@ -3519,6 +3571,8 @@ impl Engine {
                                 command: command.to_string(),
                                 ok: !outcome.is_error,
                                 current: true,
+                                code_same: !beside_a_write(),
+                                wrote_code: call_changed_code(call, outcome),
                             });
                         }
                         if job.is_none() && review::is_verification_command(command) {
@@ -3537,6 +3591,8 @@ impl Engine {
                         command: "the project's verify command".into(),
                         ok: !outcome.is_error,
                         current: true,
+                        code_same: true,
+                        wrote_code: false,
                     });
                 }
                 _ => {}
@@ -5600,7 +5656,8 @@ impl Engine {
             // At most one self-check per run (A6). No verification runs on
             // this path, so the gate disarms here: nothing can "still fail",
             // and the failure note and escalation (both verify-only) stay off.
-            if !self.config.self_check_on_finish || state.self_check_sent {
+            if !self.config.self_check_on_finish || state.self_check_sent || state.look.settled {
+                state.mutated_this_run &= !state.look.settled;
                 return Ok(false);
             }
             // An independent review replaces the same-context self-check
@@ -5620,21 +5677,7 @@ impl Engine {
                 state.mutated_this_run = false;
                 return Ok(false);
             }
-            // One small file write, nothing delegated, and a task that names
-            // no check: there is nothing to re-check that the model did not
-            // just type, so the forced turn would only re-read the file. A
-            // run that started a check of its own is not that case: the
-            // check has not passed (the branch above), so the turn stays.
-            if state.file_mutations == 1
-                && state.only_small_writes
-                && !state.delegated_work
-                && !task_names_a_check(task)
-                && !state
-                    .run_facts
-                    .commands
-                    .iter()
-                    .any(|command| review::is_verification_command(command))
-            {
+            if one_small_write(task, state) {
                 state.mutated_this_run = false;
                 return Ok(false);
             }
@@ -5756,6 +5799,7 @@ impl Engine {
     async fn corners_round(&self, session_id: SessionId, state: &mut RunLoopState) -> Result<bool> {
         if !self.config.catch_corners
             || state.corners_sent
+            || state.look.settled
             || self.config.phase() != Phase::Build
             || !state.ran_file_mutation
             || !self.has_room_for_a_check(state)
@@ -5863,6 +5907,7 @@ impl Engine {
         // first: a run that changed nothing pays no git call.
         if mode == crate::SpecChecks::Off
             || state.spec_check_sent
+            || (state.look.settled && !state.look.rules_open)
             || self.config.phase() != Phase::Build
             || (!state.ran_file_mutation && state.delegated_files.is_empty())
         {
@@ -5874,14 +5919,8 @@ impl Engine {
             return Ok(false);
         }
         // A review that runs anyway covers the same ground.
-        if mode == crate::SpecChecks::Auto {
-            let gated = self.config.review_gate_active().is_some();
-            let reviewer_runs = self.independent_review_scope(state).await.is_some()
-                || (!gated
-                    && (self.config.reviewer.is_some() || self.critic_reviewer(task).is_some()));
-            if reviewer_runs {
-                return Ok(false);
-            }
+        if mode == crate::SpecChecks::Auto && self.reviewer_runs(task, state).await {
+            return Ok(false);
         }
         let paths = review::changed_paths(&self.raw_review_diff().await);
         // Delegated files first, so the checklist reaches the partner's work
@@ -5897,7 +5936,9 @@ impl Engine {
         ordered.extend(delegated.iter().skip(SPEC_SHARE).cloned());
         ordered.extend(lead.iter().skip(SPEC_SHARE).cloned());
         let flags = self.scan_contract_files(ordered).await;
-        let spec_driven = review::task_cites_spec(&state.own_words) || !flags.is_empty();
+        // A look at a small job has settled what the request goes by.
+        let cites = !state.look.settled && review::task_cites_spec(&state.own_words);
+        let spec_driven = cites || !flags.is_empty();
         if !spec_driven {
             return Ok(false);
         }
@@ -5914,6 +5955,13 @@ impl Engine {
         let ask = spec_check_message(&dir, &files, state.passing_check_since_mutation);
         self.closing_check(session_id, state, ask).await?;
         Ok(true)
+    }
+
+    /// Whether a reviewer reads the work at the end of this run.
+    async fn reviewer_runs(&self, task: &str, state: &RunLoopState) -> bool {
+        let gated = self.config.review_gate_active().is_some();
+        self.independent_review_scope(state).await.is_some()
+            || (!gated && (self.config.reviewer.is_some() || self.critic_reviewer(task).is_some()))
     }
 
     /// Independent reviewer pass (H4a) and claim checks (H4b) at normal run

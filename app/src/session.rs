@@ -1274,8 +1274,7 @@ fn copy_answer(client: &RemoteClient, code: bool) {
     };
     let state = client.state();
     let entries = state.history.iter().map(|row| &row.entry);
-    let text =
-        if code { last_code_block(entries) } else { last_answer(entries).map(str::to_string) };
+    let text = if code { last_code_block(entries) } else { last_answer(entries) };
     let Some(text) = text else {
         client.note_local(if code { COPY_NO_CODE } else { COPY_NOTHING });
         return;

@@ -11,10 +11,13 @@ use serde_json::{json, Value};
 const SUMMARY: &str = "The port and the name are in.\n\nYou named no port, so I took 8080.";
 const FINE: &str = "Everything matches the original request.";
 
-/// Two files and a summary, then what comes after "Before finishing: ...".
+/// Two files that nothing ran and a summary, then what comes after "Before finishing: ...".
 fn rig(check: &[Value]) -> Rig {
     let mut turns = vec![
-        calls(&[write("port.txt", "8080"), write("name.txt", "demo")]),
+        calls(&[
+            write("port.py", "PORT = 8080"),
+            write("name.py", "NAME = 1"),
+        ]),
         text(SUMMARY),
     ];
     turns.extend_from_slice(check);
@@ -60,7 +63,7 @@ fn printed(check: &[Value]) -> String {
 
 #[test]
 fn it_ends_on_the_summary_when_all_is_well() {
-    let look = calls(&[("read", json!({"path": "port.txt"}))]);
+    let look = calls(&[("read", json!({"path": "port.py"}))]);
     for check in [vec![text(FINE)], vec![look, text(FINE)]] {
         assert_eq!(in_an_editor(&check), (SUMMARY.into(), SUMMARY.into()));
         assert_eq!(printed(&check), SUMMARY);
@@ -69,7 +72,7 @@ fn it_ends_on_the_summary_when_all_is_well() {
 
 #[test]
 fn a_fix_is_told_with_the_whole_job() {
-    let fix = calls(&[write("port.txt", "9090")]);
+    let fix = calls(&[write("port.py", "PORT = 9090")]);
     let whole = "The port and the name are in.\n\nThe port is 9090, as the task says.";
     let check = [fix.clone(), text(whole)];
     assert_eq!(printed(&check), whole);

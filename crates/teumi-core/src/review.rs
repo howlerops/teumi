@@ -802,6 +802,10 @@ pub struct RanCommand {
     pub ok: bool,
     /// No file changed since.
     pub current: bool,
+    /// No file of code changed since.
+    pub code_same: bool,
+    /// It changed files of code itself.
+    pub wrote_code: bool,
 }
 
 /// What the engine saw during one run, for the claim checks (H4b). Gathered

@@ -699,6 +699,30 @@ pub struct VerifyConfig {
     /// `false`: a run is not sent back to what looks like a shortcut.
     #[serde(default)]
     pub corners: Option<bool>,
+    /// When the model is asked to look at a small job once more.
+    #[serde(default)]
+    pub recheck: Option<Recheck>,
+}
+
+/// `[verify] recheck` value.
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Recheck {
+    /// When Teumi's own look finds something to doubt.
+    Auto,
+    /// Whenever no check has passed since the last change.
+    Always,
+}
+
+impl Recheck {
+    /// The value of `TEUMI_RECHECK`; anything else counts for nothing.
+    pub fn named(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "always" => Some(Self::Always),
+            _ => None,
+        }
+    }
 }
 
 /// `[verify] spec_checks` value; `true` means `"auto"`, `false` `"off"`.
@@ -1546,6 +1570,10 @@ mod tests {
             Some(SpecChecksSetting(SpecChecks::Off))
         );
         assert_eq!(parse("command = \"x\"").spec_checks, None);
+        assert_eq!(parse("recheck = \"always\"").recheck, Some(Recheck::Always));
+        assert_eq!(parse("command = \"x\"").recheck, None);
+        assert_eq!(Recheck::named(" Auto "), Some(Recheck::Auto));
+        assert_eq!(Recheck::named("never"), None);
     }
 
     #[test]

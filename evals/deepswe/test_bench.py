@@ -96,6 +96,9 @@ class Bench(unittest.TestCase):
         m = bench.read_teumi(self.dir)
         self.assertEqual((m["cache_write"], m["failed"]), (0, 1))
         self.assertEqual((m["input"], m["cache_read"], m["turns"], m["tools"], m["answer"], m["finished"]), (70, 980, 2, 2, "All done.", True))
+        # The log ends on the reply to a closing check; what Teumi printed is the answer.
+        bench.write(os.path.join(self.dir, "output.txt"), "It is in.\n\nWith tests.\n\nusage per model (estimated)\n  x 1\n")
+        self.assertEqual(bench.read_teumi(self.dir)["answer"], "It is in.\n\nWith tests.")
 
     def test_report_counts_only_tasks_everyone_had(self):
         opts = argparse.Namespace(name="rep")
