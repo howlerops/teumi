@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod branch;
 pub mod brand;
 pub mod closing;
+pub mod folder;
 pub mod goal;
 pub mod instances;
 pub mod model_names;
@@ -383,6 +384,10 @@ pub struct SessionMeta {
     /// it is a chat of theirs too from then on. See [`SessionMeta::is_chat`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken_over: bool,
+    /// The folder it works in (additive), see [`folder`]. Absent for a
+    /// session of an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<folder::SessionFolder>,
 }
 
 /// How far a session is with planning. Kept with it, so that it still holds
@@ -645,6 +650,19 @@ pub enum SessionEvent {
     /// the end of the turn; logs without it name the files alone, as before.
     Changes {
         files: Vec<ChangedFile>,
+    },
+    /// The chat goes on in another folder (additive): the user moved it
+    /// (`/move`), or it was opened in another one. Paths before this are from
+    /// `from` on, those after it from `to` on; see [`folder`]. `note` is what
+    /// the model is told. Clients fold it as one transcript note: `text`, or
+    /// without it where the chat is now.
+    Moved {
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
     },
     /// A line that this version does not know: a newer one wrote it. It says
     /// nothing here, but it keeps its place, since a rewind, a checkpoint and a

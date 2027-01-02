@@ -1618,6 +1618,12 @@ struct RunLoopState {
     delegated_files: Vec<String>,
     /// The one delegation steer (`[pair] policy = "auto"`) has been sent.
     delegation_steered: bool,
+    /// What the user added while the run was going on: with the task it is
+    /// what the model is chosen by.
+    added: String,
+    /// What the async decision model said about the task and `added`; the
+    /// outer `None` = not asked yet.
+    verdict: Option<Option<crate::RouteVerdict>>,
     /// Whether a passing test/check/build bash command ran after the last
     /// file mutation this run. The self-check turn is skipped then: the
     /// model already showed its evidence.
@@ -1827,6 +1833,8 @@ impl RunLoopState {
             delegated_work: false,
             delegated_files: Vec::new(),
             delegation_steered: false,
+            added: String::new(),
+            verdict: None,
             run_facts: review::RunFacts::default(),
             passing_check_since_mutation: false,
             file_mutations: 0,
@@ -2011,6 +2019,7 @@ impl Engine {
             )));
         }
         self.settle_cut_off_calls(session_id, &mut events).await?;
+        events.extend(self.tell_folder(session_id, &events).await?);
         // Rewind support (C2): when `resume_from_event` is set, events after
         // that index stay in the append-only log but never re-enter context.
         // With `resume_skip_end` only the abandoned range `[cut, end)` is
@@ -2075,6 +2084,7 @@ impl Engine {
         if let Err(error) = self.store.take_over(session_id).await {
             tracing::warn!(session = %session_id, %error, "a sub-agent's session stays one");
         }
+        self.keep_folder(session_id);
         // Read first: what joins in between counts as new at the next turn.
         let mut mcp_revision = self.tools.mcp().revision();
         let mut tool_specs = self.tools.specs_prompt();
@@ -2802,6 +2812,9 @@ impl Engine {
                 state.goal_end = None;
             }
             state.transcript.push(Message::user(text.clone()));
+            state.added.push('\n');
+            state.added.push_str(&text);
+            state.verdict = None;
             let attachments = Vec::new();
             taken.extend([
                 SessionEvent::Task { text, attachments },
@@ -2940,8 +2953,9 @@ impl Engine {
         } else {
             derive_action(&state.transcript)
         };
-        let mut choice = self.selector.select(&SelectRequest {
-            task: task.to_string(),
+        let words = format!("{task}{}", state.added);
+        let mut choice = self.selector.select_step(&SelectRequest {
+            task: words.clone(),
             action,
             context_tokens,
             budget_remaining_usd: self
@@ -2966,8 +2980,8 @@ impl Engine {
         {
             context_tokens = estimate_context_tokens(system, tool_specs, &state.transcript);
             // The context changed materially: re-route once.
-            choice = self.selector.select(&SelectRequest {
-                task: task.to_string(),
+            choice = self.selector.select_step(&SelectRequest {
+                task: words.clone(),
                 action,
                 context_tokens,
                 budget_remaining_usd: self
@@ -2984,7 +2998,8 @@ impl Engine {
             .governor
             .check_input_with_cap(context_tokens, effective_cap)?;
 
-        // Async decision model (Phase-3b M1): consulted per JudgeMode.
+        // Async decision model (Phase-3b M1): consulted per JudgeMode, once
+        // for what the user said: its verdict holds for all steps.
         // A verdict re-queries the sync selector with the mapped action —
         // tier config, overrides, and budget rules stay in one place.
         if let Some((router, mode)) = &self.config.async_router {
@@ -2992,21 +3007,22 @@ impl Engine {
                 JudgeMode::Always => true,
                 JudgeMode::Ambiguous => !choice.confident,
             };
-            if consult {
-                if let Some(verdict) = router.route(task, action).await {
-                    let synthetic = SelectRequest {
-                        task: task.to_string(),
-                        action: judge::verdict_action(verdict),
-                        context_tokens,
-                        budget_remaining_usd: self
-                            .config
-                            .max_cost_usd
-                            .map(|cap| (cap - state.spend_usd).max(0.0)),
-                    };
-                    let mut re = self.selector.select(&synthetic);
-                    re.reason = format!("async-router: {verdict:?} → {}", re.reason);
-                    choice = self.with_role(re, self.plan_role(), "plan");
-                }
+            if consult && state.verdict.is_none() {
+                state.verdict = Some(router.route(&words, action).await);
+            }
+            if let Some(Some(verdict)) = state.verdict {
+                let synthetic = SelectRequest {
+                    task: words,
+                    action: judge::verdict_action(verdict),
+                    context_tokens,
+                    budget_remaining_usd: self
+                        .config
+                        .max_cost_usd
+                        .map(|cap| (cap - state.spend_usd).max(0.0)),
+                };
+                let mut re = self.selector.select(&synthetic);
+                re.reason = format!("async-router: {verdict:?} → {}", re.reason);
+                choice = self.with_role(re, self.plan_role(), "plan");
             }
         }
         Ok(TurnRoute {
@@ -7471,6 +7487,9 @@ fn compact_state(summary: &str, older: &[SessionEvent]) -> Message {
     message.content.push_str(&compact::user_words(older));
     message.content.push_str(&summarized_documents(older));
     message
+        .content
+        .push_str(&crate::moving::after_summary(older));
+    message
 }
 
 /// Whether the event carries transcript content (counts toward the tail).
@@ -7649,7 +7668,7 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             | SessionEvent::Unknown(_) => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } | SessionEvent::LongMessagesCut { .. } => {}
-            SessionEvent::Rewound { note, .. } => {
+            SessionEvent::Rewound { note, .. } | SessionEvent::Moved { note, .. } => {
                 if !note.is_empty() {
                     messages.push(Message::user(note.clone()));
                 }

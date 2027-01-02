@@ -104,6 +104,12 @@ pub async fn handoff(
     if let Err(error) = state.store.save_plan_state(fresh, plan_state) {
         tracing::warn!(session = %fresh, %error, "a handoff does not go on planning");
     }
+    // It goes on in the same folder.
+    if let Some(folder) = state.store.saved_folder(id) {
+        if let Err(error) = state.store.save_folder(fresh, folder) {
+            tracing::warn!(session = %fresh, %error, "a handoff goes on in the server's folder");
+        }
+    }
     let handle = crate::dispatch::ensure_session_for(state, fresh);
     let config = &engine.config;
     let pick = state.store.saved_model_pick(id);

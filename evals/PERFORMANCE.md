@@ -472,9 +472,31 @@ line, did each job three times, and once more with the point settled in the requ
 
 ## The model picker (Jan 2, 2027)
 
-**Where it stands:** the picker sends most hard work to the cheap model, and a picker that is always right would hardly be cheaper than
-the strong model alone in everyday chats. With default settings pair mode takes its place for nearly everyone, so few people meet it. No
-real model has played with it yet. The kit is [`evals/router/`](router/README.md). Main at `932db30`, Claude Opus 5.6 and Haiku 5.5.
+**Where it stands:** the picker sent most hard work to the cheap model. Since Jan 2 it is careful: the cheap model gets only clear look-ups, and a
+message keeps its model for all its steps. In everyday chats it saves next to nothing that way, and a picker that is always right wouldn't
+save much either. With default settings pair mode takes its place for nearly everyone, so few people meet it. No
+real model has played with it yet. The kit is [`evals/router/`](router/README.md), with Claude Opus 5.6 and Haiku 5.5.
+
+**What the careful picker does better:**
+
+| | Before (`932db30`) | Careful |
+|---|---|---|
+| 240 fresh messages: hard work to the cheap model | 98 of 130 | **3 of 130**, 1 after the last fix |
+| The same: look-ups to the strong model | 6 of 110 | 51 of 110 |
+| The 342 messages below: hard work to the cheap model | 193 of 234 | 1 of 234 |
+| The same: look-ups to the strong model | 7 of 89 | 48 of 89 |
+| 42 whole chats: model changed inside a message | 87 times | 0 |
+| The same: changes to files made by the cheap model | 73 of 104 | 1 of 104 |
+| The same: list price next to the strong model alone | -25% | -2% |
+
+- **The fresh messages are the fair test.** Someone who hadn't seen the rules wrote and labelled them, and nobody read them until the rules were final. Two
+  of the three misses ("show a spinner while ...") then led to one more fix, so the 1 is not a clean number. The 342 were known when the rules were written.
+- **The price of care** is 51 of 110 look-ups on the strong model, among them all that aren't in English. That costs a cent or so each; a wrong answer costs the
+  user a second round.
+- **The rest of the saving is gone** because it came from work the cheap model shouldn't have had. Whether it could have done that work is what
+  `evals/router/paid.sh` asks real models.
+
+All below is about the picker as it was.
 
 **When it answers.** Pair mode is on by default and names one model for the whole chat. Of the 298 sets of one, two or three providers a
 person can be signed in to, the picker answers in 17, all without a partner for the strong model, such as OpenAI's key with Ollama. Pair mode answers in 271 and
@@ -523,7 +545,7 @@ And the wording decides: 9 of 15 requests changed model when they began with "co
 
 Look-ups are few in these chats (18 of 135 messages) and short. Were half of all messages look-ups, a perfect picker would save about 10%; at 70%, 16%.
 
-**Faults found on the way** (not fixed here):
+**Faults found on the way.** The first three are fixed with the careful picker, the fourth is open:
 
 1. **A `[judge]` or `[kev]` verdict doesn't count when the picker is sure.** With `mode = "always"` it asks, and then the picker answers by its own reading again. Seen in
    the real program: the verdict for "find the bug in parser.go" was hard work, 97% sure, and Haiku got it. This holds for 110 of the 342 messages. `mode = "heuristic"` under `[router]` avoids it.
@@ -531,8 +553,10 @@ Look-ups are few in these chats (18 of 135 messages) and short. Were half of all
 3. **The judge is asked before every step,** always with the same message, so a message of nine steps waits nine times.
 4. **It sees only the message,** not what came before. Most of its nine mistakes are short answers such as "both" and "the second one".
 
-**What follows.** A stronger picker isn't worth much next to pair mode. One that does no harm is: one model for a whole message, and the
-cheap one only when it is sure. Whether the cheap model really fails at the hard messages is open. `evals/router/paid.sh` answers that with real models.
+Two more on the judge: without `[router] cheap_model` it ran on the provider's strong model, against its own docs (fixed). And nobody has tried it with a live model yet: it may
+say eight tokens, which could be too few for a model that always thinks first (open).
+
+**What followed.** A stronger picker isn't worth much next to pair mode, so none was built. One that does no harm is, and that is the careful one.
 
 ## Short tasks (Dec 18 to 22, 2026)
 

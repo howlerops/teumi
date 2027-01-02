@@ -74,6 +74,8 @@ pub struct ServeOptions {
     /// Rebuilds agents, permissions, hooks and MCP servers for `/reload`.
     /// `None` = `/reload` answers with an error.
     pub workspace_reloader: Option<crate::workspace::WorkspaceReloader>,
+    /// How a chat is given another project's folder (`/move`).
+    pub folder_opener: Option<crate::moving::FolderOpener>,
     /// What `/mcp login` and `/browser` do.
     pub mcp_control: Option<crate::mcp::McpControl>,
     /// `/sync`: what the user's other coding agents have.
@@ -334,6 +336,9 @@ pub async fn bind_server(engine: Engine, options: &ServeOptions) -> anyhow::Resu
     }
     if let Some(reloader) = &options.workspace_reloader {
         hub.set_workspace_reloader(reloader.clone());
+    }
+    if let Some(opener) = &options.folder_opener {
+        hub.set_folder_opener(opener.clone());
     }
     if let Some(control) = &options.mcp_control {
         hub.set_mcp_control(control.clone());

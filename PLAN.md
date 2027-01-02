@@ -102,10 +102,11 @@ boundary is day-one architecture.
 
 ### 4.3 Model routing
 
-Per-action, not per-turn (weave-router's key insight): search/summarize → cheap model,
-edits/planning → strong model. `ModelSelector` tiers, all live as of Phase 3b:
+Per message since Jan 2027: a message keeps one model for all its steps, and the cheap one
+only gets clear look-ups, helpers' searches and summaries (evals/PERFORMANCE.md, The model
+picker, says why per-action routing went). `ModelSelector` tiers, all live as of Phase 3b:
 
-1. Heuristic rules (task type, size, diff scope) — <1ms, the fallback floor.
+1. Heuristic rules (clear look-up or not) — <1ms, what the cheap model needs.
 2. **Learned hashing router** (Phase 3a): char-3-gram vectorizer + corpus
    centroids — dependency-free learned behavior; `corpus.toml` is the tuning
    surface, `modron router eval` the measurement loop.
@@ -115,7 +116,8 @@ edits/planning → strong model. `ModelSelector` tiers, all live as of Phase 3b:
    client** (`POST /v1/systemone`; Kev is the Apache-2.0 open Jev replica —
    0.8B/4B/9B/27B, self-hostable, wire-compatible, Kev-27B within ~1 point of
    hosted Jev). Confidence-gated; both fail open to the sync choice.
-4. Real ONNX embedder (Avengers-Pro style) — deferred; `embed()` is the seam.
+4. Real ONNX embedder (Avengers-Pro style) — deferred; `embed()` is the seam. In everyday
+   chats even a picker that is always right saves about 3% next to one strong model.
 
 Routing decisions are logged as structured events → training data for tier 2.
 

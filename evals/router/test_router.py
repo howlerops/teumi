@@ -18,7 +18,7 @@ class Kit(unittest.TestCase):
         with open(os.path.join(picks.ROOT, "crates/teumi-router/src/corpus.toml"), "rb") as f:
             corpus = tomllib.load(f)
         learned = {e["text"].lower() for part in ("cheap", "strong") for e in corpus[part]}
-        self.assertEqual([c["text"] for c in picks.cases() if c["text"].lower() in learned], [])
+        self.assertEqual([c["text"] for c in picks.cases() + picks.fresh() if c["text"].lower() in learned], [])
 
     def test_labels(self):
         self.assertEqual({c["need"] for c in picks.cases()}, {"cheap", "strong", "either"})
@@ -39,7 +39,9 @@ class Kit(unittest.TestCase):
     def test_verdict(self):
         strong = row(True, 0.10)
         self.assertEqual(paid.verdict([(strong, row(True, 0.07))] * 42)[0], "PAYS")
-        self.assertEqual(paid.verdict([(strong, row(True, 0.09))] * 42)[0], "NOT SETTLED")
+        self.assertEqual(paid.verdict([(strong, row(True, 0.09))] * 42)[0], "HARMLESS")
+        self.assertEqual(paid.verdict([(strong, row(i > 2, 0.05)) for i in range(42)])[0], "HURTS")
+        self.assertEqual(paid.verdict([(row(i != 9, 0.1), row(i > 3, 0.05)) for i in range(42)])[0], "NOT SETTLED")
         self.assertEqual(paid.verdict([(strong, row(i > 9, 0.05)) for i in range(42)])[0], "HURTS")
 
 

@@ -10,19 +10,21 @@
 //!   typos ("summraize" still lands near "summarize").
 //! - The FNV-1a hash spreads 3-grams over 512 buckets; collision noise is
 //!   averaged out by the corpus.
-//! - A margin fallback routes ambiguous requests through
-//!   [`HeuristicSelector`] — learning is the *refinement* of the rules, not
-//!   their replacement, so a weird task degrades to sane defaults.
+//! - It is a second opinion on the rules ([`crate::lookup`]), never the only
+//!   word for the cheap model: 342 messages it had not learned from showed it
+//!   sending most hard work there (evals/PERFORMANCE.md, The model picker).
+//!   The cheap model needs the rules' yes and no clear "strong" from here.
+//!   What neither is sure of runs on the strong model, marked as not
+//!   confident, so that a `[judge]` or `[kev]` is asked.
 
 use std::sync::Arc;
 use teumi_core::{ActionKind, ModelChoice, ModelSelector, SelectRequest};
 
 use crate::catalog::{lookup, Tier};
-use crate::selector::HeuristicSelector;
+use crate::selector::{message_tier, HeuristicSelector};
 
 const BUCKETS: usize = 512;
-/// Cosine-margin below which the request is considered ambiguous and falls
-/// back to the heuristic rules.
+/// Cosine-margin below which the centroids have no opinion.
 const MARGIN: f32 = 0.04;
 
 /// FNV-1a (32-bit) — tiny, dependency-free, good enough spread for n-grams.
@@ -130,9 +132,9 @@ fn corpus() -> &'static Corpus {
     CORPUS.get_or_init(|| toml::from_str(CORPUS_TOML).expect("bundled routing corpus must parse"))
 }
 
-/// The learned selector: nearest-centroid over the configured embedder, with
-/// a margin fallback to [`HeuristicSelector`] (which also owns the budget and
-/// overflow rules that the learned path must preserve).
+/// The learned selector: nearest-centroid over the configured embedder beside
+/// the rules of [`HeuristicSelector`], which also owns the budget, override and
+/// overflow rules.
 #[derive(Clone)]
 pub struct LearnedRouter {
     inner: HeuristicSelector,
@@ -187,22 +189,42 @@ impl LearnedRouter {
     }
 }
 
-impl ModelSelector for LearnedRouter {
-    fn select(&self, req: &SelectRequest) -> ModelChoice {
-        match self.decide(&req.task) {
-            Some((tier, cheap_score, strong_score)) => {
-                let reason = format!(
-                    "learned: cos(cheap)={cheap_score:.3} cos(strong)={strong_score:.3} → {tier:?} tier"
-                );
-                self.inner.select_with_tier(req, tier, reason)
-            }
-            None => {
-                let mut choice = self.inner.select(req);
-                choice.reason = format!("learned: margin below {MARGIN} → {}", choice.reason);
-                choice.confident = false;
-                choice
-            }
+impl LearnedRouter {
+    /// The model for a message, from its words alone.
+    fn by_message(&self, req: &SelectRequest) -> ModelChoice {
+        if let Some(choice) = self.inner.pre_tier(req) {
+            return choice;
         }
+        let (rules, why) = message_tier(&req.task);
+        let learned = self.decide(&req.task);
+        let heard = match learned {
+            Some((tier, cheap, strong)) => {
+                format!("learned: cos(cheap)={cheap:.3} cos(strong)={strong:.3} → {tier:?}")
+            }
+            None => format!("learned: margin below {MARGIN}"),
+        };
+        let sure_strong = matches!(learned, Some((Tier::Strong, ..)));
+        let tier = if sure_strong { Tier::Strong } else { rules };
+        let mut choice = self
+            .inner
+            .select_with_tier(req, tier, format!("{heard}; {why}"));
+        choice.confident = sure_strong || rules == Tier::Cheap;
+        choice
+    }
+}
+
+impl ModelSelector for LearnedRouter {
+    /// The engine's own mechanical work (a helper's search, a summary) and a
+    /// judge's verdict name their action, and that decides.
+    fn select(&self, req: &SelectRequest) -> ModelChoice {
+        match req.action {
+            ActionKind::Chat => self.by_message(req),
+            _ => self.inner.select(req),
+        }
+    }
+
+    fn select_step(&self, req: &SelectRequest) -> ModelChoice {
+        self.by_message(req)
     }
 
     fn fixed(&self) -> Option<(String, String)> {
@@ -304,21 +326,74 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ambiguous_task_falls_back_to_heuristic() {
-        let router = LearnedRouter::new(HeuristicSelector::default());
-        // Deliberately tier-neutral text.
-        let choice = router.select(&SelectRequest {
-            task: "asdf qwerty zzzz".to_string(),
-            action: ActionKind::Chat,
+    fn request(task: &str, action: ActionKind) -> SelectRequest {
+        SelectRequest {
+            task: task.to_string(),
+            action,
             context_tokens: 1_000,
             budget_remaining_usd: None,
-        });
+        }
+    }
+
+    #[test]
+    fn what_nobody_is_sure_of_runs_on_the_strong_model_and_may_be_judged() {
+        let router = LearnedRouter::new(HeuristicSelector::default());
+        // Deliberately tier-neutral text.
+        let choice = router.select(&request("asdf qwerty zzzz", ActionKind::Chat));
+        assert_eq!(lookup(&choice.model).unwrap().tier, Tier::Strong);
+        assert!(!choice.confident, "{}", choice.reason);
         assert!(
             choice.reason.starts_with("learned: margin below"),
-            "fallback reason: {}",
+            "{}",
             choice.reason
         );
+    }
+
+    #[test]
+    fn centroids_alone_never_pick_the_cheap_model() {
+        let router = LearnedRouter::new(HeuristicSelector::default());
+        let text = "find the bug in parser.go";
+        assert!(matches!(router.decide(text), Some((Tier::Cheap, ..))));
+        let choice = router.select(&request(text, ActionKind::Chat));
+        assert_eq!(lookup(&choice.model).unwrap().tier, Tier::Strong);
+    }
+
+    /// A judge's verdict, a helper's search and a summary come as an action.
+    /// The router used to read the message again and answer by that.
+    #[test]
+    fn a_named_action_decides_whatever_the_message_says() {
+        let router = LearnedRouter::new(HeuristicSelector::default());
+        for task in [
+            "find the bug in parser.go",
+            "implement rate limiting",
+            "list the files",
+        ] {
+            for (action, tier) in [
+                (ActionKind::Search, Tier::Cheap),
+                (ActionKind::Summarize, Tier::Cheap),
+                (ActionKind::Plan, Tier::Strong),
+                (ActionKind::Edit, Tier::Strong),
+            ] {
+                let choice = router.select(&request(task, action));
+                let got = lookup(&choice.model).unwrap().tier;
+                assert_eq!(got, tier, "{task} {action:?}: {}", choice.reason);
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_keeps_its_model_for_all_its_steps() {
+        let router = LearnedRouter::new(HeuristicSelector::default());
+        for task in [
+            "where is the config read",
+            "make the upload resumable",
+            "find the bug",
+        ] {
+            let first = router.select_step(&request(task, ActionKind::Chat)).model;
+            for action in [ActionKind::Search, ActionKind::Edit, ActionKind::Chat] {
+                assert_eq!(router.select_step(&request(task, action)).model, first);
+            }
+        }
     }
 
     #[test]

@@ -340,6 +340,8 @@ pub enum UiAction {
     /// session, or lets it go on.
     Recap,
     Handoff(Option<String>),
+    /// `/move [folder]`: the chat goes on there; empty asks where it is.
+    Move(String),
     Subtask(String),
     /// Publish a file of the project as a page.
     ShareFile(String),
@@ -2060,11 +2062,19 @@ fn git_branch(_dir: &str) -> Option<String> {
     None
 }
 
-/// The folder the current session runs in, from its row in the session
-/// list (the server's working dir), with the home directory as `~`.
-fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
+/// The folder the current session runs in. An older server says it only in the
+/// session list.
+fn session_dir(s: &ViewModelSnapshot) -> Option<&str> {
     let id = s.session_id?;
-    let dir = s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()?;
+    if s.folder.is_some() {
+        return s.folder.as_deref();
+    }
+    s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()
+}
+
+/// [`session_dir`] with the home directory as `~`.
+fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
+    let dir = session_dir(s)?;
     let home = std::env::var("HOME").ok();
     Some(teumi_mobile_core::view::display_folder(dir, home.as_deref()))
 }
@@ -2646,6 +2656,8 @@ impl Host {
             self.watch_turn(snapshot, now);
         }
         self.raw = Some(snapshot.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::files::set_root(session_dir(snapshot));
         slash::set_project_commands(&snapshot.project_commands);
         let shown = self.presented(snapshot);
         self.nav.observe(&shown);
@@ -3720,6 +3732,7 @@ impl Terminal {
             shown.session_id.and_then(|id| shown.sessions.iter().find(|meta| meta.id == id));
         // A new session is not in the list yet: it works where the app does.
         let dir = match listed {
+            _ if shown.folder.is_some() => shown.folder.clone(),
             Some(meta) => meta.working_dir.clone(),
             None => self.home.clone(),
         };
@@ -5608,7 +5621,7 @@ pub fn screen(
         })
         .on_submit(move |s: &str| on_submit(s));
     let cell_actions = actions.clone();
-    let list = virtual_list(
+    let list = list(
         move || model.with(|m| m.lines.len()),
         move |at: Position| -> AnyElement {
             if WEB_CONTROLS {

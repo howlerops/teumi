@@ -155,7 +155,7 @@ async fn a_style_is_picked_cleared_and_checked() {
     );
     let mut client = WsClient::connect(server.addr).await;
     let session = new_session(&mut client).await;
-    client.send(Payload::PersonasReq {}).await;
+    client.send(Payload::PersonasReq { session_id: None }).await;
     let frame = client
         .recv_until(|p| matches!(p, Payload::Personas { .. }))
         .await;

@@ -1,0 +1,240 @@
+cheap	Wie viele Endpunkte hat die interne API laut openapi.yaml?
+strong	find every hardcoded price in the frontend and pull them from the config instead
+strong	rename AccountManager to TenantRegistry everywhere including docs
+strong	pourquoi la page panier met 6 secondes à charger ? trouve la cause et corrige
+strong	what's wrong with this regex, it eats the trailing slash
+strong	nah go with the other approach
+strong	Undo the changes you made to the router but keep the new tests
+strong	how can I get this query under 100ms, its doing a seq scan on events
+cheap	is strict mode on in tsconfig
+cheap	mostra o conteúdo do arquivo config/filas.yml
+strong	resolve the merge conflicts, prefer main for the lockfile but keep our changes in the api layer
+strong	fix teh typo in the onboarding email subject and resend template snapshot
+strong	it's still broken
+strong	move all date formatting into one helper
+strong	I need property tests for the interval merging code. Use whatever library we already have.
+cheap	run rubocop on app/mailers and tell me the offense count, leave the files alone
+cheap	where's the jest config, is it in package.json or its own file
+strong	在庫が負の数になることがあります。原因を調べて直してください
+cheap	is there a Makefile target for generating protobufs or do people just run buf by hand
+strong	refactor the giant switch in handleMessage into something readable
+cheap	Hey, could you tell me who last touched src/billing/invoice_pdf.rb and when? Thanks
+strong	add types to the utils folder, its all any right now
+cheap	does the cli have a --json flag? check its help output
+cheap	do we use tabs or spaces in the go templates, whats the editorconfig say
+strong	show a spinner while the report is being generated, its just blank now
+cheap	which tables have a tenant_id column according to schema.sql
+cheap	run the unit tests for the date utils package and tell me how many pass
+cheap	list the open items in PLAN.md that aren't ticked
+strong	is there a simpler way to write this reducer
+strong	tell me if the locking in BookingRepository is actually correct
+strong	почему воркер иногда обрабатывает одно задание дважды?
+cheap	are there any .env files checked in to git
+strong	the model's validation loss goes to nan around epoch 3, can you dig in
+strong	what test cases should exist for the proration code
+cheap	run `kubectl config current-context` and tell me the result
+strong	The importer chokes on files with a BOM at the start. Handle that.
+strong	make the search box debounce, 250ms or so
+cheap	how many tests are marked as skipped right now
+strong	the tooltip gets cut off at the right edge on small screens, pls fix
+cheap	I'm new here. What are the top level folders and what's in each one?
+cheap	welke poort gebruikt de mock server?
+strong	find the flaky spec in the checkout suite and make it deterministic
+cheap	show me the test for expired gift cards
+cheap	name the three largest directories under assets
+strong	ship a first version of the csv preview, doesnt need to be pretty
+cheap	how much disk does the target folder use
+strong	convert the callbacks in uploader.js to async await
+strong	tighten the iam policy for the lambda, its way too open
+strong	bump the chart version and wire the new secret into the deployment
+strong	how hard would it be to support offline mode in the field app? what would we touch first
+cheap	quelle version de symfony on utilise ?
+cheap	what args does scripts/rotate_logs.sh accept
+strong	plan how we'd move the monolith's reporting stuff into its own service. no code yet
+strong	upgrade react to 19 and sort out whatever breaks
+strong	ja doe die tweede optie maar, en zorg dat de oude api blijft werken
+cheap	run npm run build and paste whatever it prints at the end
+cheap	the readme mentions a "turbo mode", what does it say about it exactly?
+cheap	how many kafka topics are declared in topics.yaml?
+cheap	which port does the grpc gateway listen on
+strong	Put a circuit breaker around the calls to the tax provider. If it's open, fall back to the cached rate.
+cheap	Can you show me the contents of docker-compose.override.yml?
+cheap	show the diff between HEAD and HEAD~1
+strong	which is the better fit here, a trait object or an enum
+strong	mock out stripe in the integration tests so they stop hitting the network
+cheap	read CONTRIBUTING.md and give me the short version
+cheap	which compiler flags are on for the arm build
+cheap	покажи последние пять тегов в репозитории
+strong	make the config loader fail loudly when a key is unknown
+strong	el login falla en Safari cuando el usuario tiene 2FA, arréglalo por favor
+cheap	what color is --accent-500 set to in the dark theme
+cheap	whats the name of the s3 bucket staging uploads go to
+cheap	what's the max upload size in nginx.conf
+strong	list the places where we swallow exceptions and make them log properly
+cheap	Show me the routes registered in the admin blueprint.
+strong	add a healthcheck endpoint that also verifies the db connection
+cheap	how many open TODO comments mention safari
+cheap	Where in the unity project is the PlayerInventory script, I can't find it in the Assets tree
+cheap	what does the error code E_REVIEW_LOCKED stand for in errors.ts
+strong	Where is the extra whitespace in the generated emails coming from? It wasn't there last release.
+cheap	where do we set the session cookie expiry
+strong	quale di questi due approcci per la cache è più sicuro se cade un nodo?
+cheap	what's in the .vscode folder
+strong	do 2 and 4, skip the rest
+cheap	whats the remote url of the vendored submodule
+strong	which parts of this PR would you push back on
+cheap	what node version does this repo want?
+strong	Where should the rate limiter live, in the gateway or in each service?
+cheap	what's the title of the PR that did the scheduler refactor, should be in the git log
+strong	compile fails with a lifetime error in session.rs, sort it
+strong	the first one
+strong	let customers export their data as json, gdpr thing. legal wants it by the end of the month
+strong	revert only the css part of yesterday's commit
+strong	add dark mode to the settings screen
+cheap	how do I start the storybook here
+strong	add a --dry-run option to the prune command
+strong	add arabic support, and remember the layout has to flip
+strong	which of our background jobs would lose data if the pod gets killed halfway?
+cheap	what's the unit of the `ttl` argument here, seconds or ms? the docstring should say
+cheap	what did the 1.9.3 hotfix change according to the release notes
+cheap	dove si trova la configurazione del proxy per lo sviluppo locale?
+cheap	列出 services 目录下的所有 Dockerfile
+cheap	ls the fixtures dir for me
+strong	hook up the delete button, with a confirm step
+cheap	what does HTTP 425 mean, we have a constant for it
+cheap	what's our minimum supported postgres
+cheap	which wasm target are we compiling to
+strong	build a small script that compares two snapshots and prints what drifted
+strong	find out why the docker image grew by 400mb this month and get it back down
+strong	how do we stop two people from editing the same invoice at once
+strong	Yep, sounds right, but keep the old flag working too
+strong	stop the cron from running twice when we scale to two replicas
+cheap	list stashes
+strong	swap out the homemade queue for sqs
+cheap	what's the deploy command in the runbook? dont run it
+strong	Which of these three indexes is redundant, if any?
+strong	write a gh action that publishes the sdk when we push a tag
+strong	check whether any of our api endpoints leak other tenants' data
+cheap	where does the android app keep its strings for German
+cheap	print the last 10 commits on this branch with authors
+strong	lets make the cli output look nicer, colors, aligned columns, that sort of thing
+strong	think through how we roll this out without downtime
+strong	our users keep getting logged out at random. please investigate, started maybe two weeks ago
+cheap	tell me which python packages are pinned in requirements-dev.txt
+cheap	when was v2.8.1 tagged
+cheap	tell me what's in the second job of .github/workflows/nightly.yaml
+strong	przejrzyj moje zmiany w module raportów zanim wyślę PR
+cheap	how many migrations are in db/migrate
+cheap	is there a lint rule about unused imports turned on? which one
+cheap	¿En qué archivo está definida la clase NotificadorPush?
+cheap	show me the struct that holds the websocket connection state
+strong	how would an attacker get past the webhook signature check as written
+cheap	which commit fixed the double email thing in november
+strong	same thing for the android side
+strong	Write a migration that backfills country_code from the phone prefix, in batches so we don't hammer the db.
+strong	bu fonksiyon çok karışık olmuş, sadeleştirir misin?
+cheap	what does ADR 0014 decide? one paragraph is fine
+strong	something is off with the leap year handling in the payroll calc
+strong	help me decide between websockets and sse for the live scoreboard
+strong	go ahead
+strong	Make it faster
+cheap	where are the build scripts for the windows installer
+strong	ok do it
+strong	both please
+strong	delete the dead feature flags, the ones that are 100% on
+cheap	what are the possible values of the OrderState enum
+cheap	what license is this project under
+strong	is our password reset flow vulnerable to enumeration
+strong	show me how you'd split the OrderService class up
+strong	wrap the three inserts in a transaction
+strong	clean this up a bit
+cheap	what does the comment above `fn normalize_path` say
+strong	get the test suite green again
+strong	what would break if we moved from moment to date-fns?
+strong	turn this bash script into a proper go cli with subcommands
+strong	try again but without adding a new dependency
+strong	check that the README steps still work on a clean machine and correct the ones that dont
+cheap	what regex do we use for validating slugs
+strong	adiciona testes para o cálculo de frete internacional, hoje não tem nenhum
+cheap	what does the "fix-perms" make target actually run
+strong	why does the sidebar flicker when switching workspaces
+strong	how should we handle schema changes in the event payloads going forward
+strong	yes
+strong	reduce the allocations in the tokenizer hot loop
+cheap	how big is the release binary rn
+cheap	what is the difference between `make up` and `make up-full` in our makefile
+strong	design a permission model for shared folders, we need viewer editor and owner
+cheap	paste the docker image name we publish to ghcr
+cheap	what did Priya commit last week? titles only
+cheap	which package has the debug logging helper
+strong	把用户头像上传改成先压缩再保存，顺便处理一下透明背景
+strong	we need an audit log for admin actions. who, what, when, before and after values
+strong	결제 취소 로직 좀 봐줘, 환불이 중복될 위험이 있는지 궁금해
+cheap	where is the bug report template kept
+cheap	ما هي نسخة جافا المطلوبة في ملف pom.xml؟
+strong	what am I missing in this oauth callback, state is always null on the way back
+strong	review my branch before i open the PR
+strong	Is it safe to drop the legacy_accounts table now?
+cheap	Could you look up what timeout the payments http client is configured with?
+strong	why do totals on the dashboard disagree with the csv export by a few cents
+strong	port the settings page from vue 2 to vue 3
+strong	the game stutters every time an enemy spawns. pool them or whatever you think is best
+cheap	i forgot, what's the command to seed the local database?
+strong	why is ci twice as slow since tuesday
+strong	the tests pass but I don't trust them. Improve them so that they would catch a wrong discount
+cheap	whats the plan tier called in the pricing config, "team" or "business"?
+cheap	what shell is the install script written for
+strong	read through the auth middleware and flag anything that looks off
+strong	implement cursor pagination for the activity feed
+strong	can you see why the map markers don't line up after zooming
+cheap	who are the codeowners for the infra folder
+cheap	what type does useCartTotals return
+strong	carry on with the next step
+strong	look at the last crash log and work out what happened
+cheap	what tests do we have for the coupon code module? just the names
+strong	does this migration lock the table long enough to hurt us in production?
+cheap	what version of Terraform is required by the root module?
+strong	check the new terraform for anything that would recreate the database
+cheap	summarise the changelog entry for 4.2.0
+strong	extract the address form into a shared component and use it in checkout and profile
+cheap	which file exports `createTheme`
+cheap	Quick one: does our Helm chart define a PodDisruptionBudget anywhere?
+strong	tell me what you think of the error handling in the sync engine, be honest
+cheap	count the lines of swift in the watch app target
+cheap	whats the primary key on shipment_events
+strong	get rid of the n+1 on the authors page
+strong	Our firmware misses i2c reads when the motor is on. Could be noise or could be our timing, no idea. Have a look and propose something.
+strong	i dont like how the cards look on mobile, they feel cramped
+strong	what edge cases does the timezone conversion not handle
+strong	Draft an incident writeup from the logs in /var/log/app, including the root cause
+strong	support reading the token from the keychain on macos
+strong	tell the linter to ignore generated files and clean up whatever it still complains about
+strong	what happens if two refresh token requests race each other, do we log people out?
+cheap	which locale files exist under translations/, just the codes
+cheap	find all the files over 1000 lines in lib/
+strong	which dependencies could we remove without much pain
+strong	Write docs for the plugin API, aimed at someone who has never seen our code
+cheap	list every env var the worker reads at startup
+cheap	na jaki adres wysyłane są alerty w pliku alertmanager.yml?
+strong	what's the best way to get rid of the circular import between models and serializers
+cheap	Is redis running locally? just check the port
+cheap	is there an index on users.email or not
+cheap	Which branch am I on and is it ahead of origin?
+cheap	README에 설치 방법 뭐라고 써 있어?
+strong	Kannst du die Importlogik so umbauen, dass große CSV-Dateien nicht komplett in den Speicher geladen werden?
+cheap	run cargo --version and tell me what it says
+cheap	git status pls
+cheap	does the iOS app support landscape? check the plist
+strong	how come memory keeps climbing in the ingest process after a few hours
+cheap	what does the `retryable` decorator do, in a sentence or two
+strong	list view needs to remember its scroll position when you come back
+cheap	How many times does the word FIXME show up in the parser crate?
+cheap	what's the default page size on the /v2/customers endpoint
+strong	show users a friendlier message when their card gets declined
+strong	split this commit into two, one for the formatting and one for the actual change
+cheap	give me the signature of parse_manifest
+cheap	does anything still import lodash
+strong	what should the api return when a partial batch fails
+cheap	このリポジトリのデフォルトブランチは何ですか
+cheap	what cron schedule does the nightly export use, and what timezone is it in
+cheap	does docs/refactor-plan.md say which module goes first?
