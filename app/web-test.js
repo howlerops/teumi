@@ -396,6 +396,13 @@ async function openIsolated(browser, url, cookie) {
 }
 
 // The page's storage and address must never hold the token or the cookie.
+// A secret that was sent is nowhere in the page. Says what holds it if it is.
+async function assertGone(page, secret, what) {
+  const html = await page.content();
+  const at = html.indexOf(secret);
+  if (at >= 0) throw new Error(`${what} stayed on the page: ${html.slice(Math.max(0, at - 300), at + 60)}`);
+}
+
 async function assertNoSecrets(page) {
   const seen = await page.evaluate(() => [location.href, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].join('\n'));
   for (const secret of [TOKEN, COOKIE]) {
@@ -2297,14 +2304,16 @@ async function testCloudAddAccount(browser, site) {
     await page.waitForFunction(() => document.body.innerText.includes('GitHub refused the token (status 401)'), null, { timeout: TIMEOUT });
     await waitUntil(() => site.state.accountPosts.length === 1, 'the refused POST');
     if (!sameBody(site.state.accountPosts[0], { token: 'ghp_refused' })) throw new Error('POST body was ' + JSON.stringify(site.state.accountPosts[0]));
-    if ((await page.content()).includes('ghp_refused')) throw new Error('the refused token stayed on the page');
+    await page.waitForTimeout(200);
+    await assertGone(page, 'ghp_refused', 'the refused token');
     await tapLabel(page, 'add account');
     await typeMasked(page, 'ghp_good');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.body.innerText.includes('octocat \u00b7 token'), null, { timeout: TIMEOUT });
     await waitUntil(() => site.state.accountPosts.length === 2, 'the second POST');
     if (!sameBody(site.state.accountPosts[1], { token: 'ghp_good' })) throw new Error('POST body was ' + JSON.stringify(site.state.accountPosts[1]));
-    if ((await page.content()).includes('ghp_good')) throw new Error('the token stayed on the page');
+    await page.waitForTimeout(200);
+    await assertGone(page, 'ghp_good', 'the token');
     await assertNoSecrets(page);
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
   } finally {
