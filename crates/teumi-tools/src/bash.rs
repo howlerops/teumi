@@ -307,7 +307,10 @@ impl Tool for BashTool {
         let took = ctx
             .session_id
             .and_then(|id| teumi_core::jobs::took_before(id, command));
-        let stuck = proc_watch::STUCK.max(took.unwrap_or_default());
+        let tests_took = ctx
+            .session_id
+            .and_then(|id| teumi_core::jobs::tests_took(id, command));
+        let stuck = proc_watch::patience(took, tests_took);
         let pid = child_pid.filter(|_| owner.is_some());
         let still = async {
             match pid {
@@ -338,8 +341,11 @@ impl Tool for BashTool {
                 let (out, err) = settle_readers(out_reader, err_reader).await;
                 // The time the call spent on the child (spawn to the pipes
                 // closing): not harness overhead (G7).
-                let wait_us =
-                    u64::try_from(child_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let ran = child_started.elapsed();
+                let wait_us = u64::try_from(ran.as_micros()).unwrap_or(u64::MAX);
+                if let Some(session) = ctx.session_id.filter(|_| status.code().is_some()) {
+                    teumi_core::jobs::note_tests(session, command, ran);
+                }
                 let truncated = out.truncated || err.truncated;
                 let text = clean_output(ctx, merged_output(&out, &err));
                 let code_line = match status.code() {
@@ -464,7 +470,7 @@ impl Tool for BashTool {
                                 "{body}\n{}; moved to the background as {}{}. Output so far is \
                                  above; all of it goes to {}. You get a message when it ends; \
                                  with nothing else to do, run `wait {}`.{advice}{running}",
-                                why_given_back(why, timeout_ms),
+                                why_given_back(why, timeout_ms, tests_took),
                                 job.id,
                                 pid_note(child_pid),
                                 job.log.display(),
@@ -646,7 +652,7 @@ const NOT_RUN_YET: &str = "\nWhat follows `wait` in this call was not run.";
 const NOT_RUN_FAILED: &str = "\nNot all went well there, so what follows `&&` was not run.";
 
 /// Why a command that still runs is no longer waited for.
-fn why_given_back(why: Option<Still>, timeout_ms: u64) -> String {
+fn why_given_back(why: Option<Still>, timeout_ms: u64, tests_took: Option<Duration>) -> String {
     match why {
         None => format!("still running after {timeout_ms} ms"),
         Some(Still::Idle(idle)) => format!(
@@ -655,8 +661,12 @@ fn why_given_back(why: Option<Still>, timeout_ms: u64) -> String {
         ),
         Some(Still::Stuck(idle)) => format!(
             "still running, but silent for {} s, with no CPU used and no connection open: it \
-             hangs, or waits for a timer or a lock",
-            idle.as_secs()
+             hangs, or waits for a timer or a lock{}",
+            idle.as_secs(),
+            tests_took.map_or(String::new(), |took| format!(
+                " (tests here ended within {} s before)",
+                took.as_secs() + 1
+            ))
         ),
         Some(Still::Busy(silent)) => format!(
             "still running and at work, here or in a container, but silent for {} s",

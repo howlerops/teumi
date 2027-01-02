@@ -44,9 +44,23 @@ const TEST_LIMITS: Limits = Limits {
 /// The same as `idle` for a command whose work cannot be elsewhere: long
 /// enough for a pause between two steps, short enough for a test that hangs.
 #[cfg(not(test))]
-pub const STUCK: Duration = Duration::from_secs(30);
+const STUCK: Duration = Duration::from_secs(30);
 #[cfg(test)]
-pub const STUCK: Duration = TEST_LIMITS.idle;
+const STUCK: Duration = TEST_LIMITS.idle;
+/// The same as [`STUCK`] for tests of a kind that ended sooner here before: a
+/// new test often hangs on the code from before the change.
+#[cfg(not(test))]
+const STUCK_TESTS: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const STUCK_TESTS: Duration = Duration::from_millis(500);
+
+/// How long a command may be idle whose work cannot be elsewhere, by what is
+/// known of it: how long it took before, and how long tests like its own took.
+pub fn patience(took: Option<Duration>, tests_took: Option<Duration>) -> Duration {
+    let tests = tests_took.map(|took| (took * 3).clamp(STUCK_TESTS, STUCK));
+    tests.unwrap_or(STUCK).max(took.unwrap_or_default())
+}
+
 /// CPU time per second of a command that does nothing but keep a timer or an
 /// event loop alive.
 const IDLE_MS_PER_SEC: u64 = 20;
