@@ -1035,6 +1035,7 @@ INNER
                 is_error,
                 usage: None,
                 meta: None,
+                pictures: Vec::new(),
             },
         };
         let events = vec![

@@ -18,6 +18,8 @@ pub struct Preset {
     pub name: &'static str,
     pub command: &'static str,
     pub args: &'static [&'static str],
+    /// Its tools control the user's screen.
+    pub screen: bool,
     pub about: &'static str,
 }
 
@@ -32,13 +34,22 @@ pub const PRESETS: &[Preset] = &[
             "--autoConnect",
             "--no-usage-statistics",
         ],
+        screen: false,
         about: "your own running Chrome, through Google's MCP server (needs Node.js, Chrome 144 or newer, and remote debugging allowed at chrome://inspect/#remote-debugging)",
     },
     Preset {
         name: "playwright",
         command: "npx",
         args: &["-y", "@playwright/mcp@latest"],
+        screen: false,
         about: "browser automation through the Playwright MCP server (needs Node.js; npx fetches it on first run)",
+    },
+    Preset {
+        name: "deskdive",
+        command: "deskdive",
+        args: &["mcp"],
+        screen: true,
+        about: "your own screen, mouse and keyboard, through DeskDive (install it yourself from its GitHub releases; each run asks you first)",
     },
 ];
 
@@ -174,10 +185,11 @@ fn without_entry(text: &str, name: &str) -> Option<String> {
 fn preset_block(preset: &Preset) -> String {
     let args: Vec<String> = preset.args.iter().map(|a| format!("\"{a}\"")).collect();
     format!(
-        "[mcp.servers.{}]\ncommand = \"{}\"\nargs = [{}]\n",
+        "[mcp.servers.{}]\ncommand = \"{}\"\nargs = [{}]\n{}",
         preset.name,
         preset.command,
-        args.join(", ")
+        args.join(", "),
+        if preset.screen { "screen = true\n" } else { "" }
     )
 }
 
@@ -194,6 +206,9 @@ fn preset_table(preset: &Preset) -> Table {
                 .collect(),
         ),
     );
+    if preset.screen {
+        entry.insert("screen".into(), Value::Boolean(true));
+    }
     entry
 }
 
@@ -216,7 +231,11 @@ fn verify(text: &str, preset: &Preset) -> Result<(), String> {
         .get("args")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect());
-    if command != Some(preset.command) || args.as_deref() != Some(preset.args) {
+    let screen = entry.get("screen").and_then(Value::as_bool) == Some(true);
+    if command != Some(preset.command)
+        || args.as_deref() != Some(preset.args)
+        || screen != preset.screen
+    {
         return Err("the new config entry does not match the preset, so it was not written".into());
     }
     Ok(())
@@ -354,7 +373,8 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let err = add_preset(&dir.path().join("c.toml"), "nope", false).expect_err("unknown");
         assert!(
-            err.to_string().contains("available: chrome, playwright"),
+            err.to_string()
+                .contains("available: chrome, playwright, deskdive"),
             "{err}"
         );
         assert!(!dir.path().join("c.toml").exists());

@@ -536,6 +536,10 @@ pub fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
+/// The call that stands for the use of the user's screen: what a run asks for
+/// before its first one (`teumi_core::screen::ASK`).
+pub const USE_SCREEN: &str = "use_screen";
+
 /// The one-line approval prompt text (AGENTS.md D7): the essential
 /// argument first (`bash` -> the command, `write`/`edit` -> the path,
 /// anything else -> compact JSON), sanitized, capped at `max` chars. A
@@ -546,6 +550,12 @@ pub fn approval_summary(name: &str, args: &serde_json::Value, max: usize) -> Str
         "write" | "edit" | "edit_lines" => args.get("path").and_then(serde_json::Value::as_str),
         _ => None,
     };
+    let screen = (name == USE_SCREEN).then(|| {
+        let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
+        let first = field("first").unwrap_or("");
+        let with = field("with").unwrap_or("");
+        format!("through {with}, first {first} {}", args["arguments"])
+    });
     // A sweep shows what it will do: `s/pattern/replacement/ [glob] [path]`.
     let sweep = (name == "replace").then(|| {
         let field = |key: &str| args.get(key).and_then(serde_json::Value::as_str);
@@ -564,7 +574,7 @@ pub fn approval_summary(name: &str, args: &serde_json::Value, max: usize) -> Str
         }
         text
     });
-    let raw = match (sweep, essential) {
+    let raw = match (sweep.or(screen), essential) {
         (Some(text), _) => text,
         (None, Some(text)) => text.to_string(),
         (None, None) => serde_json::to_string(args).unwrap_or_default(),
@@ -717,6 +727,8 @@ pub struct ActivityTracker {
     /// The subagents of the turns before, oldest first. One that works on
     /// after its turn stays up to date here.
     pub past: Vec<SwarmRow>,
+    /// The MCP server through which the run controls the user's screen now.
+    pub screen: Option<String>,
 }
 
 /// Subagents of ended turns that stay at hand.
@@ -882,6 +894,7 @@ impl ActivityTracker {
             }
             // Background settlement is a push (AgentFinished), not a row change.
             ToolActivity::BackgroundFinished { .. } | ToolActivity::Job { .. } => {}
+            ToolActivity::Screen { server } => self.screen = server.clone(),
         }
     }
 
@@ -3137,6 +3150,7 @@ mod tool_block_tests {
                     is_error: false,
                     usage: None,
                     meta: None,
+                    pictures: Vec::new(),
                 },
             },
         ];

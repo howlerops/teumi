@@ -1,4 +1,4 @@
-//! `/mcp login`, `/mcp logout` and `/browser` in the app, and their `teumi mcp`
+//! `/mcp login`, `/mcp logout`, `/browser` and `/computer` in the app, and their `teumi mcp`
 //! commands.
 
 use crate::config::{self, McpServerConfig};
@@ -25,6 +25,15 @@ const CHECK: Duration = Duration::from_secs(45);
 
 const BROWSER_USAGE: &str = "/browser on: your own Chrome, or a separate browser when it cannot \
      join yours; /browser chrome or /browser playwright picks one; /browser off takes it away";
+
+const COMPUTER_USAGE: &str = "/computer on: each run may ask for your screen, mouse and keyboard; \
+     /computer off takes that away";
+
+/// Where DeskDive is from, and what it needs on a Mac.
+const GET_DESKDIVE: &str = "computer control needs DeskDive, which is not on this machine's PATH. \
+     It is a separate open source program: get it from \
+     https://github.com/lymvista/DeskDive/releases, check the file against its SHA256SUMS, and run \
+     `deskdive doctor`, which names the permissions it still needs. Then /computer on again";
 
 pub fn control(working_dir: PathBuf) -> McpControl {
     McpControl(Arc::new(move |action, name, say| {
@@ -53,6 +62,12 @@ pub fn control(working_dir: PathBuf) -> McpControl {
                     let path = config::config_path()
                         .ok_or_else(|| anyhow!("no home directory: cannot find config.toml"))?;
                     tokio::task::spawn_blocking(move || browser(&path, &name)).await?
+                }
+                McpAction::Computer => {
+                    let path = config::config_path()
+                        .ok_or_else(|| anyhow!("no home directory: cannot find config.toml"))?;
+                    tokio::task::spawn_blocking(move || computer(&path, &name, || runs("deskdive")))
+                        .await?
                 }
                 McpAction::Reconnect => bail!("nothing to do before the restart"),
             }
@@ -357,6 +372,43 @@ fn browser(path: &Path, what: &str) -> anyhow::Result<McpDone> {
     }
 }
 
+/// `/computer`: writes or removes DeskDive's server entry.
+fn computer(path: &Path, what: &str, installed: impl FnOnce() -> bool) -> anyhow::Result<McpDone> {
+    const NAME: &str = "deskdive";
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let has = mcp_preset::has_entry(&text, NAME);
+    let (text, restart) = match (what.to_ascii_lowercase().as_str(), has) {
+        ("", true) => (
+            format!("a run may ask for your screen. {COMPUTER_USAGE}"),
+            false,
+        ),
+        ("", false) => (format!("no run gets your screen. {COMPUTER_USAGE}"), false),
+        ("on", _) => {
+            if !installed() {
+                bail!("{GET_DESKDIVE}");
+            }
+            if !has {
+                mcp_preset::add_preset(path, NAME, false)?;
+            }
+            let text = "a run may now ask for your screen: say what you want done there. It asks \
+                        you in each run before it looks or clicks, in every mode. Esc stops it. \
+                        What it does there is done as you, and rewind does not take it back";
+            (text.into(), true)
+        }
+        ("off", true) => {
+            mcp_preset::remove_preset(path, NAME)?;
+            ("computer control is off".into(), true)
+        }
+        ("off", false) => ("no run gets your screen".into(), false),
+        _ => bail!("{COMPUTER_USAGE}"),
+    };
+    Ok(McpDone {
+        text,
+        restart,
+        ..McpDone::default()
+    })
+}
+
 fn runs(program: &str) -> bool {
     version_of(program).is_some()
 }
@@ -401,6 +453,31 @@ mod tests {
     fn a_chrome_version_is_read() {
         assert_eq!(major("Google Chrome 144.0.7500.1 beta\n"), Some(144));
         assert_eq!(major("zsh: not found"), None);
+    }
+
+    #[test]
+    fn the_screen_is_offered_and_taken_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let kept = "effort = \"high\"\n";
+        std::fs::write(&path, kept).unwrap();
+        let act = |what: &str, there: bool| computer(&path, what, || there);
+        let now = || act("", true).unwrap().text;
+        assert!(now().starts_with("no run gets your screen"));
+        let missing = act("on", false).err().unwrap().to_string();
+        assert!(missing.contains("needs DeskDive"), "{missing}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+        assert!(act("please", true).is_err());
+
+        assert!(act("on", true).unwrap().restart);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let config: config::Config = toml::from_str(&text).unwrap();
+        let servers = config.mcp.unwrap().servers;
+        assert!(servers["deskdive"].is_screen(), "{text}");
+        assert_eq!(servers["deskdive"].screen, Some(true), "{text}");
+        assert!(now().starts_with("a run may ask"));
+        assert!(act("off", false).unwrap().restart);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
     }
 
     #[test]

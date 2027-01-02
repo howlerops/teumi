@@ -59,6 +59,7 @@ pub mod review;
 pub mod rewind;
 pub mod rules;
 pub mod sandbox;
+pub mod screen;
 pub mod secrets;
 mod shell_class;
 mod side;
@@ -148,6 +149,11 @@ pub trait Tool: Send + Sync {
     /// Execute the tool. Errors mean "the tool could not run" (bug/misuse);
     /// expected failures (e.g. grep no matches) are `ToolOutcome::err`.
     async fn execute(&self, args: serde_json::Value, ctx: &ToolCtx) -> Result<ToolOutcome>;
+    /// For a tool that sees or controls the user's screen: the program that
+    /// does it. Such a call has rules of its own ([`screen`]).
+    fn screen(&self) -> Option<Arc<dyn screen::ScreenServer>> {
+        None
+    }
     /// Files (relative to the working dir) this call will rewrite, for tools
     /// whose file set is only known by searching (`replace`). The engine
     /// records a pre-mutation checkpoint for each before the call runs.
@@ -1222,6 +1228,8 @@ impl Drop for RunGuard {
         let mut live = run_scope().live();
         if live.get(&self.session) == Some(&self.run) {
             live.remove(&self.session);
+            drop(live);
+            screen::run_ended(self.session);
         }
     }
 }

@@ -802,7 +802,8 @@ fn suggestions(
 }
 
 /// The approval sheet: the tool and its summary, then the four decisions in
-/// a row (allow once, allow all, allow the tool for the session, deny), and
+/// a row (allow once, allow all, allow the tool for the session, deny; the
+/// use of the screen has the first and the last), and
 /// under them the one that remembers the command, when the call offers it.
 /// The type-ahead guard applies, as to
 /// the keys: a press in the first 300 ms of a prompt decides nothing.
@@ -839,7 +840,7 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         )
         .flex_1()
     };
-    let command = option.clone();
+    let (command, all, tool) = (option.clone(), option.clone(), option.clone());
     ui::card_list(
         view()
             .flex_col()
@@ -868,8 +869,14 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
                     .gap(px(8.0))
                     .w_full()
                     .child(option(ApprovalSlot::Once))
-                    .child(option(ApprovalSlot::All))
-                    .child(option(ApprovalSlot::Tool))
+                    .child(when(
+                        move || chat::offers(model, ApprovalSlot::All),
+                        move || all(ApprovalSlot::All),
+                    ))
+                    .child(when(
+                        move || chat::offers(model, ApprovalSlot::Tool),
+                        move || tool(ApprovalSlot::Tool),
+                    ))
                     .child(option(ApprovalSlot::Deny)),
             )
             .child(when(

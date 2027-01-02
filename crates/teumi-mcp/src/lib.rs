@@ -21,16 +21,18 @@
 pub mod borrowed;
 mod http;
 pub mod oauth;
+mod screen;
 mod sse;
 
 pub use http::NeedsSignIn;
+pub use screen::ScreenLink;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use teumi_core::{estimate_tokens, Tool, ToolCtx, ToolOutcome, ToolSpec};
+use teumi_core::{estimate_tokens, Attachment, Tool, ToolCtx, ToolOutcome, ToolSpec};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
@@ -246,6 +248,9 @@ pub struct McpServerHandle {
     /// How the program was started, to start it again when it is gone. `None`
     /// before the first connection stands, and for a server on the network.
     start: Option<Start>,
+    /// It uses the user's screen: it runs while a run has that, and a call
+    /// never starts it again, for the user may have stopped it.
+    for_screen: bool,
 }
 
 /// What [`McpServerHandle::spawn_in`] started.
@@ -268,18 +273,26 @@ enum Transport {
 /// A server's process. It is killed when this drops, and waited for: left to
 /// the runtime alone, one that ends while nothing else goes on can stay in the
 /// process list as a dead entry until something does.
-struct Process(Option<Child>);
+/// One that uses the screen gets a moment first: its input is closed by then,
+/// which tells it to let go of every key and button.
+struct Process {
+    child: Option<Child>,
+    for_screen: bool,
+}
+
+/// How long a program that uses the screen may take to let go of it.
+const LET_GO: Duration = Duration::from_secs(2);
 
 impl std::ops::Deref for Process {
     type Target = Child;
     fn deref(&self) -> &Child {
-        self.0.as_ref().expect("taken only by drop")
+        self.child.as_ref().expect("taken only by drop")
     }
 }
 
 impl std::ops::DerefMut for Process {
     fn deref_mut(&mut self) -> &mut Child {
-        self.0.as_mut().expect("taken only by drop")
+        self.child.as_mut().expect("taken only by drop")
     }
 }
 
@@ -287,16 +300,26 @@ impl Drop for Process {
     fn drop(&mut self) {
         // Without a runtime, `kill_on_drop` does what can be done.
         let runtime = tokio::runtime::Handle::try_current();
-        if let (Some(mut child), Ok(runtime)) = (self.0.take(), runtime) {
-            let _ = child.start_kill();
-            runtime.spawn(async move { child.wait().await });
+        let for_screen = self.for_screen;
+        if let (Some(mut child), Ok(runtime)) = (self.child.take(), runtime) {
+            if !for_screen {
+                let _ = child.start_kill();
+            }
+            runtime.spawn(async move {
+                if tokio::time::timeout(LET_GO, child.wait()).await.is_err() {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+            });
         }
     }
 }
 
 struct StdioLink {
+    /// `None` once it was told to end. Before the process, so that it is
+    /// closed first.
+    stdin: Option<ChildStdin>,
     child: Process,
-    stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     /// Set when the server is gone, and when a timeout fired mid-read: the
@@ -413,9 +436,32 @@ impl StdioLink {
     async fn send(&mut self, message: &Value) -> anyhow::Result<()> {
         let mut line = message.to_string();
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
+        let Some(stdin) = &mut self.stdin else {
+            return Err(anyhow::anyhow!("the server was stopped"));
+        };
+        stdin.write_all(line.as_bytes()).await?;
+        stdin.flush().await?;
         Ok(())
+    }
+
+    /// Ends the program the gentle way: without input it lets go of what it
+    /// holds and goes. One that does not is killed.
+    async fn end(&mut self) {
+        self.poisoned = true;
+        drop(self.stdin.take());
+        // An answer it is still writing must not keep it.
+        let rest = async {
+            let _ = tokio::io::copy(&mut self.stdout, &mut tokio::io::sink()).await;
+            std::future::pending::<()>().await
+        };
+        let gone = tokio::select! {
+            ended = tokio::time::timeout(LET_GO, self.child.child.as_mut().expect("there").wait()) => ended.is_ok(),
+            () = rest => false,
+        };
+        if !gone {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
     }
 }
 
@@ -455,14 +501,26 @@ impl Transport {
         }
     }
 
+    /// Whether the program behind it is gone or of no use any more.
+    fn gone(&mut self) -> bool {
+        let Transport::Stdio(link) = self else {
+            return false;
+        };
+        let ended = matches!(link.child.try_wait(), Ok(Some(_)));
+        link.poisoned || ended && !link.outlived
+    }
+
     /// See [`StdioLink::untaken`].
     fn untaken(&self) -> bool {
         matches!(self, Transport::Stdio(link) if link.untaken)
     }
 
     fn shutdown(&mut self) {
+        // One for the screen ends with its input, when this drops.
         if let Transport::Stdio(link) = self {
-            let _ = link.child.start_kill();
+            if !link.child.for_screen {
+                let _ = link.child.start_kill();
+            }
         }
     }
 }
@@ -486,6 +544,19 @@ impl McpServerHandle {
         env: &[(String, String)],
         cwd: Option<&str>,
     ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
+        Self::spawn_for(server_name, command, args, env, cwd, false).await
+    }
+
+    /// [`Self::spawn_in`] of a program that uses the user's screen when
+    /// `for_screen`: nothing stops it at once, and no call starts it again.
+    pub async fn spawn_for(
+        server_name: &str,
+        command: &str,
+        args: &[String],
+        env: &[(String, String)],
+        cwd: Option<&str>,
+        for_screen: bool,
+    ) -> anyhow::Result<(Arc<Mutex<McpServerHandle>>, Vec<McpToolInfo>)> {
         let mut cmd = tokio::process::Command::new(command);
         // D9: no secret variable of teumi's own environment reaches the
         // server; the explicit `env` below still applies.
@@ -500,7 +571,7 @@ impl McpServerHandle {
             .stderr(Stdio::piped())
             // Dropping the handle kills the server — no orphaned children
             // when a registration is dropped at shutdown.
-            .kill_on_drop(true);
+            .kill_on_drop(!for_screen);
         let started = {
             let _alone = START.lock().unwrap_or_else(|e| e.into_inner());
             cmd.spawn()
@@ -520,8 +591,11 @@ impl McpServerHandle {
         let secrets: Vec<String> = env.iter().map(|(_, value)| value.clone()).collect();
         let handle = Self {
             transport: Transport::Stdio(StdioLink {
-                child: Process(Some(child)),
-                stdin,
+                child: Process {
+                    child: Some(child),
+                    for_screen,
+                },
+                stdin: Some(stdin),
                 stdout: BufReader::new(stdout),
                 next_id: 0,
                 poisoned: false,
@@ -532,6 +606,7 @@ impl McpServerHandle {
             timeout: CALL_TIMEOUT,
             secrets,
             start: None,
+            for_screen,
         };
         let connected = Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await;
         let error = match connected {
@@ -610,6 +685,7 @@ impl McpServerHandle {
             transport: Transport::Http(link),
             timeout: CALL_TIMEOUT,
             start: None,
+            for_screen: false,
         };
         Self::connect(server_name, handle, HTTP_PROTOCOL_VERSION).await
     }
@@ -658,6 +734,7 @@ impl McpServerHandle {
             transport: Transport::Sse(Box::new(sse::SseLink::new(link))),
             timeout: CALL_TIMEOUT,
             start: None,
+            for_screen: false,
         };
         Self::connect(server_name, handle, STDIO_PROTOCOL_VERSION).await
     }
@@ -745,7 +822,8 @@ impl McpServerHandle {
         tracing::info!(server = %start.server_name, "MCP server is gone; starting it again");
         let (server_name, command) = (&start.server_name, &start.command);
         let cwd = start.cwd.as_deref();
-        let started = Self::spawn_in(server_name, command, &start.args, &start.env, cwd);
+        let (args, env) = (&start.args, &start.env);
+        let started = Self::spawn_for(server_name, command, args, env, cwd, self.for_screen);
         // A start asks things itself, but never starts again.
         let (fresh, _) = Box::pin(started).await?;
         let mut fresh = fresh.lock().await;
@@ -758,7 +836,8 @@ impl McpServerHandle {
     /// again, once, and asked again; one that ends while it works on it is
     /// not, for it may have done a part.
     async fn request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
-        let again = self.start.is_some().then(|| params.clone());
+        let again = self.start.is_some() && !self.for_screen;
+        let again = again.then(|| params.clone());
         let mut answer = self.transport.request(method, params, self.timeout).await;
         if let (true, Some(params), Err(gone)) = (self.transport.untaken(), again, &answer) {
             answer = match self.start_again().await {
@@ -873,6 +952,7 @@ impl McpServerHandle {
         };
         // MCP result shape: {content: [{type: "text", text}], isError?}.
         let mut text = String::new();
+        let mut pictures = Vec::new();
         let is_error = result
             .get("isError")
             .and_then(|v| v.as_bool())
@@ -885,6 +965,13 @@ impl McpServerHandle {
                     }
                     text.push_str(block.get("text").and_then(|v| v.as_str()).unwrap_or(""));
                 }
+                let Some(note) = picture(block, &mut pictures) else {
+                    continue;
+                };
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&note);
             }
         }
         if is_error && text.is_empty() {
@@ -893,8 +980,42 @@ impl McpServerHandle {
         Ok(McpCallResult {
             content: cap_result_text(text),
             is_error,
+            pictures,
         })
     }
+}
+
+/// The biggest picture taken from a tool, as it came over the wire (base64):
+/// providers take about 5 MB.
+const MAX_PICTURE_CHARS: usize = 4_500_000;
+/// Most pictures of one result.
+const MAX_PICTURES: usize = 4;
+
+/// Takes the picture out of a block of a result, if it is one. What the result
+/// says in its place: the picture itself goes to the model alone.
+fn picture(block: &Value, pictures: &mut Vec<Attachment>) -> Option<String> {
+    if block.get("type")?.as_str()? != "image" {
+        return None;
+    }
+    let field = |name| block.get(name).and_then(Value::as_str).unwrap_or("");
+    let (media_type, data) = (field("mimeType"), field("data"));
+    let known = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+    let why_not = match () {
+        () if !known.contains(&media_type) => "its kind is not one that models take".to_string(),
+        () if data.len() > MAX_PICTURE_CHARS => format!(
+            "it is too big ({} MB): ask for a smaller one",
+            data.len() / 1_000_000
+        ),
+        () if pictures.len() == MAX_PICTURES => format!("only {MAX_PICTURES} go with one result"),
+        () => {
+            pictures.push(Attachment::Image {
+                media_type: media_type.into(),
+                data: data.into(),
+            });
+            return Some("[a picture, shown with this result]".into());
+        }
+    };
+    Some(format!("[a picture that is not shown: {why_not}]"))
 }
 
 /// Parse a `tools/list` result into tool metadata (nameless tools skipped).
@@ -953,6 +1074,8 @@ pub struct McpPromptInfo {
 pub struct McpCallResult {
     pub content: String,
     pub is_error: bool,
+    /// The pictures of the result: `content` says where they stood.
+    pub pictures: Vec<Attachment>,
 }
 
 impl Drop for McpServerHandle {
@@ -968,6 +1091,7 @@ pub struct McpTool {
     handle: Arc<Mutex<McpServerHandle>>,
     server: String,
     info: McpToolInfo,
+    screen: Option<Arc<ScreenLink>>,
 }
 
 impl McpTool {
@@ -976,6 +1100,17 @@ impl McpTool {
             handle,
             server: server.to_string(),
             info,
+            screen: None,
+        }
+    }
+
+    /// The tool of a program that uses the user's screen.
+    pub fn of_screen(link: &Arc<ScreenLink>, info: McpToolInfo) -> Self {
+        Self {
+            handle: link.handle(),
+            server: link.server().to_string(),
+            info,
+            screen: Some(Arc::clone(link)),
         }
     }
 
@@ -1003,9 +1138,17 @@ impl Tool for McpTool {
         }
     }
 
+    fn screen(&self) -> Option<Arc<dyn teumi_core::screen::ScreenServer>> {
+        Some(Arc::clone(self.screen.as_ref()?) as _)
+    }
+
     async fn execute(&self, args: Value, _ctx: &ToolCtx) -> teumi_core::Result<ToolOutcome> {
         // The model sees the plain tool name; strip our prefix back off.
         let bare = self.info.name.as_str();
+        let args = match &self.screen {
+            Some(_) => screen::adapted(bare, args, &self.info.input_schema),
+            None => args,
+        };
         let mut handle = self.handle.lock().await;
         match handle.call_tool(bare, args).await {
             Ok(result) => Ok(ToolOutcome {
@@ -1013,6 +1156,7 @@ impl Tool for McpTool {
                 is_error: result.is_error,
                 usage: None,
                 meta: None,
+                pictures: result.pictures,
             }),
             Err(e) => Err(teumi_core::Error::Tool {
                 tool: self.qualified_name(),
@@ -1036,6 +1180,26 @@ mod tests {
         );
         assert_eq!(reason_in(b"starting\nbye\n", &[]), "bye");
         assert_eq!(reason_in(b"", &[]), "");
+    }
+
+    #[test]
+    fn a_picture_is_taken_out_of_a_result_or_said_to_be_left() {
+        let mut pictures = Vec::new();
+        let mut take = |kind: &str, data: String| {
+            let block = json!({"type": "image", "mimeType": kind, "data": data});
+            picture(&block, &mut pictures).unwrap()
+        };
+        let first = take("image/png", "aGk=".into());
+        assert_eq!(first, "[a picture, shown with this result]");
+        assert!(take("image/tiff", "aGk=".into()).contains("not one that models take"));
+        assert!(take("image/png", "x".repeat(5_000_000)).contains("too big (5 MB)"));
+        for _ in 0..3 {
+            assert!(take("image/png", "aGk=".into()).contains("shown with"));
+        }
+        assert!(take("image/png", "aGk=".into()).contains("only 4 go"));
+        assert_eq!(pictures.len(), 4);
+        let text = json!({"type": "text", "text": "hi"});
+        assert!(picture(&text, &mut pictures).is_none());
     }
 
     #[tokio::test]
@@ -1182,7 +1346,10 @@ mod tests {
                 let child = command.spawn().unwrap();
                 tokio::time::sleep(Duration::from_millis(2)).await;
                 let pid = child.id().unwrap();
-                drop(Process(Some(child)));
+                drop(Process {
+                    child: Some(child),
+                    for_screen: false,
+                });
                 tell.send(pid).unwrap();
             });
             let entry = format!("/proc/{}", told.recv().unwrap());

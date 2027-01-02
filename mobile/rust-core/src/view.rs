@@ -443,6 +443,9 @@ pub fn context_label(gauge: Option<ContextGaugeWire>) -> String {
 /// The status line's word while autocompaction is off.
 pub const AUTO_COMPACT_OFF_LABEL: &str = "auto-compact off";
 
+/// The status-line part while the agent has the user's screen.
+pub const SCREEN_LABEL: &str = "using your screen";
+
 /// The status-line part while `bash` output trimming is off (`/trim off`).
 pub const TRIM_OFF_LABEL: &str = "output trim off";
 
@@ -2145,6 +2148,18 @@ fn change_rows(
             rows
         }
         "write" => mark("+ ", field("content")),
+        teumi_view::USE_SCREEN => {
+            let first = format!("{} {}", field("first"), args["arguments"]);
+            vec![
+                "It sees what is on the screen, and can click and type there as you.".into(),
+                "Rewind does not take that back.".into(),
+                format!(
+                    "Through {}, until this run ends. Esc stops it.",
+                    field("with")
+                ),
+                format!("First: {}", teumi_view::sanitize_display(&first)),
+            ]
+        }
         // The whole command, when the summary would cut it.
         "bash" => {
             let command = field("command");
@@ -2542,12 +2557,19 @@ impl PendingApprovalView {
             arguments_text: teumi_view::sanitize_display(&full),
             options: DECISION_LABELS
                 .iter()
+                // A yes to the screen is for the run, and for nothing else.
+                .filter(|(d, _)| {
+                    call.name != teumi_view::USE_SCREEN
+                        || matches!(d, Decision::AllowOnce | Decision::Deny)
+                })
                 .map(|(d, label)| DecisionOption {
                     decision: *d,
-                    label: if *d == Decision::AllowTool {
-                        allow_tool_label(&call.name)
-                    } else {
-                        (*label).to_string()
+                    label: match d {
+                        Decision::AllowTool => allow_tool_label(&call.name),
+                        Decision::AllowOnce if call.name == teumi_view::USE_SCREEN => {
+                            "allow for this run".into()
+                        }
+                        _ => (*label).to_string(),
                     },
                 })
                 .collect(),
@@ -3048,6 +3070,9 @@ pub struct SessionViewModel {
     /// The sub-agents of turns that ended, oldest first.
     #[serde(default)]
     pub past_agents: Vec<SwarmRow>,
+    /// The MCP server that the run uses the user's screen through.
+    #[serde(default)]
+    pub screen: Option<String>,
     /// See [`ViewModelSnapshot::diff`].
     #[serde(skip)]
     pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
@@ -3584,6 +3609,10 @@ impl ViewModelSnapshot {
                 context,
             );
         }
+        // First among the warnings: the agent moves the user's own pointer.
+        if vm.screen.is_some() {
+            part(StatusKind::Warning, SCREEN_LABEL.to_string());
+        }
         // With autocompaction off nothing rescues a full context, so the
         // status line says so (on is the quiet default).
         if vm.auto_compact == Some(false) {
@@ -4053,7 +4082,9 @@ impl FoldState {
                 }
                 past => past.iter().map(SwarmRow::from).collect(),
             },
+            screen: live.screen.clone(),
         };
+        vm.screen = self.tracker.screen.clone();
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
         vm.past_agents = self.tracker.past.clone();
@@ -4074,6 +4105,7 @@ impl FoldState {
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
         vm.past_agents = self.tracker.past.clone();
+        vm.screen = self.tracker.screen.clone();
     }
 
     /// Fold what a running command printed last.
@@ -4540,6 +4572,47 @@ pub(crate) fn fold_turn_unfinished(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_screen_is_asked_for_with_what_it_means_and_warned_of() {
+        use super::*;
+        let call = ToolCall {
+            id: "c".into(),
+            name: teumi_view::USE_SCREEN.into(),
+            arguments: serde_json::json!({
+                "with": "deskdive", "first": "mcp__deskdive__desktop_act",
+                "arguments": {"click": "Send\u{202e}"},
+            }),
+        };
+        let asked = PendingApprovalView::new("r".into(), &call);
+        let options: Vec<_> = asked.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(options, ["allow for this run", "deny"]);
+        assert_eq!(
+            asked.args_summary,
+            "through deskdive, first mcp__deskdive__desktop_act {\"click\":\"Send?\"}"
+        );
+        let rows = approval_preview(&call.name, &call.arguments, 6);
+        assert!(
+            rows[0].contains("can click and type there as you"),
+            "{rows:?}"
+        );
+        assert!(rows[3].contains("Send?"), "{rows:?}");
+
+        let mut vm = SessionViewModel::default();
+        let warns = |vm: &SessionViewModel| {
+            let state = ViewModelSnapshot::from_vm(vm);
+            let label = |p: &StatusPart| p.kind == StatusKind::Warning && p.text == SCREEN_LABEL;
+            state.status_parts.iter().any(label)
+        };
+        let mut fold = FoldState::default();
+        let screen = |server: Option<&str>| ToolActivity::Screen {
+            server: server.map(str::to_string),
+        };
+        fold.fold_tool(&mut vm, &screen(Some("deskdive")));
+        assert!(warns(&vm));
+        fold.fold_tool(&mut vm, &screen(None));
+        assert!(!warns(&vm));
+    }
+
     #[test]
     fn goal_label_hides_an_empty_goal_and_cuts_a_long_one() {
         use super::{goal_label, GOAL_MAX_CHARS};

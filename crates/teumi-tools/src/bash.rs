@@ -439,6 +439,7 @@ impl Tool for BashTool {
                     is_error: status.code().is_none_or(|c| c != 0),
                     usage: None,
                     meta,
+                    pictures: Vec::new(),
                 })
             }
             Ok(Err(e)) => Err(internal_tool_error(NAME, format!("wait failed: {e}"))),
@@ -711,6 +712,7 @@ fn job_outcome(content: String, id: &str) -> ToolOutcome {
         is_error: false,
         usage: None,
         meta: Some(json!({"job": id})),
+        pictures: Vec::new(),
     }
 }
 

@@ -756,8 +756,8 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         command_rows: Vec<CommandWire>,
     },
-    /// `/mcp` and `/browser`: act on the MCP servers. `name` is the server's,
-    /// and for `browser` what the user typed. Notes tell how it goes; the
+    /// `/mcp`, `/browser` and `/computer`: act on the MCP servers. `name` is the
+    /// server's, and for the last two what the user typed. Notes tell how it goes; the
     /// answer is a `note` or an `error`.
     Mcp {
         action: McpAction,
@@ -1365,6 +1365,8 @@ pub enum McpAction {
     Logout,
     /// `/browser`: give the agent a browser, or take it away.
     Browser,
+    /// `/computer`: let the agent ask for this computer's screen, or not.
+    Computer,
 }
 
 /// A page a client can ask for (`page_req`).
@@ -1705,6 +1707,9 @@ pub struct LiveState {
     /// none, and has them all in `subagents`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub past_subagents: Vec<WireSwarmRow>,
+    /// The MCP server through which the run controls the user's screen now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<String>,
     /// The approval at the front of the queue, if any. Always filled when
     /// one is waiting, whatever `pending_approvals` holds: older clients
     /// read only this field.
@@ -2061,6 +2066,13 @@ pub enum WireToolActivity {
     },
     /// Mirror of core `ToolActivity::Job`.
     Job { job: BackgroundJob },
+    /// Mirror of core `ToolActivity::Screen`: whether the run controls the
+    /// user's screen. UI effect: SET the status surface's warning that it does.
+    /// Snapshot's `LiveState.screen` shows the same on attach.
+    Screen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
+    },
 }
 
 impl From<&ToolActivity> for WireToolActivity {
@@ -2144,6 +2156,9 @@ impl From<&ToolActivity> for WireToolActivity {
                 brief: brief.clone(),
             },
             ToolActivity::Job { job } => Self::Job { job: job.clone() },
+            ToolActivity::Screen { server } => Self::Screen {
+                server: server.clone(),
+            },
         }
     }
 }
@@ -2228,6 +2243,7 @@ impl From<WireToolActivity> for ToolActivity {
                 brief,
             },
             WireToolActivity::Job { job } => Self::Job { job },
+            WireToolActivity::Screen { server } => Self::Screen { server },
         }
     }
 }

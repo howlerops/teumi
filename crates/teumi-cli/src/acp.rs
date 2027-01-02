@@ -755,7 +755,7 @@ pub fn update_to_line(
         // counterpart yet; the row itself is updated by Progress/Finished.
         AcUpdate::Tool(ToolActivity::SubagentState { .. })
         | AcUpdate::Tool(ToolActivity::BackgroundFinished { .. })
-        | AcUpdate::Tool(ToolActivity::Job { .. }) => None,
+        | AcUpdate::Tool(ToolActivity::Job { .. } | ToolActivity::Screen { .. }) => None,
         AcUpdate::Tool(ToolActivity::SubagentStarted { id, label, .. }) => Some(
             tool_call_notification(
                 session_id,
