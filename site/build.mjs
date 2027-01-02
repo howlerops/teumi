@@ -83,7 +83,7 @@ const GROUPS = {
   'Keeping the conversation light': 'context compact handoff autocompact trim max-tokens clear',
   'Teaching it': 'init learn rules skills sync memory todo',
   'Safety': 'allow deny secret sandbox',
-  'Other devices and the web': 'remote-control share cloud browser mcp',
+  'Other devices and the web': 'remote-control share cloud browser computer mcp',
   'Cost and health': 'usage report debug release-notes feedback',
   'The app itself': 'auth settings reload restart autoretry theme statusline alerts reasoning help exit',
 };

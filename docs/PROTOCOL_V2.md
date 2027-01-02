@@ -179,6 +179,16 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
   with `SubagentState { killed }` and `SubagentFinished { is_error: true }`.
   `SteerAgent` and `KillAgent` reach a sub-agent of a sub-agent too.
 
+- Additive: `Tool { activity: screen { server } }` says that the run took the
+  user's screen through that MCP server, and without `server` that it let go.
+  `LiveState` gains `screen`, the server now. UI effect: a warning in the status
+  line as long as it is set. The question before it is an `ApprovalRequested` whose
+  call is `use_screen { with, first, arguments }`: the server, and the first call.
+  Clients offer `allow_once` and `deny`; any other yes counts as `allow_once`. A
+  yes from a tunnel or a paired device is refused with an `Error`, and so is a
+  `SetConfig` from there with a rule that would lift the question. No picture of
+  a tool is in any frame.
+
 UI effect: swarm rows update in place, and an overview lists every row, the
 ones at work first; a row opens the page of the agent's
 work, which takes the events as a transcript of its own; `AgentFinished` raises a toast when the agent is not the
@@ -880,9 +890,10 @@ All additive. `session_id` is absent before the first message of a client.
 - `ForgetFact { session_id?, title }` removes a remembered fact, from the
   project's memory or else from the one every project shares. Answered by a
   `Note`.
-- `Mcp { action: reconnect | login | logout | browser, name }` acts on the MCP
-  servers; `name` is the server's, and for `browser` what the user typed
-  (`on`, `chrome`, `playwright`, `off`, or empty to ask). `login` opens the
+- `Mcp { action: reconnect | login | logout | browser | computer, name }` acts on
+  the MCP servers; `name` is the server's, and for `browser` and `computer` what the
+  user typed (`on`, `off`, or empty to ask; for `browser` also `chrome` and
+  `playwright`). `login` opens the
   browser on the server's machine and waits for it; with an empty name it does so for
   every server that waits for a sign-in, and answers with which work and why others
   do not. `Note`s tell how it goes; the

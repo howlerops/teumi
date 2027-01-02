@@ -183,6 +183,7 @@ pub async fn wait(ctx: &ToolCtx, ids: &[String], limit: Duration) -> (ToolOutcom
         is_error: false,
         usage: None,
         meta: Some(json!({"wait_us": waited})),
+        pictures: Vec::new(),
     };
     (outcome, over)
 }

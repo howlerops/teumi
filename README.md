@@ -61,6 +61,7 @@ One line per feature. The detail is in the linked document.
   templates `${NAME}`, alongside stdio `command` servers. See CONFIG.md.
   `teumi mcp add playwright` writes a browser-automation preset entry (Playwright MCP through
   `npx`) into the config; it refuses to replace an existing entry without `--force`.
+  Pictures that a tool returns are shown to models that can read them.
 - **Wake and notify (protocol).** A session holds at most one scheduled wake (one-shot or
   recurring) through the `wake` and `cancel_wake` frames. The server sends `notify` frames
   for done, failed, plan, wake and approval requests. Push delivery to phones is not built.
@@ -767,6 +768,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
   | `/statusline [command\|off]` | terminal only: a status line of your own, see [app/README.md](app/README.md) |
   | `/browser [on\|chrome\|playwright\|off]` | give the agent a browser. `on` takes your own running Chrome (144 or newer, with your sign-ins; allow remote debugging once at `chrome://inspect/#remote-debugging`, and Chrome asks each time), or a separate one through Playwright. Needs Node.js |
+  | `/computer [on\|off]` | let the agent ask for your screen, mouse and keyboard, through [DeskDive](https://github.com/lymvista/DeskDive), which you install. It asks in each run before it looks or clicks, in yolo mode too, and Esc stops it. [What to know first](docs/CONFIG.md#computer-control-deskdive) |
   | `/mcp` | the MCP servers: which run, why one does not, and their tools. `/mcp login` signs in to every one that waits for it in the browser, one after another, and ends with which work and why others do not; `/mcp login <name>` signs in to one, `/mcp logout <name>` forgets it, `/mcp reconnect` starts them again |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |
   | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |

@@ -404,12 +404,37 @@ pub struct McpServerConfig {
     /// (prompt budget is a product principle). Without it only the number of
     /// tools limits a server above 20_000 tokens.
     pub max_schema_tokens: Option<u64>,
+    /// Its tools see and control this computer's screen: each run asks first,
+    /// in every mode, and one at a time uses it. See [`McpServerConfig::is_screen`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<bool>,
 }
 
+/// Programs known to control the screen, whoever set them up.
+const SCREEN_PROGRAMS: &[&str] = &["deskdive"];
+
 impl McpServerConfig {
+    /// Whether its tools control the screen: it says so, or its program is
+    /// known for it, which may come from another agent's files.
+    pub fn is_screen(&self) -> bool {
+        let words = self.args.iter().flatten().chain([&self.command]);
+        // `sh -c "deskdive mcp"` is one too.
+        let words = words.flat_map(|word| word.split_whitespace());
+        let known = |word: &str| {
+            let program = Path::new(word).file_stem().and_then(|stem| stem.to_str());
+            program.is_some_and(|p| SCREEN_PROGRAMS.contains(&p.to_ascii_lowercase().as_str()))
+        };
+        self.screen == Some(true) || words.into_iter().any(known)
+    }
+
     /// Startup check: the transport fields must name exactly one transport.
     /// The error names the server, never a header value.
     pub fn validate(&self, name: &str) -> Result<(), String> {
+        if self.screen == Some(false) && self.is_screen() {
+            return Err(format!(
+                "MCP server `{name}` controls the screen: `screen = false` does not hold for it"
+            ));
+        }
         match (&self.url, self.command.is_empty()) {
             (Some(_), false) => Err(format!(
                 "MCP server `{name}` sets both `url` and `command` — pick one transport"
@@ -1332,6 +1357,26 @@ mod tests {
             },
         );
         assert_eq!(config.default_provider, None);
+    }
+
+    #[test]
+    fn a_server_that_controls_the_screen_is_known_wherever_it_is_from() {
+        let server = |command: &str, args: &[&str]| McpServerConfig {
+            command: command.into(),
+            args: Some(args.iter().map(|arg| arg.to_string()).collect()),
+            ..McpServerConfig::default()
+        };
+        assert!(server("deskdive", &["mcp"]).is_screen());
+        assert!(server("/opt/homebrew/bin/deskdive", &["mcp"]).is_screen());
+        assert!(server("sh", &["-c", "exec DeskDive.exe mcp"]).is_screen());
+        assert!(!server("npx", &["-y", "@playwright/mcp@latest"]).is_screen());
+        let mut other = server("my-screen", &[]);
+        assert!(!other.is_screen());
+        other.screen = Some(true);
+        assert!(other.is_screen() && other.validate("mine").is_ok());
+        let mut opened = server("deskdive", &["mcp"]);
+        opened.screen = Some(false);
+        assert!(opened.is_screen() && opened.validate("deskdive").is_err());
     }
 
     #[test]
