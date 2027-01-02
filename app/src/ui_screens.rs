@@ -331,10 +331,15 @@ fn credential_row(
             let _ = remove.send(UiAction::Nav(NavStep::AskAuthRemove(i)));
         })
     });
-    let row =
-        ui::row(ui::value_pair(label, status), Some(ui::trailing(remove, shown)), move || {
-            let _ = press.send(UiAction::Nav(NavStep::ActivateRow(i)));
-        });
+    let account = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.account.is_some()));
+    let words = view()
+        .flex_row()
+        .flex_1()
+        .child(when(move || !account(), move || ui::value_pair(label, status)))
+        .child(when(account, move || ui::stacked_pair(label, status)));
+    let row = ui::row(words, Some(ui::trailing(remove, shown)), move || {
+        let _ = press.send(UiAction::Nav(NavStep::ActivateRow(i)));
+    });
     // An OAuth-capable row has both actions as buttons: the browser sign-in
     // and the key entry. A key-only row has its press (the key entry) alone.
     let oauth = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.oauth_capable));

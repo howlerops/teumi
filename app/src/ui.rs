@@ -493,6 +493,15 @@ pub fn value_pair(
         )
 }
 
+/// The same with the value under the label, for a label that has to be read
+/// whole on a narrow screen: the name of one account of several.
+pub fn stacked_pair(
+    label: impl IntoReactive<SharedString>,
+    value: impl IntoReactive<SharedString>,
+) -> View {
+    view().flex_col().gap(px(2.0)).flex_1().child(body(label)).child(caption(value))
+}
+
 /// A row's trailing control, in its slot: the control at the row's end, with
 /// 8 pt to the card's edge while `shown` holds. A hidden control takes no
 /// width, so the row's press fill reaches the card's edge (the slot is the
