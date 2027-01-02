@@ -136,6 +136,8 @@ pub struct AccountsProvider {
     several: AtomicBool,
     /// The account that answers each conversation.
     talks: Mutex<HashMap<u64, String>>,
+    /// What was logged last, for the runs that nobody watches.
+    seen: Mutex<teumi_core::AccountSeen>,
     delay: DelayFn,
 }
 
@@ -254,6 +256,7 @@ impl AccountsProvider {
             first,
             several: AtomicBool::new(false),
             talks: Mutex::default(),
+            seen: Mutex::default(),
             delay: tokio_sleep(),
         }
     }
@@ -383,12 +386,18 @@ impl AccountsProvider {
             asked.push(at);
             let more = self.next(&slots, &marks, &asked, &req).is_some();
             let provider = self.patient(slot, Some(if more { move_on } else { give_up }));
+            let asks = self.asks(&slots, at, &marks, &req.model);
             let (answer, shown) = match &tx {
                 Some(tx) => {
-                    let _ = tx.send(self.asks(&slots, at, &marks, &req.model));
+                    if let Err(unheard) = tx.send(asks) {
+                        self.log_move(&unheard.0);
+                    }
                     watched(&provider, Arc::clone(&req), tx).await
                 }
-                None => (provider.turn(Arc::clone(&req)).await, false),
+                None => {
+                    self.log_move(&asks);
+                    (provider.turn(Arc::clone(&req)).await, false)
+                }
             };
             let err = match answer {
                 Ok(answer) => {
@@ -402,7 +411,7 @@ impl AccountsProvider {
             let Some(refused) = refusal(&err) else {
                 return Err(err);
             };
-            tracing::warn!(provider = self.name, account = at + 1, error = %err, "account refused");
+            tracing::info!(provider = self.name, account = at + 1, error = %err, "account refused");
             let (why, now) = (refused.why, accounts::now_unix());
             self.store.mark(Mark::new(
                 self.name,
@@ -451,7 +460,7 @@ impl AccountsProvider {
                 let wait = retry_after_tag(until.saturating_sub(now));
                 Error::Provider {
                     provider,
-                    message: format!("{text}{wait}"),
+                    message: format!("{text} (all {} {}s){wait}", slots.len(), self.kind.word()),
                 }
             }
             (err, _) => err,
@@ -462,6 +471,14 @@ impl AccountsProvider {
         RetryingProvider::new(Arc::clone(&slot.provider))
             .with_delay_fn(Arc::clone(&self.delay))
             .leaving(leaves)
+    }
+
+    /// For a run that nobody watches: a one-off job shows its log.
+    fn log_move(&self, asks: &StreamDelta) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(line) = seen.line(asks) {
+            tracing::warn!("{line}");
+        }
     }
 
     fn remember(&self, req: &TurnRequest, account: &str) {

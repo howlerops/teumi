@@ -723,7 +723,7 @@ pub struct Row {
     pub in_use: bool,
     /// Why it is left out.
     pub out: Option<Why>,
-    /// `in use`, `ready`, `is used up until 14:05`.
+    /// `in use`, `ready`, `used up until 14:05`.
     pub state: String,
 }
 
@@ -781,7 +781,11 @@ fn rows_of(
             in_use,
             out: mark.map(|m| m.why),
             state: match mark {
-                Some(mark) => mark.words(&clock),
+                Some(mark) => {
+                    let words = mark.words(&clock);
+                    let bare = |start| words.strip_prefix(start);
+                    bare("is ").or(bare("was ")).unwrap_or(&words).to_string()
+                }
                 None if in_use => "in use".into(),
                 None => "ready".into(),
             },
@@ -813,7 +817,7 @@ pub fn moved_line(
             "{name}: {kind} {first} {}, going on with {kind} {number}",
             mark.words(&jiff::Zoned::now())
         ),
-        None => format!("{name}: {kind} {number} answers again"),
+        None => format!("{name}: going on with {kind} {number}"),
     }
 }
 

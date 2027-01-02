@@ -1701,7 +1701,7 @@ pub struct AccountWire {
     pub number: u32,
     /// How the user knows it, masked: `ja...18@example.com (plus)`, `sk-...wxyz`.
     pub label: String,
-    /// `in use`, `ready`, `is used up until 14:05`.
+    /// `in use`, `ready`, `used up until 14:05`.
     pub state: String,
     pub in_use: bool,
     /// It was refused, and only a new sign-in or key helps.

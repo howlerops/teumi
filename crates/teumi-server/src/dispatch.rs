@@ -4518,6 +4518,15 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "auth_account",
+                Payload::AuthAccount {
+                    session_id: own,
+                    provider: "p".into(),
+                    change: AccountChange::AddSignIn,
+                },
+                [false, false, false, false],
+            ),
+            (
                 "auth_reuse",
                 Payload::AuthReuse {
                     session_id: own,
@@ -4785,6 +4794,7 @@ mod tests {
         "set_secret",
         "hello",
         "attach",
+        "auth_account",
         "detach",
         "submit",
         "interrupt",

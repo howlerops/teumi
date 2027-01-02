@@ -230,7 +230,7 @@ async fn sign_ins_take_turns_in_their_order() {
     assert!(reasoning(&shared).is_empty(), "ben cannot read ann's");
     assert_eq!(accounts_asked(), ["acc-ann", "acc-ann", "acc-ben"]);
     let rows = accounts::rows(CHATGPT);
-    assert!(rows[0].state.starts_with("is used up until "), "{rows:?}");
+    assert!(rows[0].state.starts_with("used up until "), "{rows:?}");
     assert_eq!((rows[1].state.as_str(), rows[1].in_use), ("in use", true));
 
     // Its own reasoning goes back to it.

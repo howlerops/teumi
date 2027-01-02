@@ -1373,7 +1373,7 @@ fn several_accounts_are_listed_in_order_under_their_provider() {
     let mut openai = snapshot.providers[0].clone();
     openai.id = "openai-compat".into();
     openai.status = "subscription (oauth)".into();
-    openai.accounts = vec![account(1, "is used up until 14:05"), account(2, "in use")];
+    openai.accounts = vec![account(1, "used up until 14:05"), account(2, "in use")];
     snapshot.providers[0] = openai;
     let mut h = Harness::new();
     h.push(&snapshot);

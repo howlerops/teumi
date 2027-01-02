@@ -322,7 +322,7 @@ fn the_line_about_a_move_names_both() {
     );
     assert_eq!(
         moved_line("groq", Kind::Key, 1, None),
-        "Groq: key 1 answers again"
+        "Groq: going on with key 1"
     );
     assert_eq!(mask_email("ab@x.io"), "a\u{2026}@x.io");
     assert_eq!(mask_email("jacob.long@x.io"), "ja\u{2026}ng@x.io");

@@ -427,6 +427,39 @@ server -> client  auth_providers { rows }  (uncorrelated, to the same connection
 - Local connections only. A relayed tunnel refuses `auth_remove` for every
   role (owner, approver, viewer), as it does for `auth_set_key`.
 
+## 7c-2. Several accounts at one provider (ACCOUNTS)
+
+```
+server -> client  auth_providers { rows: [ { id, label, status, oauth_capable,
+                    accounts?: [ { kind: "sign_in" | "key", number, label,
+                                   state, in_use, expired? } ] } ] }
+client -> server  { "type": "auth_account", "session_id": <uuid>,
+                    "provider": "<id>", "change": <change> }
+  change: { "do": "add_sign_in" }
+        | { "do": "add_key", "key": "..." }
+        | { "do": "first",  "kind": "sign_in" | "key", "number": 2 }
+        | { "do": "remove", "kind": "sign_in" | "key", "number": 2 }
+server -> client  note, or error (correlated to the request)
+server -> client  auth_providers { rows }  (uncorrelated, to the same connection)
+```
+
+- `accounts` is additive: the provider's sign-ins and keys, in the order they
+  are used in, `number` from 1 for each kind. `label` is masked and `state` is
+  for people (`in use`, `ready`, `used up until 14:05`). `expired` means that
+  only a new sign-in or key helps.
+- UI effect (every client): with two or more of a kind, a row for each under the
+  provider's, from which it can be put first or removed. With fewer, nothing new
+  but the way to add one.
+- A client sends `auth_account` only for a row that came with `accounts`. An
+  older server does not list them and does not know the message.
+- `add_sign_in` streams `oauth_progress` like `auth_start`. Only `openai-compat`
+  (ChatGPT) can have several sign-ins; any other provider gets an `error`.
+- While a run goes on, a change of account is a `note` event of the session
+  (`ChatGPT: sign-in 1 is used up until 14:05, going on with sign-in 2`). It names
+  accounts by number only, since guests of a share link read it too.
+- Local connections only, like `auth_set_key`: a relayed tunnel refuses it for
+  every role. No answer holds a key, a token or a whole address.
+
 ## 7d. First-run setup (no usable provider)
 
 `teumi serve` starts even when no provider can be built (no key, no
