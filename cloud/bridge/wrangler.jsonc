@@ -12,6 +12,7 @@
   //   npx wrangler secret put VAPID_PUBLIC_KEY  (web push; unset = 503)
   //   npx wrangler secret put VAPID_PRIVATE_KEY (web push; README "Web push")
   //   npx wrangler secret put VAPID_SUBJECT    (mailto: or https: contact)
+  //   npx wrangler secret put APNS_KEY         (the phone app's alerts, with APNS_KEY_ID and APNS_TEAM_ID; README "Alerts on an iPhone")
   //   npx wrangler secret put VAULT_KEY        (provider keys; unset = 503; README "Provider keys")
   //   npx wrangler secret put CONTAINER_URL    (cloud runs: the container worker, https; README "Cloud run secrets")
   //   npx wrangler secret put WAKE_TOKEN       (cloud runs: bearer for the container worker's /wake; same value there)

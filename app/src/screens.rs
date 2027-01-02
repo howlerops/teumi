@@ -11,8 +11,8 @@ use teumi_mobile_core::view::{
     AGENT_OPEN_LABEL, APPROVER_LABEL, AUTH_KEY_HINT, AUTH_KEY_PLACEHOLDER, AUTH_KEY_SAVE_HINT,
     AUTH_NO_PROVIDERS_LABEL, AUTH_TITLE_LABEL, CONFIRM_NO_LABEL, CONFIRM_YES_LABEL, COPIED_LABEL,
     COPY_LABEL, DELETE_LABEL, HELP_TITLE, MODELS_EMPTY_LABEL, NO_INVITES_LABEL, REFRESH_LABEL,
-    REVOKE_LABEL, SECRET_VALUE_HINT, SECRET_VALUE_PLACEHOLDER, SHARE_LABEL, SIGN_IN_LABEL,
-    SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
+    REVOKE_LABEL, SECRET_VALUE_HINT, SECRET_VALUE_PLACEHOLDER, SHARE_LABEL,
+    SIGN_IN_ADDRESS_PLACEHOLDER, SIGN_IN_LABEL, SIGN_IN_PLACEHOLDER, SIGN_OUT_LABEL, VIEWER_LABEL,
 };
 use teumi_mobile_core::{
     FILTER_LABEL, NEW_SESSION_LABEL, SESSIONS_EMPTY_LABEL, SESSIONS_LABEL, SESSIONS_NO_MATCH_LABEL,
@@ -21,7 +21,9 @@ use teumi_mobile_core::{
 use teumi_view::agents::AGENTS_TITLE;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::chat::{self, style_token, token_ink, Model, SecretKey, Style, UiAction, WEB_CONTROLS};
+use crate::chat::{
+    self, style_token, token_ink, Model, SecretKey, Style, UiAction, PHONE, WEB_CONTROLS,
+};
 use crate::ui::{self, tok, Bar, Tone};
 use crate::ui_chat;
 use crate::ui_screens;
@@ -61,7 +63,8 @@ pub(crate) const SETTING_SLOTS: usize = 64;
 pub(crate) const SETTING_ROWS: usize = 16;
 pub(crate) const AUTH_SLOTS: usize = 12;
 pub(crate) const MODEL_SLOTS: usize = 16;
-pub(crate) const PORTAL_SLOTS: usize = 24;
+/// A phone has no keys to move the window with: it scrolls the rows it has.
+pub(crate) const PORTAL_SLOTS: usize = if PHONE { 100 } else { 24 };
 pub(crate) const INVITE_SLOTS: usize = 8;
 pub(crate) const TASK_SLOTS: usize = 12;
 /// The output's lines and the "earlier output" line above them.
@@ -129,10 +132,8 @@ fn chat_frame(
     // help); the other screens show one status caption above their own
     // scaffold. The terminal keeps its header and openers.
     let details = signal(false);
-    let frame = view()
-        .flex_col()
-        .size_full()
-        .when(WEB_CONTROLS, |v| v.pt_safe_area().pl_safe_area().pr_safe_area().pb_safe_area());
+    let (around, page) = ui::page();
+    let frame = if WEB_CONTROLS { page } else { view().flex_col().size_full() };
     let frame = if WEB_CONTROLS {
         frame
             .child(when(move || nav.with(|n| matches!(n.screen, Screen::Chat | Screen::Agent)), {
@@ -149,7 +150,7 @@ fn chat_frame(
     } else {
         frame
     };
-    frame
+    let frame = frame
         .child(when(move || nav.with(|n| matches!(n.screen, Screen::Chat | Screen::Agent)), {
             let actions = actions.clone();
             move || chat::screen(model, draft, nav, window_h, details, actions.clone())
@@ -291,7 +292,12 @@ fn chat_frame(
                 )
             }
         }))
-        .child(status_dock(model, nav, actions))
+        .child(status_dock(model, nav, actions));
+    if PHONE {
+        around.child(frame).into_element()
+    } else {
+        frame.into_element()
+    }
 }
 
 /// The terminal's status surface, under the open screen (on the chat, right
@@ -1708,9 +1714,8 @@ pub(crate) fn agent_panel(nav: Signal<NavView>, actions: UnboundedSender<UiActio
 
 /// The portal root: the sign-in screen or the session list.
 fn portal_frame(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
-    view()
-        .flex_col()
-        .size_full()
+    let (around, page) = ui::page();
+    let frame = page
         .child(when(move || nav.with(|n| n.screen == Screen::SignIn), {
             let actions = actions.clone();
             move || ui::screen(Bar::blank().form(), sign_in_body(nav, actions.clone()))
@@ -1744,7 +1749,12 @@ fn portal_frame(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> imp
                     },
                 )
             }
-        }))
+        }));
+    if PHONE {
+        around.child(frame).into_element()
+    } else {
+        frame.into_element()
+    }
 }
 
 /// The owner sign-in (web): the wordmark, a card with the title, the one
@@ -1753,11 +1763,30 @@ fn portal_frame(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> imp
 /// never shows or keeps the token: the field is cleared on every submit.
 fn sign_in_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
     let token = signal(String::new());
+    // A phone is no page of the portal: it asks where that is.
+    let address = signal(nav.with_untracked(|n| n.signin_address.clone()));
+    let sent = move |token: String| match PHONE {
+        true => UiAction::SignInAt(SecretKey { provider: address.get_untracked(), key: token }),
+        false => UiAction::SignIn(token),
+    };
     let submit = actions.clone();
     let press = actions.clone();
+    let place = when(
+        || PHONE,
+        move || {
+            let field = input()
+                .keyboard_type(KeyboardType::Url)
+                .auto_capitalize(AutoCapitalize::None)
+                .auto_correct(false)
+                .placeholder(SIGN_IN_ADDRESS_PLACEHOLDER)
+                .value(move || address.get())
+                .on_change(move |s: &str| address.set(s.to_string()));
+            ui::text_field("", "", field)
+        },
+    );
     let field = input()
         .masked(true)
-        .auto_focus(true)
+        .auto_focus(!PHONE)
         .submit_behavior(SubmitBehavior::Submit)
         .placeholder(SIGN_IN_PLACEHOLDER)
         .value(move || token.get())
@@ -1766,14 +1795,14 @@ fn sign_in_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> imp
             let value = s.trim().to_string();
             token.set(String::new());
             if !value.is_empty() {
-                let _ = submit.send(UiAction::SignIn(value));
+                let _ = submit.send(sent(value));
             }
         });
     let button = ui::button(SIGN_IN_LABEL, ui::Variant::Default, ui::Size::Lg, move || {
         let value = token.get().trim().to_string();
         token.set(String::new());
         if !value.is_empty() {
-            let _ = press.send(UiAction::SignIn(value));
+            let _ = press.send(sent(value));
         }
     })
     .w_full();
@@ -1787,6 +1816,7 @@ fn sign_in_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> imp
                 .text_color(tok("foreground")),
         )
         .child(text(SIGN_IN_HINT).text_size(px(15.0)).text_color(tok("muted-foreground")))
+        .child(place)
         .child(ui::text_field("", "", field))
         .child(button)
         .child(when(
@@ -1829,9 +1859,18 @@ fn portal_body(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl
         .flex_col()
         .gap(px(16.0))
         .w_full()
-        .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
+        .child(ui_screens::filter_field(nav, actions.clone()))
         .child(when(
-            move || nav.with(|n| n.portal_total == 0),
+            move || nav.with(|n| n.portal_note.is_some()),
+            move || {
+                ui::alert(Tone::Muted, move || {
+                    nav.with(|n| n.portal_note.clone().unwrap_or_default())
+                })
+                .w_full()
+            },
+        ))
+        .child(when(
+            move || nav.with(|n| n.portal_total == 0 && n.portal_note.is_none()),
             move || ui::empty_state(SESSIONS_EMPTY_LABEL, "", None),
         ))
         .child(when(

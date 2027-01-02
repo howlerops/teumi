@@ -26,7 +26,8 @@ use teumi_mobile_core::view::{connection_address_label, no_session_to_continue, 
 
 use teumi_mobile_core::{
     connection_label, mode_pick, mode_step, retrying_label, sandbox_next, ClientError, ConfigPatch,
-    ConnectOptions, ConnectionState, Phase, RemoteClient, ViewModelSnapshot, PLAN_DECISION_LABELS,
+    ConnectOptions, ConnectionState, Phase, PortalSession, RemoteClient, ViewModelSnapshot,
+    PLAN_DECISION_LABELS,
 };
 use teumi_protocol::{ApprovalModeWire, SessionMetaWire};
 use tokio::sync::mpsc::{
@@ -112,6 +113,8 @@ pub struct LiveOptions {
     /// when a session would start in yolo and the file does not exist yet.
     /// `None` (the web page, tests) never shows it.
     pub yolo_note: Option<std::path::PathBuf>,
+    /// The owner's sign-in at the portal that serves `url` (the phone app).
+    pub portal: Option<PortalSession>,
 }
 
 impl LiveOptions {
@@ -473,6 +476,7 @@ impl Driver {
         loop {
             match self.actions.try_recv() {
                 Ok(UiAction::RetryConnection) => self.retry_now(),
+                Ok(UiAction::Wake) => self.wake(),
                 Ok(action) if self.must_wait(&action) => self.held.push(action),
                 Ok(action) => {
                     if let UiAction::Export(target) = &action {
@@ -831,6 +835,18 @@ impl Driver {
         }
     }
 
+    /// Connects again at once, whatever the last link looks like.
+    fn wake(&mut self) {
+        if self.ticketed() {
+            return;
+        }
+        self.attempts = 0;
+        self.retry_at = None;
+        self.connecting_since = None;
+        self.linked = false;
+        self.reconnect();
+    }
+
     /// One reconnect try: re-attach to the known session, or connect afresh
     /// when no session was ever seen (the post-connect setup runs again).
     fn reconnect(&mut self) {
@@ -1008,17 +1024,17 @@ fn apply(client: &RemoteClient, action: UiAction) {
             Ok(())
         }
         UiAction::Browse(url) => {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(terminal)]
             if let Err(note) = crate::outbox::open(&url) {
                 client.note_local(note);
             }
-            #[cfg(target_arch = "wasm32")]
-            let _ = url;
+            #[cfg(not(terminal))]
+            crate::device::browse(url);
             Ok(())
         }
         // The host's own (`Host::try_action`).
         UiAction::SidePanel(_) => Ok(()),
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(terminal)]
         UiAction::Work(_) => Ok(()),
         UiAction::Voice(what) => {
             let note = run_voice(what);
@@ -1227,6 +1243,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
             }
             Ok(())
         }
+        UiAction::Told(text) => {
+            client.note_local(text);
+            Ok(())
+        }
         UiAction::Notice(text) => {
             client.note_local_error(text);
             Ok(())
@@ -1242,7 +1262,10 @@ fn apply(client: &RemoteClient, action: UiAction) {
         | UiAction::Tools(_)
         | UiAction::Answers(_)
         | UiAction::SignIn(_)
+        | UiAction::SignInAt(_)
         | UiAction::SignOut
+        | UiAction::Home
+        | UiAction::Wake
         | UiAction::RefreshPortal
         | UiAction::OpenUrl(_)
         | UiAction::ListInvites
@@ -1281,60 +1304,60 @@ fn copy_answer(client: &RemoteClient, code: bool) {
         return;
     };
     let done = copied_text(code, text.len());
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     match crate::outbox::copy(&text) {
         Ok(()) => client.note_local(done),
         Err(reason) => client.note_local_error(reason),
     }
-    #[cfg(target_arch = "wasm32")]
-    crate::web::copy_with_note(text, client.clone(), done);
+    #[cfg(not(terminal))]
+    crate::device::copy_with_note(text, client.clone(), done);
 }
 
 /// Saves an arrived export: a file in this folder on the terminal, a download
 /// on the web. Returns the note line.
 fn save_export(target: Option<&str>, name: &str, markdown: &str) -> Result<String, String> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     let saved = std::env::current_dir()
         .map_err(|e| e.to_string())
         .and_then(|dir| crate::outbox::save(&dir, target, name, markdown))
         .map(|path| path.display().to_string());
-    #[cfg(target_arch = "wasm32")]
-    let saved = crate::web::download(target.unwrap_or(name), markdown);
+    #[cfg(not(terminal))]
+    let saved = crate::device::download(target.unwrap_or(name), markdown);
     saved.map(|path| format!("exported: {path}"))
 }
 
 /// The UI loop decides whether the user is away. The web has push for that.
 fn push_alert(text: String) {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     crate::outbox::push_alert(text);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(terminal))]
     drop(text);
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 fn run_voice(what: crate::chat::Voice) -> String {
     crate::voice::run(what)
 }
 
 /// A browser and a phone's keyboard have dictation of their own.
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 fn run_voice(_what: crate::chat::Voice) -> String {
     String::new()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 fn set_statusline(command: &str) -> String {
     crate::statusline::configure(crate::theme::FileStore::default_path().as_deref(), command)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 fn set_statusline(_command: &str) -> String {
     String::new()
 }
 
 /// `/alerts [on|off]` on the terminal: saves the choice; returns the note.
 fn set_alerts(on: Option<bool>) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     return set_switch(crate::outbox::ALERTS_KEY, on).map_or_else(
         |reason| reason,
         |on| match on {
@@ -1344,7 +1367,7 @@ fn set_alerts(on: Option<bool>) -> String {
             false => "alerts are off".into(),
         },
     );
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(terminal))]
     {
         let _ = on;
         String::new()
@@ -1353,7 +1376,7 @@ fn set_alerts(on: Option<bool>) -> String {
 
 /// `/autoretry [on|off]` on the terminal: saves the choice; returns the note.
 fn set_autoretry(on: Option<bool>) -> String {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     return set_switch(AUTORETRY_KEY, on).map_or_else(
         |reason| reason,
         |on| match on {
@@ -1361,7 +1384,7 @@ fn set_autoretry(on: Option<bool>) -> String {
             false => "autoretry is off: after a crash the turn waits for /retry".into(),
         },
     );
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(terminal))]
     {
         let _ = on;
         String::new()
@@ -1370,7 +1393,7 @@ fn set_autoretry(on: Option<bool>) -> String {
 
 /// Saves one of the terminal's own settings that are on by default (`None`:
 /// only reads it). Returns what it is, or why it was not saved.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 fn set_switch(key: &str, on: Option<bool>) -> Result<bool, String> {
     let path = crate::theme::FileStore::default_path();
     if let (Some(on), Some(path)) = (on, &path) {
@@ -1382,14 +1405,14 @@ fn set_switch(key: &str, on: Option<bool>) -> Result<bool, String> {
 
 /// Whether a turn goes on by itself after a crash of the app's own server.
 fn goes_on() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     return crate::prefs::is_on(crate::theme::FileStore::default_path().as_deref(), AUTORETRY_KEY);
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(terminal))]
     false
 }
 
 /// The setting of `/autoretry` in `app.toml`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 const AUTORETRY_KEY: &str = "autoretry";
 
 /// What the window says when its server was started again.
@@ -1400,9 +1423,14 @@ const BACK_TURN_WAITS: &str =
 const BACK_TOO_OFTEN: &str = "Teumi's server crashed again in the same turn, so it waits for you: \
                               /retry goes on, or send something else";
 
-/// The core's connect options for these live options (the LAN opt-in).
+/// The core's connect options for these live options (the LAN opt-in and the
+/// owner's sign-in at a portal).
 fn connect_options(options: &LiveOptions) -> ConnectOptions {
-    ConnectOptions { allow_insecure: options.insecure_lan, ..ConnectOptions::default() }
+    ConnectOptions {
+        allow_insecure: options.insecure_lan,
+        portal: options.portal.clone(),
+        ..ConnectOptions::default()
+    }
 }
 
 /// A plan sent back without a word about what should change.
@@ -1636,10 +1664,10 @@ mod stall_tests {
 
 // The attachment notes are the core's words (shared with every target).
 use teumi_mobile_core::view::ATTACH_REMOVED_NOTE;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 use teumi_mobile_core::view::CLIPBOARD_EMPTY_NOTE;
 /// The web host has no clipboard read: Ctrl+V there says so.
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 use teumi_mobile_core::view::CLIPBOARD_TEXT_NOTE;
 
 /// Says that an image goes along, unless it can be seen there.
@@ -1654,7 +1682,7 @@ fn staged_note(item: &crate::chat::Staged) -> String {
 /// note the status line shows, or why the image was refused. Runs the OS
 /// clipboard tools (bounded at 2 s each) on the driver's thread.
 fn paste_clipboard() -> Result<String, String> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     {
         use crate::clipboard::{harvest, Harvest};
         match harvest() {
@@ -1675,7 +1703,7 @@ fn paste_clipboard() -> Result<String, String> {
             Harvest::Empty => Ok(CLIPBOARD_EMPTY_NOTE.to_string()),
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(terminal))]
     {
         Ok(CLIPBOARD_TEXT_NOTE.to_string())
     }

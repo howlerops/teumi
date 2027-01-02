@@ -4,10 +4,10 @@
 //! UI loop only ([`take_terminal`]), so they never land inside a frame. The
 //! web's versions of copy and save live in `web.rs`.
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub use native::*;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 mod native {
     use std::io::Write;
     use std::path::{Path, PathBuf};

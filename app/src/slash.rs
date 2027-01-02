@@ -968,6 +968,7 @@ mod tests {
         assert!(is_unknown(&run_with("/nope", &[])));
     }
 
+    #[cfg(terminal)]
     #[test]
     fn everyday_commands_map_to_their_actions() {
         assert_eq!(run("/compact the retry bug"), UiAction::Compact("the retry bug".into()));
@@ -1061,6 +1062,7 @@ mod tests {
         assert_eq!(run("/agent reviewer"), UiAction::SetPersona("reviewer".to_string()));
     }
 
+    #[cfg(terminal)]
     #[test]
     fn local_commands_map_to_their_actions() {
         assert_eq!(run("/compact"), UiAction::Compact(String::new()));

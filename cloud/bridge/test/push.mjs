@@ -3,6 +3,8 @@
 //   A: OWNER_TOKEN, HOST_TOKEN, VAPID keys, PUSH_TEST_ORIGIN pointing at a
 //      fake push service on 127.0.0.1, MODRON_TEST_HOOKS=1.
 //   B: OWNER_TOKEN and HOST_TOKEN only (no VAPID: the push routes answer 503).
+//   C: as B, with Apple's push key (the phone app's alerts; the fake push
+//      service stands in for Apple's).
 // A fake agent socket sends Notify frames; the fake push service records
 // every POST and answers 201, or 410 for /gone/ paths. Payloads are decrypted
 // with node:crypto (not the code under test). Run from cloud/bridge:
@@ -132,8 +134,10 @@ const fake = createServer((req, res) => {
   req.on("data", (c) => chunks.push(c));
   req.on("end", () => {
     pushLog.push({ path: req.url, headers: req.headers, body: Buffer.concat(chunks) });
-    res.writeHead(req.url.startsWith("/gone/") ? 410 : 201);
-    res.end();
+    const phone = req.url.startsWith("/3/device/");
+    const gone = req.url.startsWith("/gone/") || req.url.endsWith("dead");
+    res.writeHead(gone ? 410 : phone ? 200 : 201);
+    res.end(gone && phone ? '{"reason":"Unregistered"}' : undefined);
   });
 });
 await new Promise((r) => fake.listen(0, "127.0.0.1", r));
@@ -151,7 +155,7 @@ const bearer = { authorization: "Bearer " + HOST };
 const ip = "198.51.100.71";
 const json = (body, headers = {}) => ({ method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
 const sockets = [];
-let A, B;
+let A, B, C;
 try {
   A = await startDev("push", {
     OWNER_TOKEN: OWNER, HOST_TOKEN: HOST, MODRON_TEST_HOOKS: "1",
@@ -175,6 +179,9 @@ try {
   const key = await fetch(a + "/api/push/key", { headers: mine });
   const keyBody = key.status === 200 ? await key.json() : {};
   check("key route answers the VAPID public key to the owner", key.status === 200 && keyBody.key === vapid.pub, String(key.status));
+  check("and that it has no key for iPhones", keyBody.apns === false, JSON.stringify(keyBody));
+  const early = await fetch(a + "/api/push/subscribe", json({ endpoint: "apns://production/" + "ab".repeat(32) }, mine));
+  check("without Apple's key a phone is refused (503)", early.status === 503, String(early.status));
 
   const owner = { ua: await uaKeys() };
   const subBody = (endpoint, ua, extra = {}) => ({
@@ -269,6 +276,53 @@ try {
   check("without VAPID secrets the key route answers 503", bKey.status === 503, String(bKey.status));
   const bSub = await fetch(B.base + "/api/push/subscribe", json(subBody(fakeOrigin + "/push/b", owner.ua), bcookie));
   check("without VAPID secrets subscribe answers 503", bSub.status === 503, String(bSub.status));
+
+  // ---- instance C: Apple's push key ----
+  const apple = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const der = Buffer.from(await subtle.exportKey("pkcs8", apple.privateKey)).toString("base64");
+  C = await startDev("push-apple", {
+    OWNER_TOKEN: OWNER, HOST_TOKEN: HOST, MODRON_TEST_HOOKS: "1", PUSH_TEST_ORIGIN: fakeOrigin,
+    // (One line: a --var takes no more. The .p8 file's own lines are in apns-unit.mjs.)
+    APNS_KEY: der, APNS_KEY_ID: "ABC123DEFG", APNS_TEAM_ID: "TEAM123456",
+  });
+  const c = C.base;
+  const cs = await fetch(c + "/auth", json({ token: OWNER }, { "cf-connecting-ip": "198.51.100.73" }));
+  const ccookie = { cookie: (cs.headers.get("set-cookie") || "").split(";")[0] };
+  const cKey = await (await fetch(c + "/api/push/key", { headers: ccookie })).json();
+  check("with Apple's key alone the key route says so", cKey.apns === true && cKey.key === null, JSON.stringify(cKey));
+  const phone = (end) => "apns://production/" + "ab".repeat(30) + end;
+  const noOne = await fetch(c + "/api/push/subscribe", json({ endpoint: phone("0001") }));
+  check("a phone without the sign-in is 401", noOne.status === 401, String(noOne.status));
+  const notOne = await fetch(c + "/api/push/subscribe", json({ endpoint: "apns://elsewhere/" + "ab".repeat(32) }, ccookie));
+  check("an address that is no phone's is refused", notOne.status === 503 || notOne.status === 400, String(notOne.status));
+  for (const end of ["0001", "dead"]) {
+    const on = await fetch(c + "/api/push/subscribe", json({ endpoint: phone(end) }, ccookie));
+    check(`the owner's phone subscribes (204) ${end}`, on.status === 204, String(on.status));
+  }
+  const cagent = new WebSocket(`ws://127.0.0.1:${C.port}/agent/${agentKey}`, { headers: bearer });
+  sockets.push(cagent);
+  await waitUntil(() => cagent.readyState === 1, 10000);
+  const phones = () => pushLog.filter((x) => x.path.startsWith("/3/device/"));
+  const say = (kind, text) => cagent.send(JSON.stringify({ type: "notify", session: sid, seq: 1, kind, text }));
+  say("failed", "failed: secret-in-an-error");
+  await waitUntil(() => phones().length >= 2, 10000);
+  check("a Notify reaches both phones", phones().length === 2, "posts " + phones().length);
+  const first = phones().find((x) => x.path.endsWith("0001"));
+  if (first) {
+    const text = first.body.toString();
+    const payload = JSON.parse(text);
+    check("with the chat and the kind, and none of its words",
+      payload.session === sid && payload.kind === "failed" && !text.includes("secret") && payload.aps.alert.title === "Teumi", text);
+    const [h, p, s] = (first.headers.authorization || "").replace(/^bearer /, "").split(".");
+    const signed = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, apple.publicKey, Buffer.from(s, "base64url"), Buffer.from(h + "." + p));
+    check("signed in with the key", signed && first.headers["apns-topic"] === "dev.howlerops.teumi");
+  } else check("with the chat and the kind, and none of its words", false, "no post");
+  await sleep(1000);
+  say("approval", "approval needed: bash");
+  await waitUntil(() => phones().length >= 3, 10000);
+  await sleep(700);
+  check("a phone without the app is asked once", phones().length === 3 && phones()[2].path.endsWith("0001"), "posts " + phones().length);
+  check("the sign-in is the same one", first && phones()[2].headers.authorization === first.headers.authorization);
 } catch (e) {
   console.log("FAIL harness -- " + (e && e.stack ? e.stack : e));
   failures.push("harness");
@@ -276,6 +330,7 @@ try {
   for (const s of sockets) { try { s.close(); } catch { /* gone */ } }
   if (A) A.stop();
   if (B) B.stop();
+  if (C) C.stop();
   fake.close();
   await sleep(500);
   rmSync(stateRoot, { recursive: true, force: true });

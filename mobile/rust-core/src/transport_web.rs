@@ -76,6 +76,8 @@ fn js_string(v: &JsValue) -> String {
 pub(crate) async fn handshake(
     url: &str,
     token: Option<&str>,
+    // The browser sends the page's own cookie and origin.
+    _portal: Option<&crate::client::PortalSession>,
 ) -> Result<(Conn, WelcomeInfo), ClientError> {
     let ws = web_sys::WebSocket::new(url).map_err(|e| ClientError::Connect(js_string(&e)))?;
     ws.set_binary_type(web_sys::BinaryType::Arraybuffer);

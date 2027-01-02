@@ -5,11 +5,14 @@
 //! surfaces them as messages; the server expects pongs) so the shared run
 //! loop only ever sees text and close events.
 
-use crate::client::{handshake_timeout, hello_frame, In};
+use crate::client::{handshake_timeout, hello_frame, In, PortalSession};
 use crate::error::ClientError;
 use futures_util::{SinkExt, StreamExt};
 use teumi_protocol::client::WelcomeInfo;
 use teumi_protocol::{Frame, Payload, PROTOCOL_VERSION};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request;
+use tokio_tungstenite::tungstenite::http::header::{HeaderValue, COOKIE, ORIGIN};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
@@ -102,10 +105,11 @@ impl Conn {
 pub(crate) async fn handshake(
     url: &str,
     token: Option<&str>,
+    portal: Option<&PortalSession>,
 ) -> Result<(Conn, WelcomeInfo), ClientError> {
     match crate::client::unix_socket_path(url)? {
         Some(path) => unix_handshake(&path, token).await,
-        None => ws_handshake(url, token).await,
+        None => ws_handshake(url, token, portal).await,
     }
 }
 
@@ -183,13 +187,36 @@ async fn unix_handshake(
     ))
 }
 
-async fn ws_handshake(url: &str, token: Option<&str>) -> Result<(Conn, WelcomeInfo), ClientError> {
+/// The upgrade request: for a portal's own socket, with the owner's sign-in
+/// and the `Origin` the portal asks of whoever presents it.
+fn upgrade(url: &str, portal: Option<&PortalSession>) -> Result<Request, ClientError> {
+    let refused = |e: String| ClientError::Connect(e);
+    let mut request = url
+        .into_client_request()
+        .map_err(|e| refused(e.to_string()))?;
+    if let Some(portal) = portal.filter(|portal| portal.covers(url)) {
+        let value = |text: &str| {
+            HeaderValue::from_str(text).map_err(|_| refused("the sign-in is not valid".into()))
+        };
+        let mut cookie = value(&portal.cookie)?;
+        cookie.set_sensitive(true);
+        request.headers_mut().insert(COOKIE, cookie);
+        request.headers_mut().insert(ORIGIN, value(&portal.origin)?);
+    }
+    Ok(request)
+}
+
+async fn ws_handshake(
+    url: &str,
+    token: Option<&str>,
+    portal: Option<&PortalSession>,
+) -> Result<(Conn, WelcomeInfo), ClientError> {
     // Limits are set explicitly (the tungstenite defaults are 64 MiB per
     // message); `connect` itself is bounded by the caller's connect deadline.
     let mut config = WebSocketConfig::default();
     config.max_message_size = Some(MAX_MESSAGE_BYTES);
     config.max_frame_size = Some(MAX_FRAME_BYTES);
-    let (ws, _) = connect_async_with_config(url, Some(config), false)
+    let (ws, _) = connect_async_with_config(upgrade(url, portal)?, Some(config), false)
         .await
         .map_err(|e| ClientError::Connect(e.to_string()))?;
     let (mut sink, mut stream) = ws.split();
@@ -211,4 +238,54 @@ async fn ws_handshake(url: &str, token: Option<&str>) -> Result<(Conn, WelcomeIn
     };
     let info = welcome_info(frame)?;
     Ok((Conn::Ws { sink, stream }, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn portal() -> PortalSession {
+        PortalSession {
+            origin: "https://bridge.example".into(),
+            cookie: "modron_owner=c0ffee".into(),
+        }
+    }
+
+    #[test]
+    fn the_sign_in_goes_to_the_portal_it_is_from_and_nowhere_else() {
+        let header = |url: &str| {
+            let request = upgrade(url, Some(&portal())).unwrap();
+            let text = |name| {
+                let value = request.headers().get(name)?;
+                Some(value.to_str().unwrap().to_string())
+            };
+            (text(COOKIE), text(ORIGIN))
+        };
+        assert_eq!(
+            header("wss://bridge.example/ws/key"),
+            (
+                Some("modron_owner=c0ffee".into()),
+                Some("https://bridge.example".into())
+            )
+        );
+        for elsewhere in [
+            "wss://evil.example/ws/key",
+            "wss://bridge.example.evil.example/ws/key",
+            "wss://bridge.example:8443/ws/key",
+            "ws://bridge.example/ws/key",
+            "wss://evil.example/?https://bridge.example",
+        ] {
+            assert_eq!(header(elsewhere), (None, None), "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn the_sign_in_is_not_printed() {
+        assert!(!format!("{:?}", portal()).contains("c0ffee"));
+        let options = crate::client::ConnectOptions {
+            portal: Some(portal()),
+            ..Default::default()
+        };
+        assert!(!format!("{options:?}").contains("c0ffee"));
+    }
 }

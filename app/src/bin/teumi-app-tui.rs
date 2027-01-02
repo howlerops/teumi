@@ -12,17 +12,18 @@
 //! retried. Bracketed paste is on, so a pasted block arrives as one input.
 //! The mouse is on: the wheel scrolls and a drag copies (`teumi_app::mouse`).
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 fn main() {
-    // The web build is the `teumi_app` library, mounted by the page.
+    // The web and the phone build are the `teumi_app` library: a page and the
+    // app that `nsh package` makes mount it.
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 fn main() -> std::process::ExitCode {
     terminal::main()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 mod terminal {
     use std::{
         io,
@@ -686,6 +687,7 @@ mod terminal {
         session::spawn(LiveOptions {
             url,
             token,
+            portal: None,
             session: args.session,
             resume: startup::resume_of(args),
             cwd: folder(args),

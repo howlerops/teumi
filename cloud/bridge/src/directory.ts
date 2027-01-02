@@ -18,6 +18,7 @@
 // sessionView).
 
 import { DurableObject } from "cloudflare:workers";
+import { APPLE_SIGN_IN_MS, appleSignIn } from "./apns";
 import { launchRun, nextAt, runsConfig, unsealGithubToken, type RunsEnv } from "./runs";
 import {
   AUTH_MAX_ATTEMPTS,
@@ -122,10 +123,13 @@ export type CredentialRow = {
   updated_at: number;
 };
 
-export class Directory extends DurableObject<RunsEnv> {
+// The secrets of the phone app's alerts (src/apns.ts).
+type AppleEnv = { APNS_KEY?: string; APNS_KEY_ID?: string; APNS_TEAM_ID?: string };
+
+export class Directory extends DurableObject<RunsEnv & AppleEnv> {
   private readonly sql: SqlStorage;
 
-  constructor(state: DurableObjectState, env: RunsEnv) {
+  constructor(state: DurableObjectState, env: RunsEnv & AppleEnv) {
     super(state, env);
     this.sql = state.storage.sql;
     void state.blockConcurrencyWhile(async () => {
@@ -401,6 +405,19 @@ export class Directory extends DurableObject<RunsEnv> {
     return existed;
   }
 
+  // The sign-in at Apple's push service, null without the key. Every session's
+  // object uses this one: Apple refuses a team whose sign-in changes often.
+  async appleSignIn(now: number): Promise<string | null> {
+    const { APNS_KEY: key, APNS_KEY_ID: keyId, APNS_TEAM_ID: teamId } = this.env;
+    if (!key || !keyId || !teamId) return null;
+    const kept = await this.ctx.storage.get<{ by: string; at: number; signIn: string }>("apple:sign-in");
+    const by = `${teamId}:${keyId}`;
+    if (kept && kept.by === by && now >= kept.at && now - kept.at < APPLE_SIGN_IN_MS) return kept.signIn;
+    const signIn = await appleSignIn({ key, keyId, teamId }, now);
+    await this.ctx.storage.put("apple:sign-in", { by, at: now, signIn });
+    return signIn;
+  }
+
   // Everything a Notify for `sessionId` needs: the session row (title and
   // viewer key, when registered) and every subscription that covers it.
   async pushTargets(sessionId: string, now: number): Promise<{ session: SessionRow | null; subs: PushRow[] }> {
@@ -411,6 +428,7 @@ export class Directory extends DurableObject<RunsEnv> {
       .toArray();
     return { session, subs };
   }
+
   // --- provider-key vault (vault.ts) ---
 
   async putCredential(row: CredentialRow): Promise<void> {

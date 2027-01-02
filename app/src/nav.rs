@@ -133,6 +133,8 @@ pub enum NavStep {
     ClearFilter,
     /// A typed character appended to the sessions or models filter.
     Filter(char),
+    /// The filter's whole text, from a field (the phone).
+    SetFilter(String),
     /// Backspace in the filter.
     FilterBack,
     /// Up / Down, or j / k with an empty sessions filter. Negative moves up.
@@ -200,6 +202,8 @@ pub enum NavStep {
     OpenForm(FormKind),
     /// A typed character into the open form's active field.
     FormChar(char),
+    /// The whole text of one of its fields, from a field (the phone).
+    FormSet(usize, String),
     /// Backspace in the open form.
     FormBack,
     /// Tab: the next field (the last field stays).
@@ -1006,6 +1010,10 @@ pub struct NavView {
     pub portal_total: usize,
     /// The sign-in message from the last attempt.
     pub signin_error: Option<String>,
+    /// The portal signed in to last (the phone's sign-in asks where it is).
+    pub signin_address: String,
+    /// Why the portal's list is not fresh.
+    pub portal_note: Option<String>,
     /// The share section, when the owner is connected to a session.
     pub share: Option<ShareView>,
     /// The credentials rows (Auth screen).
@@ -1203,6 +1211,8 @@ pub struct Nav {
     root: Screen,
     portal: Vec<PortalLine>,
     signin_error: Option<String>,
+    signin_address: String,
+    portal_note: Option<String>,
     /// The owner is signed in and the page has a session (Settings share).
     share_enabled: bool,
     session: Option<Uuid>,
@@ -1461,6 +1471,17 @@ impl Nav {
 
     pub fn set_signin_error(&mut self, error: Option<String>) {
         self.signin_error = error;
+    }
+
+    pub fn set_signin_address(&mut self, address: String) {
+        self.signin_address = address;
+    }
+
+    /// Returns whether that is news.
+    pub fn set_portal_note(&mut self, note: Option<String>) -> bool {
+        let news = self.portal_note != note;
+        self.portal_note = note;
+        news
     }
 
     /// The owner's share section: on when `/api/me` answered 200.
@@ -2474,6 +2495,11 @@ impl Nav {
                 self.selected = 0;
                 return self.status_for_selected().into_iter().collect();
             }
+            NavStep::SetFilter(text) if self.filtering() => {
+                self.filter = text;
+                self.selected = 0;
+                return self.status_for_selected().into_iter().collect();
+            }
             NavStep::FilterBack if self.filtering() => {
                 self.filter.pop();
                 self.selected = 0;
@@ -2512,6 +2538,13 @@ impl Nav {
             NavStep::FormChar(c) => {
                 if let Some(form) = self.form.as_mut() {
                     form.values[form.active].push(c);
+                    self.form_error = None;
+                }
+            }
+            NavStep::FormSet(at, text) => {
+                if let Some(form) = self.form.as_mut().filter(|form| at < form.values.len()) {
+                    form.active = at;
+                    form.values[at] = text;
                     self.form_error = None;
                 }
             }
@@ -3068,6 +3101,8 @@ impl Nav {
             ),
             portal_total: self.portal.len(),
             signin_error: self.signin_error.clone(),
+            signin_address: self.signin_address.clone(),
+            portal_note: self.portal_note.clone(),
             share: self.share_active().then(|| ShareView {
                 invites: self.invites.clone(),
                 created: self.created.clone(),

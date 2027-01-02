@@ -6,9 +6,13 @@
 
 use serde_json::json;
 use teumi_mobile_core::view::{
-    push_line, PUSH_BLOCKED_LABEL, PUSH_HOME_SCREEN_HINT, PUSH_LABEL, PUSH_OFF_LABEL,
+    push_line, PUSH_BLOCKED_LABEL, PUSH_BLOCKED_PHONE_LABEL, PUSH_LABEL, PUSH_OFF_LABEL,
     PUSH_ON_LABEL, PUSH_UNAVAILABLE_LABEL,
 };
+
+/// How a refused permission is named, where it is given back.
+pub const BLOCKED_LABEL: &str =
+    if cfg!(phone) { PUSH_BLOCKED_PHONE_LABEL } else { PUSH_BLOCKED_LABEL };
 
 /// What `Notification.permission` says (`default` when the browser has none).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +59,10 @@ pub struct Facts {
     pub role: Role,
     /// `navigator.serviceWorker` and `PushManager` both exist.
     pub supported: bool,
-    /// iOS outside a Home Screen web app: push works only once added there.
-    pub ios_tab: bool,
+    /// Why there is no push, when the row should say so: a page in a browser tab
+    /// on iOS (it works only once added to the Home Screen), or a phone whose
+    /// portal has no push key.
+    pub unavailable: Option<&'static str>,
     pub permission: Permission,
     /// `pushManager.getSubscription()` found one for this page's scope.
     pub subscribed: bool,
@@ -72,8 +78,8 @@ pub enum RowState {
 }
 
 /// The row's state. Shown only when the key route answers 200 for a non-viewer
-/// and the browser supports push. Where it does not, an iOS tab shows the row
-/// as unavailable (with the Home Screen hint); any other browser hides it.
+/// and the device supports push. Where it does not, the row is there as
+/// unavailable when there is a reason to give, and hidden otherwise.
 /// Permission does not change the state: a blocked permission leaves the row
 /// off, and [`view`] names the reason.
 pub fn row_state(facts: &Facts) -> RowState {
@@ -86,7 +92,7 @@ pub fn row_state(facts: &Facts) -> RowState {
         } else {
             RowState::Off
         }
-    } else if facts.ios_tab {
+    } else if facts.unavailable.is_some() {
         RowState::Unavailable
     } else {
         RowState::Hidden
@@ -122,15 +128,15 @@ pub fn view(facts: &Facts, error: Option<&str>) -> Option<PushView> {
         RowState::On => PUSH_ON_LABEL,
         RowState::Unavailable => PUSH_UNAVAILABLE_LABEL,
     };
-    let blocked = (state == RowState::Off && facts.permission == Permission::Denied)
-        .then_some(PUSH_BLOCKED_LABEL);
+    let blocked =
+        (state == RowState::Off && facts.permission == Permission::Denied).then_some(BLOCKED_LABEL);
     Some(PushView {
         line: push_line(value),
         label: PUSH_LABEL,
         value,
         on: state == RowState::On,
         tappable: matches!(state, RowState::Off | RowState::On),
-        hint: (state == RowState::Unavailable).then(|| PUSH_HOME_SCREEN_HINT.to_string()),
+        hint: facts.unavailable.filter(|_| state == RowState::Unavailable).map(str::to_string),
         note: error.or(blocked).map(str::to_string),
     })
 }
@@ -217,6 +223,26 @@ pub fn subscribe_body(endpoint: &str, p256dh: &str, auth: &str, invite: Option<&
     body.to_string()
 }
 
+/// The POST body for an iPhone: its address at Apple's push service.
+pub fn apple_body(endpoint: &str) -> String {
+    json!({ "endpoint": endpoint }).to_string()
+}
+
+/// The address the portal keeps for an iPhone's push token (hexadecimal), or
+/// `None` when it is not one. An app that Apple handed out is known to the
+/// production service only.
+pub fn apple_endpoint(token: &str) -> Option<String> {
+    let fits = (64..=200).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit());
+    fits.then(|| format!("apns://production/{}", token.to_ascii_lowercase()))
+}
+
+/// Whether the portal sends to iPhones, by its answer to `GET /api/push/key`.
+/// One from before that says nothing of it.
+pub fn sends_to_apple(key_answer: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(key_answer)
+        .is_ok_and(|answer| answer["apns"] == json!(true))
+}
+
 /// The DELETE body of `/api/push/subscribe`: the endpoint, plus the invite
 /// for an approver.
 pub fn unsubscribe_body(endpoint: &str, invite: Option<&str>) -> String {
@@ -230,13 +256,14 @@ pub fn unsubscribe_body(endpoint: &str, invite: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teumi_mobile_core::view::PUSH_HOME_SCREEN_HINT;
 
     fn facts() -> Facts {
         Facts {
             key_status: Some(200),
             role: Role::Owner,
             supported: true,
-            ios_tab: false,
+            unavailable: None,
             permission: Permission::Default,
             subscribed: false,
         }
@@ -294,13 +321,13 @@ mod tests {
 
     #[test]
     fn an_ios_tab_without_push_shows_the_row_unavailable_with_the_hint() {
-        let tab = Facts { supported: false, ios_tab: true, ..facts() };
+        let tab = Facts { supported: false, unavailable: Some(PUSH_HOME_SCREEN_HINT), ..facts() };
         assert_eq!(row_state(&tab), RowState::Unavailable);
         let shown = view(&tab, None).expect("row");
         assert_eq!(shown.line, "notify this device: unavailable");
         assert!(!shown.tappable);
         assert_eq!(shown.hint.as_deref(), Some(PUSH_HOME_SCREEN_HINT));
-        assert!(view(&Facts { supported: false, ios_tab: false, ..facts() }, None).is_none());
+        assert!(view(&Facts { supported: false, unavailable: None, ..facts() }, None).is_none());
     }
 
     #[test]
@@ -309,7 +336,7 @@ mod tests {
         let shown = view(&blocked, None).expect("row");
         assert_eq!(shown.line, "notify this device: off");
         assert!(shown.tappable);
-        assert_eq!(shown.note.as_deref(), Some(PUSH_BLOCKED_LABEL));
+        assert_eq!(shown.note.as_deref(), Some(BLOCKED_LABEL));
         // A tap's own failure takes the note's place.
         assert_eq!(
             view(&blocked, Some("could not change notifications")).unwrap().note.as_deref(),

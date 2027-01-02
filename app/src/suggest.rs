@@ -37,7 +37,7 @@ pub fn for_draft(draft: &str) -> Items {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 fn file_items(draft: &str) -> Option<Items> {
     let (_, fragment) = at_token(draft)?;
     let names = crate::files::matches(&fragment);
@@ -45,7 +45,7 @@ fn file_items(draft: &str) -> Option<Items> {
     Some(Items { file: true, names, rows, columns: Vec::new() })
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 fn file_items(_draft: &str) -> Option<Items> {
     None
 }

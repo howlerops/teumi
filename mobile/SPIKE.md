@@ -1,5 +1,8 @@
 # mobile/SPIKE.md - the nsh spike (Phase 5, mobile track)
 
+(History. The phone app is a target of `app/` since January 2027, not
+`mobile/app`: app/README.md "Phone app".)
+
 Opened/closed 2026-11-09. Track 1 deliverable: `mobile/rust-core`
 (`teumi-mobile-core`), the shared remote-client core. Track 2 deliverable:
 this spike - `mobile/app`, a real nsh app wired to that core.

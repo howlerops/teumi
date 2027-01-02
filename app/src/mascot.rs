@@ -79,7 +79,7 @@ impl Sprite {
         self.rows().len().div_ceil(2)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     fn from_prop(name: &str) -> Self {
         if name == "badge" {
             Sprite::Badge
@@ -181,13 +181,13 @@ pub fn enabled() -> bool {
 
 /// The terminal's native view of one sprite row (`sprite` prop: `icon` or
 /// `badge`; `row` prop: the terminal row of the sprite to draw, from 0).
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub struct MascotView {
     sprite: Sprite,
     row: usize,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 impl MascotView {
     pub fn new() -> Self {
         Self { sprite: Sprite::Icon, row: 0 }
@@ -199,14 +199,14 @@ impl MascotView {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 impl Default for MascotView {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 fn ink(rgb: (u8, u8, u8), depth: Depth) -> ratatui::style::Color {
     match depth {
         Depth::TrueColor => ratatui::style::Color::Rgb(rgb.0, rgb.1, rgb.2),
@@ -214,7 +214,7 @@ fn ink(rgb: (u8, u8, u8), depth: Depth) -> ratatui::style::Color {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 impl nsh_platform_tui::NativeComponent for MascotView {
     fn render(&mut self, area: ratatui::layout::Rect, buffer: &mut ratatui::buffer::Buffer) {
         let depth = depth();

@@ -92,12 +92,16 @@ interface Env {
   // Test-only (set by test/portal.mjs, never in a deployment): accepts a
   // ttl_seconds field on POST /api/invites so expiry can be tested quickly.
   MODRON_TEST_HOOKS?: string;
-  // Web push (src/push.ts, README "Web push"). All three unset: /api/push/*
+  // Web push (src/push.ts, README "Web push") and the phone app's alerts
+  // (src/apns.ts, README "Alerts on an iPhone"). Neither set: /api/push/*
   // answers 503 and nothing else changes. PUSH_TEST_ORIGIN is honoured only
   // with MODRON_TEST_HOOKS (the e2e and test/push.mjs fake push service).
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
+  APNS_KEY?: string;
+  APNS_KEY_ID?: string;
+  APNS_TEAM_ID?: string;
   PUSH_TEST_ORIGIN?: string;
   // GitHub accounts and cloud runs (PLAN 10.10; README "GitHub accounts and
   // cloud runs"). CONTAINER_URL (https, the container worker) and WAKE_TOKEN
@@ -209,6 +213,7 @@ import {
   sendPush,
   validSubscriptionKeys,
 } from "./push";
+import { appleAddress, sendApple } from "./apns";
 import {
   KEY_RE,
   OWNER_COOKIE,
@@ -713,7 +718,7 @@ export class SessionBridge extends DurableObject {
     // the subscribed devices. It runs in the background; the relay never waits.
     // Not awaited, and not handed to waitUntil: with push off the call is
     // skipped outright, so the relay path is unchanged.
-    if (pushConfigured(this.env) && message.length <= MAX_FRAME && message.includes('"notify"')) {
+    if (alertsConfigured(this.env) && message.length <= MAX_FRAME && message.includes('"notify"')) {
       void this.pushNotify(message).catch((e: unknown) => {
         console.error("web push: notify not sent:", e instanceof Error ? e.name : "error");
       });
@@ -729,7 +734,7 @@ export class SessionBridge extends DurableObject {
   // removes that subscription. Endpoints and keys are never logged.
   async pushNotify(message: string): Promise<void> {
     const env = this.env;
-    if (!pushConfigured(env)) return;
+    if (!alertsConfigured(env)) return;
     const note = parseNotify(message);
     if (!note) return;
     const now = Date.now();
@@ -739,10 +744,25 @@ export class SessionBridge extends DurableObject {
     const targets = await directory(env).pushTargets(note.session, now);
     if (targets.subs.length === 0) return;
     await this.state.storage.put(gate, now);
-    const keys = await importVapid(env.VAPID_PUBLIC_KEY!, env.VAPID_PRIVATE_KEY!, env.VAPID_SUBJECT!);
+    const keys = pushConfigured(env)
+      ? await importVapid(env.VAPID_PUBLIC_KEY!, env.VAPID_PRIVATE_KEY!, env.VAPID_SUBJECT!)
+      : null;
     const testOrigin = testPushOrigin(env);
     for (const sub of targets.subs) {
-      if (!pushEndpointAllowed(sub.endpoint, testOrigin)) continue;
+      if (appleAddress(sub.endpoint)) {
+        // A phone gets the kind and the session, and never the Notify's text.
+        try {
+          const signIn = await directory(env).appleSignIn(now);
+          if (signIn === null) continue;
+          const sent = await sendApple(sub.endpoint, note, signIn, now, testOrigin);
+          if (sent.gone) await directory(env).deletePushSubscription(sub.id);
+          else if (sent.status !== 200) console.error("iphone alert: refused:", sent.status);
+        } catch (e) {
+          console.error("iphone alert: send failed:", e instanceof Error ? e.name : "error");
+        }
+        continue;
+      }
+      if (!keys || !pushEndpointAllowed(sub.endpoint, testOrigin)) continue;
       const url = targets.session
         ? sub.origin + sessionOpenUrl(sub.origin.replace(/^http/, "ws"), targets.session.viewer_key)
         : sub.origin + "/app/";
@@ -1120,6 +1140,14 @@ function pushConfigured(env: Env): boolean {
   return Boolean(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY && env.VAPID_SUBJECT);
 }
 
+function appleConfigured(env: Env): boolean {
+  return Boolean(env.APNS_KEY && env.APNS_KEY_ID && env.APNS_TEAM_ID);
+}
+
+function alertsConfigured(env: Env): boolean {
+  return pushConfigured(env) || appleConfigured(env);
+}
+
 // The test origin for fake push services, honoured only under MODRON_TEST_HOOKS.
 function testPushOrigin(env: Env): string | undefined {
   return env.MODRON_TEST_HOOKS ? env.PUSH_TEST_ORIGIN : undefined;
@@ -1141,20 +1169,22 @@ async function pushGrant(request: Request, env: Env, invite: string | null): Pro
   return { scope: row.session_id };
 }
 
-// GET /api/push/key[?invite=]: the VAPID public key the browser subscribes with.
+// GET /api/push/key[?invite=]: the VAPID public key the browser subscribes with
+// (null without one), and whether alerts for the phone app can be sent.
 async function handlePushKey(request: Request, env: Env): Promise<Response> {
-  if (!pushConfigured(env)) return plainResponse(503, "web push is not configured");
+  if (!alertsConfigured(env)) return plainResponse(503, "web push is not configured");
   if (request.method !== "GET") return plainResponse(405, "method not allowed");
   const grant = await pushGrant(request, env, new URL(request.url).searchParams.get("invite"));
   if (grant instanceof Response) return grant;
-  return jsonResponse(200, { key: env.VAPID_PUBLIC_KEY });
+  return jsonResponse(200, { key: pushConfigured(env) ? env.VAPID_PUBLIC_KEY : null, apns: appleConfigured(env) });
 }
 
 // POST /api/push/subscribe { endpoint, keys: { p256dh, auth }, invite? } and
 // DELETE /api/push/subscribe { endpoint, invite? }. Stored in the Directory
-// under a SHA-256 of the endpoint.
+// under a SHA-256 of the endpoint. The owner's phone app gives its address at
+// Apple's push service (src/apns.ts) and no keys.
 async function handlePushSubscribe(request: Request, env: Env): Promise<Response> {
-  if (!pushConfigured(env)) return plainResponse(503, "web push is not configured");
+  if (!alertsConfigured(env)) return plainResponse(503, "web push is not configured");
   if (request.method !== "POST" && request.method !== "DELETE") return plainResponse(405, "method not allowed");
   const parsed = await readJsonObject(request, ["endpoint", "keys", "invite"]);
   if (!parsed.ok) return parsed.response;
@@ -1168,6 +1198,23 @@ async function handlePushSubscribe(request: Request, env: Env): Promise<Response
     await directory(env).deletePushSubscription(id);
     return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
   }
+  if (appleAddress(body.endpoint)) {
+    if (!appleConfigured(env)) return plainResponse(503, "alerts for the phone app are not configured");
+    if (grant.scope !== null) return plainResponse(403, "only the owner's phone app may subscribe");
+    if (body.keys !== undefined) return plainResponse(400, "a phone has no keys");
+    await directory(env).upsertPushSubscription({
+      id,
+      endpoint: body.endpoint,
+      origin: new URL(request.url).origin,
+      p256dh: "",
+      auth: "",
+      role: "owner",
+      session_id: null,
+      created_at: requestNow(request, env),
+    });
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+  }
+  if (!pushConfigured(env)) return plainResponse(503, "web push is not configured");
   if (!pushEndpointAllowed(body.endpoint, testPushOrigin(env))) {
     return plainResponse(400, "endpoint is not a supported push service");
   }

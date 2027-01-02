@@ -813,6 +813,15 @@ pub const BACK_LABEL: &str = "back";
 pub const WRONG_TOKEN_LABEL: &str = "wrong token";
 pub const TOO_MANY_ATTEMPTS_LABEL: &str = "too many attempts";
 pub const SIGN_IN_FAILED_LABEL: &str = "sign-in failed";
+/// The phone's sign-in asks where the portal is, which a web page knows.
+pub const SIGN_IN_ADDRESS_PLACEHOLDER: &str = "the bridge, like bridge.example.com";
+pub const SIGN_IN_ADDRESS_WRONG: &str = "that is not an address of a bridge";
+/// No answer from the portal: at the sign-in, and over a list that is not fresh.
+pub const PORTAL_UNREACHED_LABEL: &str = "could not reach the bridge";
+/// Where an alert was to lead (the phone app).
+pub const CHAT_OFFLINE_NOTE: &str = "that chat is offline: its computer is not connected";
+pub const CHAT_GONE_NOTE: &str = "that chat is not on the bridge any more";
+pub const APPROVAL_GONE_NOTE: &str = "nothing waits for you here: it was answered already";
 pub const REFRESH_LABEL: &str = "refresh";
 pub const ONLINE_LABEL: &str = "online";
 pub const OFFLINE_LABEL: &str = "offline";
@@ -833,6 +842,9 @@ pub const PUSH_OFF_LABEL: &str = "off";
 pub const PUSH_UNAVAILABLE_LABEL: &str = "unavailable";
 pub const PUSH_HOME_SCREEN_HINT: &str = "on iPhone, add this page to the Home Screen first";
 pub const PUSH_BLOCKED_LABEL: &str = "notifications are blocked for this site";
+pub const PUSH_BLOCKED_PHONE_LABEL: &str = "notifications are blocked: allow them in Settings";
+/// The phone app at a bridge without the key Apple wants (cloud/bridge/README.md).
+pub const PUSH_NO_APPLE_KEY_HINT: &str = "this bridge has no Apple key yet";
 pub const PUSH_NOT_ALLOWED_LABEL: &str = "notifications were not allowed";
 pub const PUSH_FAILED_LABEL: &str = "could not change notifications";
 

@@ -5,7 +5,8 @@
 
 use serde::Deserialize;
 use teumi_mobile_core::view::{
-    portal_session_parts, SIGN_IN_FAILED_LABEL, TOO_MANY_ATTEMPTS_LABEL, WRONG_TOKEN_LABEL,
+    portal_session_parts, PORTAL_UNREACHED_LABEL, SIGN_IN_FAILED_LABEL, TOO_MANY_ATTEMPTS_LABEL,
+    WRONG_TOKEN_LABEL,
 };
 
 /// What a page with no `url` parameter shows.
@@ -46,10 +47,39 @@ pub fn decide(has_url: bool, me_status: Option<u16>) -> Mode {
 pub fn sign_in_error(status: u16) -> Option<&'static str> {
     match status {
         200 => None,
+        0 => Some(PORTAL_UNREACHED_LABEL),
         401 => Some(WRONG_TOKEN_LABEL),
         429 => Some(TOO_MANY_ATTEMPTS_LABEL),
         _ => Some(SIGN_IN_FAILED_LABEL),
     }
+}
+
+/// The origin of the portal at `typed`, as a phone's keyboard gives it: a bare
+/// host is meant with https, and what follows the host is dropped. Plain http
+/// is for this device alone, since the sign-in goes over it.
+pub fn origin(typed: &str) -> Option<String> {
+    let typed = typed.trim().to_ascii_lowercase();
+    let (secure, rest) = match (typed.strip_prefix("https://"), typed.strip_prefix("http://")) {
+        (Some(rest), _) => (true, rest),
+        (_, Some(rest)) => (false, rest),
+        _ if typed.contains("://") => return None,
+        _ => (true, typed.as_str()),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port.parse::<u16>().ok()?)),
+        None => (authority, None),
+    };
+    let label = |l: &str| {
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+        !l.is_empty() && l.bytes().all(plain) && !l.starts_with('-') && !l.ends_with('-')
+    };
+    let own = matches!(host, "localhost" | "127.0.0.1");
+    if !host.split('.').all(label) || !(own || (secure && host.contains('.'))) {
+        return None;
+    }
+    let port = port.map(|port| format!(":{port}")).unwrap_or_default();
+    Some(format!("http{}://{host}{port}", if secure { "s" } else { "" }))
 }
 
 /// One `GET /api/sessions` row. Unknown fields are ignored.
@@ -165,7 +195,29 @@ mod tests {
         assert_eq!(sign_in_error(200), None);
         assert_eq!(sign_in_error(401), Some("wrong token"));
         assert_eq!(sign_in_error(429), Some("too many attempts"));
+        assert_eq!(sign_in_error(0), Some("could not reach the bridge"));
         assert_eq!(sign_in_error(500), Some("sign-in failed"));
+    }
+
+    #[test]
+    fn an_address_is_read_as_it_is_typed_on_a_phone() {
+        let is = |typed: &str, want: &str| assert_eq!(origin(typed).as_deref(), Some(want));
+        is(" Bridge.example.com ", "https://bridge.example.com");
+        is("https://bridge.example.com/app/?url=x", "https://bridge.example.com");
+        is("bridge.example.com:8443", "https://bridge.example.com:8443");
+        is("http://127.0.0.1:8787", "http://127.0.0.1:8787");
+        for bad in [
+            "",
+            "bridge",
+            "http://bridge.example.com",
+            "ws://bridge.example.com",
+            "https://me:secret@bridge.example.com",
+            "bridge.example.com:port",
+            "bridge..com",
+            "bridge.example.com@evil.example",
+        ] {
+            assert_eq!(origin(bad), None, "{bad}");
+        }
     }
 
     #[test]

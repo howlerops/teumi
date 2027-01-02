@@ -15,93 +15,29 @@ use std::{
 };
 
 use teumi_mobile_core::view::{
-    invite_row, token_refused_line, CLOUD_FAILED_LABEL, CLOUD_NOT_CONFIGURED_LABEL, COPIED_LABEL,
-    PUSH_BLOCKED_LABEL, PUSH_FAILED_LABEL, PUSH_NOT_ALLOWED_LABEL, VAULT_SAVE_FAILED_LABEL,
+    PUSH_BLOCKED_LABEL, PUSH_FAILED_LABEL, PUSH_HOME_SCREEN_HINT, PUSH_NOT_ALLOWED_LABEL,
 };
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
 use crate::{
-    chat::{host_key, link, Client, Host, UiAction},
-    cloud::{self, AccountRow, RepoRow, QUERY_PAUSE_MS, RUNS_REFRESH_MS},
+    chat::{host_key, link, Client, UiAction},
+    cloud,
     demo::Player,
-    nav::{InviteLine, Screen},
+    page::{Browser, Feed, Page, Probe, PushState, Reply},
     portal::{self, Mode},
     push::{self, Permission},
     session::{Driver, Live, LiveOptions, TICK},
 };
 
-/// How often the portal list refreshes while it shows.
-const PORTAL_REFRESH_MS: f64 = 15_000.0;
-/// The lifetime of a share link the owner creates here.
-const INVITE_TTL_HOURS: u32 = 24;
-
-/// The answers of the page's HTTP calls. A status of 0 means no answer
-/// (the request failed).
-enum Reply {
-    Me(u16),
-    Owner(u16),
-    Sessions(u16, String),
-    SignedIn(u16),
-    SignedOut,
-    Invites(u16, String),
-    Created(u16, String),
-    Changed,
-    Copied,
-    /// The page's push facts at load (see `probe_push`).
-    PushProbe(Probe),
-    /// A Settings push tap finished: the endpoint now subscribed (None when
-    /// off), or the shared reason it did not change.
-    PushDone(Result<Option<String>, &'static str>),
-    /// The owner's accounts (the load-time probe, and each refresh).
-    CloudAccounts(u16, String),
-    /// The runs listing (the timer, and each refresh).
-    CloudRuns(u16, String),
-    /// A token was sent for a new account (its refusal shows GitHub's status).
-    CloudAdded(u16, String),
-    /// A remove, start, stop or wake answered with this status.
-    CloudChanged(u16),
-    /// One page of repos for the query and page asked for.
-    CloudRepos {
-        q: String,
-        page: u32,
-        status: u16,
-        body: String,
-    },
-    /// The vault's key list (the load-time probe, and each refresh).
-    Vault(u16, String),
-    /// A key was saved or removed: its status.
-    VaultChanged(u16),
+pub(crate) fn now() -> f64 {
+    js_sys::Date::now()
 }
 
-/// The two feeds the page's timer advances, and the portal's states.
-enum Feed {
-    Live {
-        live: Live,
-        driver: Option<Driver>,
-    },
-    Demo {
-        player: Player,
-        started: f64,
-    },
-    /// No `url`: waiting for `/api/me` to choose the mode.
-    Probing,
-    /// The portal (the sign-in or the list, by the host's root). `refreshed`
-    /// is when the list last loaded, in milliseconds.
-    Portal {
-        refreshed: f64,
-    },
-}
-
-/// Everything the timer owns. Single-threaded: no locking is needed.
-struct Web {
-    host: Host,
-    feed: Feed,
-    replies: UnboundedReceiver<Reply>,
-    reply_tx: UnboundedSender<Reply>,
-    push: PushState,
-    cloud: CloudState,
+/// What a page with no `url` shows, by the `GET /api/me` status.
+pub(crate) fn mode(me_status: u16) -> Mode {
+    portal::mode_without_url(Some(me_status))
 }
 
 thread_local! {
@@ -109,522 +45,45 @@ thread_local! {
     static SECRET: Cell<bool> = const { Cell::new(false) };
 }
 
-fn now() -> f64 {
-    js_sys::Date::now()
-}
-
-impl Web {
-    fn tick(&mut self) {
-        self.host.tick_now();
-        if SECRET.get() && !holds_secret() {
-            SECRET.set(false);
-            forget_measured();
-        }
-        if let Some(h) =
-            web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|v| v.as_f64())
-        {
-            crate::chat::set_window_height(h as f32);
-        }
-        while let Ok(reply) = self.replies.try_recv() {
-            self.apply_reply(reply);
-        }
-        match &mut self.feed {
-            Feed::Live { live, driver } => {
-                live.pump(&mut self.host);
-                if let Some(active) = driver {
-                    if !active.step() {
-                        *driver = None;
-                    }
-                }
-            }
-            Feed::Demo { player, started } => {
-                while self.host.try_action().is_some() {}
-                let elapsed = (now() - *started).max(0.0) as u64;
-                player.pump(&mut self.host, elapsed);
-            }
-            Feed::Probing | Feed::Portal { .. } => while self.host.try_action().is_some() {},
-        }
-        while let Some(action) = self.host.take_portal() {
-            self.portal_action(action);
-        }
-        self.tick_cloud();
-        self.refresh_if_due();
+/// One pass of the page's timer.
+fn tick(page: &mut Page) {
+    if let Some(h) = web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|v| v.as_f64())
+    {
+        crate::chat::set_window_height(h as f32);
     }
-
-    /// Applies one answer to the host's state.
-    fn apply_reply(&mut self, reply: Reply) {
-        match reply {
-            Reply::Me(status) => {
-                if matches!(self.feed, Feed::Probing) {
-                    match portal::mode_without_url(Some(status)) {
-                        Mode::Live => {}
-                        Mode::Demo => {
-                            self.feed = Feed::Demo { player: Player::default(), started: now() }
-                        }
-                        Mode::SignIn => self.show_sign_in(),
-                        Mode::Portal => self.show_list(),
-                    }
-                }
-            }
-            Reply::Owner(status) => self.host.set_share_enabled(status == 200),
-            Reply::Sessions(status, body) => match status {
-                200 => {
-                    if let Some(rows) = portal::parse_sessions(&body) {
-                        self.host.set_portal(&rows);
-                    }
-                }
-                401 => self.show_sign_in(),
-                _ => {}
-            },
-            Reply::SignedIn(status) => match portal::sign_in_error(status) {
-                None => self.show_list(),
-                Some(message) => self.host.set_signin_error(Some(message.to_string())),
-            },
-            Reply::SignedOut => {}
-            Reply::Invites(status, body) => match status {
-                200 => {
-                    if let Some(rows) = portal::parse_invites(&body) {
-                        let lines = rows
-                            .iter()
-                            .map(|r| InviteLine {
-                                id: r.id.clone(),
-                                text: invite_row(&r.role, &r.expires_at),
-                            })
-                            .collect();
-                        self.host.set_invites(lines);
-                    }
-                }
-                401 => self.host.set_share_enabled(false),
-                _ => {}
-            },
-            Reply::Created(status, body) => {
-                if status == 201 || status == 200 {
-                    let url = serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| v["url"].as_str().map(str::to_string));
-                    self.host.set_created(url);
-                    self.list_invites();
-                }
-            }
-            Reply::Changed => self.list_invites(),
-            Reply::Copied => self.host.set_share_note(Some(COPIED_LABEL.to_string())),
-            Reply::PushProbe(probe) => {
-                self.push.key_status = probe.key_status;
-                self.push.key = probe.key;
-                self.push.endpoint = probe.endpoint;
-                self.push.browser = Some(probe.browser);
-                self.refresh_push();
-            }
-            Reply::CloudAccounts(status, body) => match status {
-                200 => {
-                    if let Some(accounts) = cloud::parse_accounts(&body) {
-                        self.host.set_cloud_available(true);
-                        let rows = cloud::account_rows(&accounts)
-                            .into_iter()
-                            .map(|(id, login, text)| AccountRow { id, login, text })
-                            .collect();
-                        self.host.set_cloud_accounts(rows);
-                    }
-                }
-                401 | 403 | 503 => self.host.set_cloud_available(false),
-                _ => {}
-            },
-            Reply::CloudRuns(status, body) => match status {
-                200 => {
-                    if let Some(runs) = cloud::parse_runs(&body) {
-                        self.host.set_cloud_note(None);
-                        self.host.set_cloud_runs(cloud::run_rows(&runs));
-                    }
-                }
-                503 => {
-                    self.host.set_cloud_runs(Vec::new());
-                    self.host.set_cloud_note(Some(CLOUD_NOT_CONFIGURED_LABEL.to_string()));
-                }
-                401 | 403 => self.host.set_cloud_available(false),
-                _ => {}
-            },
-            Reply::CloudAdded(status, body) => match status {
-                200 | 201 => {
-                    self.host.set_cloud_note(None);
-                    self.list_accounts();
-                }
-                400 => {
-                    let note = token_refused_line(cloud::refused_status(&body));
-                    self.host.set_cloud_note(Some(note));
-                }
-                401 | 403 => self.host.set_cloud_available(false),
-                503 => self.host.set_cloud_note(Some(CLOUD_NOT_CONFIGURED_LABEL.to_string())),
-                _ => self.host.set_cloud_note(Some(CLOUD_FAILED_LABEL.to_string())),
-            },
-            Reply::CloudChanged(status) => match status {
-                200 | 201 | 204 => {
-                    self.host.set_cloud_note(None);
-                    self.list_accounts();
-                    self.list_runs();
-                }
-                401 | 403 => self.host.set_cloud_available(false),
-                503 => self.host.set_cloud_note(Some(CLOUD_NOT_CONFIGURED_LABEL.to_string())),
-                _ => self.host.set_cloud_note(Some(CLOUD_FAILED_LABEL.to_string())),
-            },
-            Reply::CloudRepos { q, page, status, body } => {
-                // Only the page the feed still waits for counts; a page of an
-                // older query is dropped.
-                let current = match self.cloud.feed.as_mut() {
-                    Some(feed) if feed.q == q && feed.page == page => {
-                        feed.loading = false;
-                        true
-                    }
-                    _ => false,
-                };
-                if current {
-                    match status {
-                        200 => {
-                            if let Some(parsed) = cloud::parse_repos(&body) {
-                                let rows = cloud::repo_rows(&parsed.repos)
-                                    .into_iter()
-                                    .map(|(full_name, default_branch, text)| RepoRow {
-                                        full_name,
-                                        default_branch,
-                                        text,
-                                    })
-                                    .collect();
-                                self.host.set_cloud_repos(rows, parsed.next_page, page > 1);
-                            }
-                        }
-                        401 | 403 => self.host.set_cloud_available(false),
-                        _ => self.host.set_cloud_note(Some(CLOUD_FAILED_LABEL.to_string())),
-                    }
-                }
-            }
-            Reply::Vault(status, body) => {
-                let rows = (status == 200).then(|| cloud::credential_rows(&body)).flatten();
-                self.host.set_vault(rows);
-            }
-            Reply::VaultChanged(status) => {
-                let saved = matches!(status, 200 | 201 | 204);
-                self.host.set_vault_note((!saved).then(|| VAULT_SAVE_FAILED_LABEL.to_string()));
-                self.list_vault();
-            }
-            Reply::PushDone(result) => {
-                self.push.busy = false;
-                match result {
-                    Ok(endpoint) => {
-                        self.push.endpoint = endpoint;
-                        self.push.error = None;
-                    }
-                    Err(reason) => self.push.error = Some(reason.to_string()),
-                }
-                self.refresh_push();
-            }
-        }
+    if SECRET.get() && !holds_secret() {
+        SECRET.set(false);
+        forget_measured();
     }
-
-    /// The portal's sign-in screen (root), with no error.
-    fn show_sign_in(&mut self) {
-        self.host.set_signin_error(None);
-        self.host.set_root(Screen::SignIn);
-        self.feed = Feed::Portal { refreshed: 0.0 };
-    }
-
-    /// The portal's session list (root), loaded now.
-    fn show_list(&mut self) {
-        self.host.set_signin_error(None);
-        self.host.set_root(Screen::Portal);
-        self.feed = Feed::Portal { refreshed: now() };
-        self.list_sessions();
-    }
-
-    fn list_sessions(&self) {
-        request("GET", "/api/sessions".into(), None, self.reply_tx.clone(), |s, b| {
-            Reply::Sessions(s, b)
-        });
-    }
-
-    fn list_invites(&self) {
-        if let Some(session) = self.host.session() {
-            let url = format!("/api/invites?session_id={session}");
-            request("GET", url, None, self.reply_tx.clone(), |s, b| Reply::Invites(s, b));
-        }
-    }
-
-    /// The list refreshes every [`PORTAL_REFRESH_MS`] while it shows.
-    fn refresh_if_due(&mut self) {
-        let shows = self.host.screen() == Screen::Portal;
-        if let Feed::Portal { refreshed } = &mut self.feed {
-            if shows && now() - *refreshed >= PORTAL_REFRESH_MS {
-                *refreshed = now();
-                self.list_sessions();
-            }
-        }
-    }
-
-    /// The owner portal's actions (from the views taps and keys).
-    fn portal_action(&mut self, action: UiAction) {
-        let tx = self.reply_tx.clone();
+    for action in page.tick() {
         match action {
-            UiAction::SignIn(token) => {
-                let body = serde_json::json!({ "token": token }).to_string();
-                request("POST", "/auth".into(), Some(body), tx, |s, _| Reply::SignedIn(s));
-            }
             UiAction::SignOut => {
+                let tx = page.reply_tx.clone();
                 request("POST", "/auth/logout".into(), None, tx, |_, _| Reply::SignedOut);
-                self.show_sign_in();
+                page.show_sign_in();
             }
-            UiAction::RefreshPortal => self.list_sessions(),
             UiAction::OpenUrl(url) => {
                 if let Some(window) = web_sys::window() {
                     let _ = window.location().set_href(&url);
                 }
-            }
-            UiAction::ListInvites => self.list_invites(),
-            UiAction::CreateInvite(role) => {
-                if let Some(session) = self.host.session() {
-                    let body = serde_json::json!({
-                        "session_id": session.to_string(),
-                        "role": role,
-                        "ttl_hours": INVITE_TTL_HOURS,
-                    })
-                    .to_string();
-                    request("POST", "/api/invites".into(), Some(body), tx, |s, b| {
-                        Reply::Created(s, b)
-                    });
-                }
-            }
-            UiAction::RevokeInvite(id) => {
-                let url = format!("/api/invites/{id}");
-                request("DELETE", url, None, tx, |_, _| Reply::Changed);
-            }
-            UiAction::CopyInvite(url) => copy_text(url, tx),
-            UiAction::TogglePush => self.toggle_push(),
-            UiAction::CloudRefresh => {
-                self.cloud.runs_at = now();
-                self.list_accounts();
-                self.list_runs();
-            }
-            UiAction::AddAccount(secret) => {
-                let body = cloud::add_account_body(&secret.key);
-                request("POST", cloud::accounts_url(), Some(body), tx, |s, b| {
-                    Reply::CloudAdded(s, b)
-                });
-            }
-            UiAction::RemoveAccount(id) => {
-                request("DELETE", cloud::account_url(&id), None, tx, |s, _| Reply::CloudChanged(s));
-            }
-            UiAction::StartRun { account, repo, branch } => {
-                let body = cloud::start_run_body(&account, &repo, &branch);
-                request("POST", cloud::runs_url(), Some(body), tx, |s, _| Reply::CloudChanged(s));
-            }
-            UiAction::StopRun(id) => {
-                request("POST", cloud::run_action_url(&id, "stop"), None, tx, |s, _| {
-                    Reply::CloudChanged(s)
-                });
-            }
-            UiAction::WakeRun(id) => {
-                request("POST", cloud::run_action_url(&id, "wake"), None, tx, |s, _| {
-                    Reply::CloudChanged(s)
-                });
-            }
-            // The vault (PLAN 10.9 item 3): while the host has one, a key
-            // entry or removal goes over HTTPS to the bridge, not the session.
-            UiAction::SetKey(secret) => {
-                let body = cloud::credential_body(&secret.key);
-                let url = cloud::credential_url(&secret.provider);
-                request("PUT", url, Some(body), tx, |s, _| Reply::VaultChanged(s));
-            }
-            UiAction::AuthRemove(provider) => {
-                let url = cloud::credential_url(&provider);
-                request("DELETE", url, None, tx, |s, _| Reply::VaultChanged(s));
             }
             _ => {}
         }
     }
 }
 
-impl Web {
-    /// The Settings push row's facts, once the probe has answered.
-    fn push_facts(&self) -> Option<push::Facts> {
-        let browser = self.push.browser?;
-        Some(push::Facts {
-            key_status: self.push.key_status,
-            role: push::role_of(self.push.key_status, self.push.invite.is_some()),
-            supported: browser.supported,
-            ios_tab: browser.ios_tab,
-            permission: browser.permission,
-            subscribed: self.push.endpoint.is_some(),
-        })
-    }
-
-    /// Sends the row to the host (`None` hides it).
-    fn refresh_push(&mut self) {
-        let row =
-            self.push_facts().and_then(|facts| push::view(&facts, self.push.error.as_deref()));
-        self.host.set_push(row);
-    }
-
-    /// A tap on the row: subscribe when it is off, unsubscribe when it is on.
-    /// One at a time; any other tap (hidden, unavailable, busy) does nothing.
-    fn toggle_push(&mut self) {
-        if self.push.busy {
-            return;
-        }
-        let Some(facts) = self.push_facts() else { return };
-        let tx = self.reply_tx.clone();
-        let invite = self.push.invite.clone();
-        match (push::row_state(&facts), self.push.endpoint.clone(), self.push.key.clone()) {
-            (push::RowState::On, Some(endpoint), _) => spawn_local(async move {
-                let _ = tx.send(Reply::PushDone(push_off(endpoint, invite).await));
-            }),
-            (push::RowState::Off, _, Some(key)) => spawn_local(async move {
-                let _ = tx.send(Reply::PushDone(push_on(key, invite).await));
-            }),
-            _ => return,
-        }
-        self.push.busy = true;
-        self.push.error = None;
-        self.refresh_push();
-    }
+/// Turns this device's push on: [`subscribe`], then the answer.
+pub(crate) fn push_on(key: String, invite: Option<String>, tx: UnboundedSender<Reply>) {
+    spawn_local(async move {
+        let _ = tx.send(Reply::PushDone(subscribe(key, invite).await));
+    });
 }
 
-/// The Cloud screen's and the vault's page state (web host).
-#[derive(Default)]
-struct CloudState {
-    /// When the runs list last refreshed (ms), for the screen's timer.
-    runs_at: f64,
-    /// The repo picker's paging, while the picker is on top.
-    feed: Option<RepoFeed>,
-}
-
-/// The repo picker's paging: the query and page asked for, and whether a
-/// page is in flight. The text the picker shows, and when it last changed,
-/// is the pause before a new query goes out.
-struct RepoFeed {
-    q: String,
-    page: u32,
-    loading: bool,
-    seen_q: String,
-    seen_at: f64,
-}
-
-impl Web {
-    fn list_accounts(&self) {
-        request("GET", cloud::accounts_url(), None, self.reply_tx.clone(), |s, b| {
-            Reply::CloudAccounts(s, b)
-        });
-    }
-
-    fn list_runs(&self) {
-        request("GET", cloud::runs_url(), None, self.reply_tx.clone(), |s, b| {
-            Reply::CloudRuns(s, b)
-        });
-    }
-
-    fn list_vault(&self) {
-        request("GET", cloud::credentials_url(), None, self.reply_tx.clone(), |s, b| {
-            Reply::Vault(s, b)
-        });
-    }
-
-    /// The Cloud screen's timers: the runs list refreshes every
-    /// [`RUNS_REFRESH_MS`] while it shows, and the repo picker runs its feed.
-    fn tick_cloud(&mut self) {
-        let at = now();
-        match self.host.screen() {
-            Screen::Cloud => {
-                if at - self.cloud.runs_at >= RUNS_REFRESH_MS {
-                    self.cloud.runs_at = at;
-                    self.list_runs();
-                }
-            }
-            Screen::CloudRepos => self.tick_repo_picker(at),
-            _ => self.cloud.feed = None,
-        }
-    }
-
-    /// The picker's feed: the first page at once; a new query once the text
-    /// has not changed for [`QUERY_PAUSE_MS`] (the list is then replaced);
-    /// the next page when the last row is in view.
-    fn tick_repo_picker(&mut self, at: f64) {
-        let (Some(q), Some(account)) = (self.host.cloud_query(), self.host.cloud_account_id())
-        else {
-            return;
-        };
-        let next = {
-            let feed = self.cloud.feed.get_or_insert_with(|| RepoFeed {
-                q: String::new(),
-                page: 0,
-                loading: false,
-                seen_q: q.clone(),
-                seen_at: at,
-            });
-            if feed.seen_q != q {
-                feed.seen_q = q.clone();
-                feed.seen_at = at;
-            }
-            let settled = at - feed.seen_at >= QUERY_PAUSE_MS;
-            if feed.page == 0 || (feed.q != q && settled) {
-                let replace = feed.page != 0;
-                feed.q = q.clone();
-                feed.page = 1;
-                feed.loading = true;
-                Some((q, 1, replace))
-            } else if !feed.loading {
-                self.host.cloud_next_page_due().map(|page| {
-                    feed.page = page;
-                    feed.loading = true;
-                    (feed.q.clone(), page, false)
-                })
-            } else {
-                None
-            }
-        };
-        if let Some((q, page, replace)) = next {
-            if replace {
-                self.host.set_cloud_repos(Vec::new(), None, false);
-            }
-            let url = cloud::repos_url(&account, &q, page);
-            request_with("GET", url, None, self.reply_tx.clone(), move |status, body| {
-                Reply::CloudRepos { q, page, status, body }
-            });
-        }
-    }
-}
-
-/// The page's push state (the Settings row). The browser's own subscription
-/// is the source of truth for `endpoint`; this copy is what the row shows.
-#[derive(Default)]
-struct PushState {
-    /// `GET /api/push/key`: 200 when the page may subscribe, else the status.
-    key_status: Option<u16>,
-    /// The VAPID public key (base64url) from that answer.
-    key: Option<String>,
-    browser: Option<Browser>,
-    /// The endpoint of this device's subscription, when there is one.
-    endpoint: Option<String>,
-    /// The last tap's shared reason, shown until the next tap.
-    error: Option<String>,
-    /// A tap is in flight; further taps wait for its answer.
-    busy: bool,
-    /// The invite the page was opened with (`?invite=`), if any.
-    invite: Option<String>,
-}
-
-/// What the browser offers for push, read at load.
-#[derive(Clone, Copy)]
-struct Browser {
-    /// `navigator.serviceWorker` and `PushManager` both exist.
-    supported: bool,
-    /// iOS outside a Home Screen web app.
-    ios_tab: bool,
-    permission: Permission,
-}
-
-/// The load-time answers: the key route's status, the key, the browser, and
-/// this device's existing subscription endpoint.
-struct Probe {
-    key_status: Option<u16>,
-    key: Option<String>,
-    browser: Browser,
-    endpoint: Option<String>,
+/// Turns it off: [`unsubscribe`], then the answer.
+pub(crate) fn push_off(endpoint: String, invite: Option<String>, tx: UnboundedSender<Reply>) {
+    spawn_local(async move {
+        let _ = tx.send(Reply::PushDone(unsubscribe(endpoint, invite).await));
+    });
 }
 
 /// The browser's push support, permission and iOS tab state (no requests).
@@ -644,7 +103,11 @@ fn browser_push() -> Browser {
         .and_then(|v| v.as_string())
         .map(|text| Permission::parse(&text))
         .unwrap_or(Permission::Default);
-    Browser { supported, ios_tab: push::is_ios(&user_agent) && !standalone, permission }
+    Browser {
+        supported,
+        unavailable: (push::is_ios(&user_agent) && !standalone).then_some(PUSH_HOME_SCREEN_HINT),
+        permission,
+    }
 }
 
 /// The load-time probe: `GET /api/push/key` (with the page's invite, if any),
@@ -675,7 +138,7 @@ async fn probe_push(browser: Browser, invite: Option<String>) -> Probe {
 /// Subscribes this device: register `/app/sw.js` (scope `/app/`), ask for
 /// permission, subscribe with the bridge's key, then POST the subscription.
 /// A refused POST unsubscribes the browser again, so the two stay in step.
-async fn push_on(key: String, invite: Option<String>) -> Result<Option<String>, &'static str> {
+async fn subscribe(key: String, invite: Option<String>) -> Result<Option<String>, &'static str> {
     let failed = |_: JsValue| PUSH_FAILED_LABEL;
     let registration = register_worker().await.map_err(failed)?;
     match ask_permission().await.map_err(failed)? {
@@ -709,7 +172,7 @@ async fn push_on(key: String, invite: Option<String>) -> Result<Option<String>, 
 /// Unsubscribes this device (`subscription.unsubscribe()`), then DELETEs the
 /// endpoint from the bridge. A failed DELETE leaves the row on, so a second
 /// tap retries the DELETE.
-async fn push_off(
+async fn unsubscribe(
     endpoint: String,
     invite: Option<String>,
 ) -> Result<Option<String>, &'static str> {
@@ -803,25 +266,9 @@ async fn settle(value: JsValue) -> Result<JsValue, JsValue> {
 }
 
 /// One same-origin request with the page's cookies. The answer (or a
-/// status of 0 when it failed) goes to `tx` as `answer(status, body)`.
-fn request(
-    method: &str,
-    url: String,
-    body: Option<String>,
-    tx: UnboundedSender<Reply>,
-    answer: fn(u16, String) -> Reply,
-) {
-    let method = method.to_string();
-    spawn_local(async move {
-        let (status, text) = fetch(&method, &url, body).await.unwrap_or((0, String::new()));
-        let _ = tx.send(answer(status, text));
-    });
-}
-
-/// [`request`] with an answer that carries the call's own values (a page of
-/// repos answers with its query and page). The closure lives in the request's
-/// future only.
-fn request_with<F>(
+/// status of 0 when it failed) goes to `tx` as `answer(status, body)`. The
+/// closure may carry the call's own values; it lives in the request only.
+pub(crate) fn request<F>(
     method: &str,
     url: String,
     body: Option<String>,
@@ -858,7 +305,7 @@ async fn fetch(method: &str, url: &str, body: Option<String>) -> Result<(u16, St
 
 /// Copies `url` with `navigator.clipboard`; without it, or when the browser
 /// refuses, the URL's text is selected so the owner can copy it by hand.
-fn copy_text(url: String, tx: UnboundedSender<Reply>) {
+pub(crate) fn copy_text(url: String, tx: UnboundedSender<Reply>) {
     let Some(window) = web_sys::window() else { return };
     let navigator: JsValue = window.navigator().into();
     let clipboard = js_sys::Reflect::get(&navigator, &JsValue::from_str("clipboard"))
@@ -878,6 +325,9 @@ fn copy_text(url: String, tx: UnboundedSender<Reply>) {
         }
     });
 }
+
+/// A link of an answer: the browser opens those itself.
+pub(crate) fn browse(_url: String) {}
 
 /// `/copy`: puts `text` on the clipboard and shows `done`, or why not.
 pub fn copy_with_note(text: String, client: teumi_mobile_core::RemoteClient, done: String) {
@@ -957,7 +407,7 @@ pub fn start() -> Client {
     // The Settings push row: probed only where the browser could show it.
     let invite = push::invite_from_query(&query);
     let browser = browser_push();
-    if browser.supported || browser.ios_tab {
+    if browser.supported || browser.unavailable.is_some() {
         let tx = reply_tx.clone();
         let probe_invite = invite.clone();
         spawn_local(async move {
@@ -988,20 +438,13 @@ pub fn start() -> Client {
         }
     };
     let push = PushState { invite, ..PushState::default() };
-    let web = Rc::new(RefCell::new(Web {
-        host,
-        feed,
-        replies,
-        reply_tx,
-        push,
-        cloud: CloudState::default(),
-    }));
+    let web = Rc::new(RefCell::new(Page::new(host, feed, (reply_tx, replies), push)));
     listen_keys(web.clone());
     listen_scroll(web.clone());
     listen_secrets();
     if let Some(window) = web_sys::window() {
         let web = web.clone();
-        let tick = Closure::<dyn FnMut()>::new(move || web.borrow_mut().tick());
+        let tick = Closure::<dyn FnMut()>::new(move || tick(&mut web.borrow_mut()));
         let _ = window.set_interval_with_callback_and_timeout_and_arguments_0(
             tick.as_ref().unchecked_ref(),
             TICK.as_millis() as i32,
@@ -1019,7 +462,7 @@ pub fn start() -> Client {
 /// scroll (`html, body { overflow: hidden }`), so a wheel turn or a finger
 /// drag over the page moves the transcript's offset by rows, as PageUp and
 /// PageDown do (see `chat::rows_for_pixels`).
-fn listen_scroll(web: Rc<RefCell<Web>>) {
+fn listen_scroll(web: Rc<RefCell<Page>>) {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
@@ -1124,7 +567,7 @@ fn touch_y(event: &web_sys::TouchEvent) -> Option<f64> {
     event.touches().get(0).map(|touch| f64::from(touch.client_y()))
 }
 
-fn listen_keys(web: Rc<RefCell<Web>>) {
+fn listen_keys(web: Rc<RefCell<Page>>) {
     let Some(document) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
