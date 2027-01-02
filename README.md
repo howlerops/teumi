@@ -807,7 +807,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/autoretry on\|off` | terminal only: when Teumi's server crashes in a turn, the window starts it again and goes on with the turn by itself. On by default. It goes on at most twice without a finished step, and never after you pressed Esc |
   | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
 
-  The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
+  The web bundle needs the NSH CLI (0.12.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
 
   ```sh
   cd app && nsh package --target web -o dist    # writes dist/Teumi/

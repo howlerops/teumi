@@ -396,6 +396,13 @@ async function openIsolated(browser, url, cookie) {
 }
 
 // The page's storage and address must never hold the token or the cookie.
+// A secret that was sent is nowhere in the page. Says what holds it if it is.
+async function assertGone(page, secret, what) {
+  const html = await page.content();
+  const at = html.indexOf(secret);
+  if (at >= 0) throw new Error(`${what} stayed on the page: ${html.slice(Math.max(0, at - 300), at + 60)}`);
+}
+
 async function assertNoSecrets(page) {
   const seen = await page.evaluate(() => [location.href, JSON.stringify(localStorage), JSON.stringify(sessionStorage)].join('\n'));
   for (const secret of [TOKEN, COOKIE]) {
@@ -1404,24 +1411,25 @@ async function testChipDequeue(browser, base) {
 // the rows in view are in the DOM: the oldest row must not be visible first.
 async function testWheelScrollsTranscript(browser, base) {
   const after = [];
-  for (let i = 0; i < 60; i++) {
-    after.push({ session: SESSION, seq: 100 + i, type: 'event', event: { type: 'task', text: `wheel row ${i}` } });
+  // More than a list keeps ready above what shows (NSH: a window's height).
+  for (let i = 0; i < 200; i++) {
+    after.push({ session: SESSION, seq: 100 + i, type: 'event', event: { type: 'task', text: `wheel row ${i}.` } });
   }
   const ws = await startWsServer({ after });
   try {
     const { page, errors } = await openLive(browser, base, ws);
-    await page.waitForFunction(() => document.body.innerText.includes('wheel row 59'), null, { timeout: TIMEOUT });
-    if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0')) {
+    await page.waitForFunction(() => document.body.innerText.includes('wheel row 199.'), null, { timeout: TIMEOUT });
+    if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0.')) {
       throw new Error('precondition: the oldest row is already in view, the history is too short');
     }
-    for (let i = 0; i < 80; i++) {
-      if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0')) break;
+    for (let i = 0; i < 250; i++) {
+      if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0.')) break;
       await page.mouse.move(500, 300);
       await page.mouse.wheel(0, -240);
-      await page.waitForTimeout(100);
+      await page.waitForTimeout(50);
     }
     const text = await page.evaluate(() => document.body.innerText);
-    if (!text.includes('wheel row 0')) throw new Error('the wheel did not reach the oldest row');
+    if (!text.includes('wheel row 0.')) throw new Error('the wheel did not reach the oldest row');
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
     await page.close();
   } finally {
@@ -2296,14 +2304,16 @@ async function testCloudAddAccount(browser, site) {
     await page.waitForFunction(() => document.body.innerText.includes('GitHub refused the token (status 401)'), null, { timeout: TIMEOUT });
     await waitUntil(() => site.state.accountPosts.length === 1, 'the refused POST');
     if (!sameBody(site.state.accountPosts[0], { token: 'ghp_refused' })) throw new Error('POST body was ' + JSON.stringify(site.state.accountPosts[0]));
-    if ((await page.content()).includes('ghp_refused')) throw new Error('the refused token stayed on the page');
+    await page.waitForTimeout(200);
+    await assertGone(page, 'ghp_refused', 'the refused token');
     await tapLabel(page, 'add account');
     await typeMasked(page, 'ghp_good');
     await page.keyboard.press('Enter');
     await page.waitForFunction(() => document.body.innerText.includes('octocat \u00b7 token'), null, { timeout: TIMEOUT });
     await waitUntil(() => site.state.accountPosts.length === 2, 'the second POST');
     if (!sameBody(site.state.accountPosts[1], { token: 'ghp_good' })) throw new Error('POST body was ' + JSON.stringify(site.state.accountPosts[1]));
-    if ((await page.content()).includes('ghp_good')) throw new Error('the token stayed on the page');
+    await page.waitForTimeout(200);
+    await assertGone(page, 'ghp_good', 'the token');
     await assertNoSecrets(page);
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
   } finally {
