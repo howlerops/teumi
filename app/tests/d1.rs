@@ -161,7 +161,7 @@ fn key(name: &str) -> Input {
 fn ctrl(name: &str) -> Input {
     Input::Key {
         key: name.to_string(),
-        modifiers: Modifiers { ctrl: true, alt: false, shift: false, cmd: false },
+        modifiers: Modifiers { ctrl: true, ..Modifiers::default() },
         release: false,
     }
 }

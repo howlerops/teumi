@@ -10,7 +10,7 @@
 #
 # Toolchain (the app is pinned to versions that may differ from what you have
 # installed; nothing global is replaced):
-# - nsh 0.6.x: `nsh` on PATH if it is 0.6, else installed once into the cache
+# - nsh 0.12.x: `nsh` on PATH if it is 0.12, else installed once into the cache
 #   below with the nsh.dev installer (run with a throwaway HOME so it never
 #   relinks your own ~/.local/bin/nsh).
 # - wasm-bindgen CLI 0.2.130: on PATH if that version, else `cargo install`ed
@@ -21,7 +21,7 @@
 # Cache: ${TEUMI_DEPLOY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/teumi-deploy}.
 set -eu
 
-NSH_VERSION=v0.6.0
+NSH_VERSION=v0.12.0
 WASM_BINDGEN_VERSION=0.2.130
 DOMAIN=bridge.howlerops.com
 
@@ -50,21 +50,21 @@ if [ -n "$(git -C "$repo" status --porcelain -- cloud/bridge app 2>/dev/null)" ]
   say "warning: uncommitted changes under cloud/bridge or app will be deployed"
 fi
 
-# nsh 0.6 ------------------------------------------------------------------
+# nsh 0.12 -----------------------------------------------------------------
 nsh_bin=
-if command -v nsh > /dev/null 2>&1 && nsh --version 2>/dev/null | grep -q '^nsh 0\.6\.'; then
+if command -v nsh > /dev/null 2>&1 && nsh --version 2>/dev/null | grep -q '^nsh 0\.12\.'; then
   nsh_bin=$(command -v nsh)
-elif [ -x "$cache/nsh/bin/nsh" ]; then
-  nsh_bin="$cache/nsh/bin/nsh"
+elif [ -x "$cache/nsh-$NSH_VERSION/bin/nsh" ]; then
+  nsh_bin="$cache/nsh-$NSH_VERSION/bin/nsh"
 else
-  say "installing nsh $NSH_VERSION into $cache/nsh"
+  say "installing nsh $NSH_VERSION into $cache/nsh-$NSH_VERSION"
   installer="$cache/nsh-install.sh"
   curl -fsSL https://nsh.dev/install.sh -o "$installer"
   # A throwaway HOME: the installer always links into $HOME/.local/bin.
-  HOME="$cache/nsh-home" NSH_INSTALL_DIR="$cache/nsh" NSH_VERSION="$NSH_VERSION" sh "$installer" > /dev/null
-  nsh_bin="$cache/nsh/bin/nsh"
+  HOME="$cache/nsh-home" NSH_INSTALL_DIR="$cache/nsh-$NSH_VERSION" NSH_VERSION="$NSH_VERSION" sh "$installer" > /dev/null
+  nsh_bin="$cache/nsh-$NSH_VERSION/bin/nsh"
 fi
-"$nsh_bin" --version | grep -q '^nsh 0\.6\.' || fail "need nsh 0.6, got $("$nsh_bin" --version)"
+"$nsh_bin" --version | grep -q '^nsh 0\.12\.' || fail "need nsh 0.12, got $("$nsh_bin" --version)"
 
 # wasm-bindgen CLI ---------------------------------------------------------
 if command -v wasm-bindgen > /dev/null 2>&1 && wasm-bindgen --version | grep -q " $WASM_BINDGEN_VERSION\$"; then

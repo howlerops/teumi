@@ -5594,7 +5594,7 @@ pub fn screen(
         })
         .on_submit(move |s: &str| on_submit(s));
     let cell_actions = actions.clone();
-    let list = virtual_list(
+    let list = list(
         move || model.with(|m| m.lines.len()),
         move |at: Position| -> AnyElement {
             if WEB_CONTROLS {

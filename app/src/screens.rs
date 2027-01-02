@@ -335,7 +335,7 @@ fn diff_body(
             list_ref.scroll_to_index(at as u32, Percentage(0.5), Points(0.0), false);
         }
     });
-    let rows = virtual_list(move || nav.with(|n| n.diff.lines.len()), {
+    let rows = list(move || nav.with(|n| n.diff.lines.len()), {
         let actions = actions.clone();
         move |at: nsh_core::element::Position| diff_line(nav, at, actions.clone())
     })
