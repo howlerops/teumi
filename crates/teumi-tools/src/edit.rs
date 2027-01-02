@@ -1,7 +1,8 @@
 //! `edit` tool (LEDGER T1) — exact string replacement in text files.
 
 use crate::common::{
-    arg_str, check_change, check_write_path, opt_bool, read_gate_message, resolve_path, tool_err,
+    arg_str, cannot_read, check_change, check_write_path, opt_bool, read_gate_message,
+    resolve_path, tool_err,
 };
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
@@ -93,13 +94,7 @@ impl Tool for EditTool {
         let _turn = crate::common::turn_to_change(&path).await;
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(content) => content,
-            Err(e) => {
-                return Ok(tool_err(
-                    NAME,
-                    format!("cannot read {}: {e}", path.display()),
-                    MAX_BYTES,
-                ))
-            }
+            Err(e) => return Ok(tool_err(NAME, cannot_read(ctx, &path, &e), MAX_BYTES)),
         };
         if old.is_empty() {
             return Ok(tool_err(NAME, "`old_string` must not be empty", MAX_BYTES));
@@ -402,6 +397,44 @@ mod tests {
         .await;
         assert!(out.is_error, "{out:?}");
         assert!(out.content.contains("cannot read"), "{out:?}");
+    }
+
+    /// The user moved a file that the session knows: the refusal says where
+    /// it is, under another name too.
+    #[tokio::test]
+    async fn a_file_that_was_moved_is_named_where_it_is() {
+        let dir = tempdir().unwrap();
+        let (ctx, _) = gated(dir.path());
+        let put = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        put("utils.py", "def a():\n    pass\n");
+        put("empty.py", "");
+        std::fs::create_dir_all(dir.path().join("shop/old")).unwrap();
+        let edit = |path: &str| json!({"path": path, "old_string": "pass", "new_string": "return"});
+        let read = json!({"path": "utils.py"});
+        crate::read::ReadTool
+            .execute(read.clone(), &ctx)
+            .await
+            .unwrap();
+        EditTool.execute(edit("utils.py"), &ctx).await.unwrap();
+        let moved = dir.path().join("shop/text.py");
+        std::fs::rename(dir.path().join("utils.py"), &moved).unwrap();
+        for out in [
+            EditTool.execute(edit("utils.py"), &ctx).await.unwrap(),
+            crate::read::ReadTool.execute(read, &ctx).await.unwrap(),
+        ] {
+            let says = "; what it held is in `shop/text.py` now";
+            assert!(out.is_error && out.content.ends_with(says), "{out:?}");
+        }
+        // Changed since, only its name could tell.
+        put("shop/text.py", "other\n");
+        put("shop/old/utils.py", "older\n");
+        let out = EditTool.execute(edit("utils.py"), &ctx).await.unwrap();
+        assert!(
+            out.content.ends_with("; there is `shop/old/utils.py`"),
+            "{out:?}"
+        );
+        let out = EditTool.execute(edit("nothing.py"), &ctx).await.unwrap();
+        assert!(!out.content.contains(';'), "{out:?}");
     }
 
     #[tokio::test]

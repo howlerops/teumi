@@ -1,7 +1,8 @@
 //! `read` tool (LEDGER T1) — file reading with line numbers and hard caps.
 
 use crate::common::{
-    arg_str, open_regular_file, opt_bool, opt_usize, resolve_path, tool_err, MAX_INPUT_BYTES,
+    arg_str, cannot_read, open_regular_file, opt_bool, opt_usize, resolve_path, tool_err,
+    MAX_INPUT_BYTES,
 };
 use crate::edit_lines::line_hash;
 use crate::reduce::reduce_output;
@@ -97,13 +98,7 @@ impl Tool for ReadTool {
         // extra byte is read so an oversize file is detected, not silently cut.
         let file = match open_regular_file(&path) {
             Ok(file) => file,
-            Err(e) => {
-                return Ok(tool_err(
-                    NAME,
-                    format!("cannot read {}: {e}", path.display()),
-                    MAX_BYTES,
-                ))
-            }
+            Err(e) => return Ok(tool_err(NAME, cannot_read(ctx, &path, &e), MAX_BYTES)),
         };
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
         // Blocking on purpose: the engine runs this tool on a thread that may

@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use teumi_types::{BackgroundJob, JobState, ToolActivity, JOB_NOTICE_PREFIX};
 use tokio::sync::oneshot;
@@ -64,6 +65,8 @@ struct SessionJobs {
     next: u32,
     entries: Vec<Entry>,
     notices: Vec<JobNotice>,
+    /// The longest that a command with tests took to its end, by what ran them.
+    tests: BTreeMap<String, Duration>,
 }
 
 static JOBS: Mutex<BTreeMap<SessionId, SessionJobs>> = Mutex::new(BTreeMap::new());
@@ -187,6 +190,31 @@ pub fn took_before(session: SessionId, command: &str) -> Option<std::time::Durat
         .filter(|job| matches!(job.state, JobState::Exited { code: Some(_) }))
         .map(ran)
         .max()
+}
+
+/// `command` ran to its end in the foreground of `session`: how long its tests
+/// take here ([`tests_took`]).
+pub fn note_tests(session: SessionId, command: &str, took: Duration) {
+    let runners = crate::review::test_runners(command);
+    if runners.is_empty() {
+        return;
+    }
+    let mut all = jobs();
+    let tests = &mut all.entry(session).or_default().tests;
+    for runner in runners {
+        let longest = tests.entry(runner).or_default();
+        *longest = took.max(*longest);
+    }
+}
+
+/// The longest that commands with the same kind of tests as `command` took in
+/// `session`. `None` when it runs none, or one that has not ended here yet.
+pub fn tests_took(session: SessionId, command: &str) -> Option<Duration> {
+    let runners = crate::review::test_runners(command);
+    let all = jobs();
+    let tests = &all.get(&session)?.tests;
+    let took = runners.iter().map(|runner| tests.get(runner).copied());
+    took.collect::<Option<Vec<_>>>()?.into_iter().max()
 }
 
 /// How long a command ran, or has been running.

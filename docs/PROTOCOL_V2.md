@@ -622,7 +622,8 @@ new binaries) so that an installed `modron upgrade` keeps working;
 
 A `bash` call with `background: true`, one that outlives its `timeout_ms`, or one
 that goes silent (three minutes without output or CPU use, half a minute when it
-has no connection either, five minutes if busy) runs on beside the agent. The session's list is one value, always sent whole:
+has no connection either, five minutes if busy; ten seconds for
+tests, once some like them have ended sooner in the session) runs on beside the agent. The session's list is one value, always sent whole:
 
 ```
 {"type":"jobs_changed","jobs":[{"id":"bg1","command":"cargo test",
@@ -978,8 +979,9 @@ A turn can stop in between: a crash, or an interrupt. When the session goes on
 (a message, `/retry`, `/compact`, `--resume`, ACP), the engine first writes a
 failed `ToolResult` for every call of the last answer that has none. It says
 that the call may have done some or all of its work, or, when no start was
-noted, that it changed nothing. From there it is a result like any other. In a
-log from before 0.1.22 a call without a result may have run.
+noted, that it changed nothing. From there it is a result like any other. A
+call that a version before 0.1.22 made notes no start, so it may have run; the
+newest `TurnTrace` names the version, since a session goes from one to another.
 
 `SessionEvent::CommandStarted { pid, started, command }` is a second line of
 this kind:
@@ -997,7 +999,13 @@ on in another process, a user message of the harness (it begins with
 them, once. A client that opens such a session gets a `Note` about it. Teumi
 stops none of them by itself.
 
-An older binary skips both lines.
+A binary up to 0.1.23 skips both lines, and any other that it does not know.
+It counts places in the log without them, so a rewind (`Rewound.at`) of a newer
+version can mean a later line there. Later ones keep a line of an unknown kind
+in its place as `SessionEvent::Unknown`: log only, written again as it was read,
+and never given to the model. A client that gets one reads the frame and shows
+nothing for it. So a new kind of line needs no care about places, but still a
+thought about what a version without it misses.
 
 ## 24. A message that a run took along (additive)
 

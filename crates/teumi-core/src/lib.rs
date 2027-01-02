@@ -190,8 +190,13 @@ const PRINT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 impl ReadGate {
     fn key(session: Option<SessionId>, path: &std::path::Path) -> (Option<SessionId>, PathBuf) {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        (session, canonical)
+        // One that is gone keeps the name it had while it was there.
+        let gone = || {
+            let folder = std::fs::canonicalize(path.parent()?).ok()?;
+            Some(folder.join(path.file_name()?))
+        };
+        let canonical = std::fs::canonicalize(path).ok().or_else(gone);
+        (session, canonical.unwrap_or_else(|| path.to_path_buf()))
     }
     fn held(&self) -> std::sync::MutexGuard<'_, Prints> {
         self.read.lock().unwrap_or_else(|e| e.into_inner())
@@ -254,6 +259,16 @@ impl ReadGate {
             Some(known) => Self::print_of(path).is_some_and(|now| now != known),
             None => false,
         }
+    }
+    /// What tells whether another file holds what `path` held when `session`
+    /// last read or wrote it: how to find one that was moved.
+    pub fn held_by(
+        &self,
+        session: Option<SessionId>,
+        path: &std::path::Path,
+    ) -> Option<impl Fn(&std::path::Path) -> bool> {
+        let known = self.held().get(&Self::key(session, path)).copied()??;
+        Some(move |other: &std::path::Path| Self::print_of(other) == Some(known))
     }
     /// [`Self::mark_in`] for the session-less context.
     pub fn mark(&self, path: &std::path::Path) {

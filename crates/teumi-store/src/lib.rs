@@ -14,7 +14,10 @@
 //! rename round trips (2026-11-12 audit perf fix).
 //!
 //! Corrupt lines in a transcript are skipped with a `tracing::warn!` and are
-//! never fatal — a partially damaged log must remain loadable. A meta file that
+//! never fatal — a partially damaged log must remain loadable. A whole line of a
+//! kind that a newer version writes is no damage: it is kept as it is
+//! (`SessionEvent::Unknown`), so that a place in the log has the same number in
+//! each version. A meta file that
 //! is gone or unreadable (a power cut can leave it empty) is made again from
 //! the log, which holds the conversation.
 
@@ -1519,6 +1522,44 @@ mod tests {
         );
         assert_eq!(event_json(&loaded[1]), event_json(&events[1]));
         assert_eq!(store.event_count(meta.id).await.unwrap(), 2);
+    }
+
+    /// A rewind names a line by its number: a line of a newer version that was
+    /// skipped here would put the rewind, and what it takes back, one line off.
+    #[tokio::test]
+    async fn a_line_of_a_newer_version_keeps_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = JsonlSessionStore::new(dir.path());
+        let id = store.create_session("newer").await.unwrap().id;
+        let path = dir.path().join(format!("{id}.jsonl"));
+        let task = |text: &str| format!(r#"{{"type":"task","text":"{text}"}}"#);
+        let newer = r#"{"from":{"b":[1,2.5,null]},"type":"of_a_newer_version","zone":"x"}"#;
+        let rewound = r#"{"type":"rewound","at":2}"#;
+        let lines = [&task("first"), newer, &task("taken back"), rewound];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        assert_eq!(store.event_count(id).await.unwrap(), 4);
+        let last = SessionEvent::Task {
+            text: "next".into(),
+            attachments: Vec::new(),
+        };
+        store.append(id, &last).await.unwrap();
+
+        let events = store.load(id).await.unwrap();
+        assert_eq!(events.len(), 5);
+        assert!(events[1].is_log_only(), "no client gets it");
+        // It is written as it was read.
+        assert_eq!(serde_json::to_string(&events[1]).unwrap(), newer);
+        let live = teumi_core::branch::live_events(&events);
+        let live = live.iter().filter_map(|event| match event {
+            SessionEvent::Task { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        assert_eq!(live.collect::<Vec<_>>(), ["first", "next"]);
+
+        // A copy of the chat has it too.
+        let fork = store.fork_at(id, None).await.unwrap();
+        let copy = std::fs::read_to_string(dir.path().join(format!("{fork}.jsonl"))).unwrap();
+        assert!(copy.contains(newer), "{copy}");
     }
 
     #[tokio::test]

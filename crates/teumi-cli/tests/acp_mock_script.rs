@@ -434,9 +434,16 @@ fn a_file_shown_whole_in_a_shell_counts_as_read() {
         })
     };
     let look = "ls; head -40 src/*.js; cat src/long.txt | head -2; git log | head -5";
+    // Named to `cat` by another program, as the model often does it.
+    let find = "find . -name store.py | xargs cat -n";
+    let each = "for f in $(ls lib); do echo \"== $f\"; cat lib/$f; done";
     let script = Scripted::new(&json!({"runs": [{"prompt": "go", "turns": [
         {"calls": [{"tool": "bash", "args": {"command": look}, "expect": ["two"]}]},
+        {"calls": [{"tool": "bash", "args": {"command": find}, "expect": ["LOW"]}]},
+        {"calls": [{"tool": "bash", "args": {"command": each}, "expect": ["four"]}]},
         {"calls": [
+            write("store/store.py", "wrote"),
+            write("lib/c.js", "wrote"),
             write("src/a.js", "wrote"),
             write("src/b.js", "wrote"),
             write("src/long.txt", "has not been read this session"),
@@ -446,6 +453,8 @@ fn a_file_shown_whole_in_a_shell_counts_as_read() {
     let rig = &script.0;
     rig.put("src/a.js", "one\n\n\n\n\n\ntwo\n");
     rig.put("src/b.js", "three\n");
+    rig.put("store/store.py", "LOW = 5\n");
+    rig.put("lib/c.js", "four\n");
     rig.put("src/long.txt", "1\n2\n3\n");
     let (_, stop) = script.client(&MOCK).prompt("go", &[]);
     assert_eq!(stop, "end_turn");
