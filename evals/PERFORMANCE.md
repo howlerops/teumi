@@ -276,14 +276,41 @@ must not be able to hide more than 10%, which just fails at 11%. The eight kept-
 
 **Worth a look later** (findings, nothing changed for them):
 
-1. **Failed steps**, twice omp's in both runs. Dec 31's were half harmless; nobody has sorted these yet. Each costs about a model turn.
-2. **No time limit on a new test that meets the old code.** A new test can hang there instead of failing. With a few seconds' limit on each of those runs from the start, the third `sometimes-fails`
-   would have lost up to about 70 s less: half a minute until the command came back, and 40 s of trying again.
-3. **`sleep 1` before its own checks** in `long-day`: seven times in the round that was read, about 7 s and all of the gap there. Teumi's instructions don't ask for it, and why the model does it isn't known.
+1. **Failed steps**, twice omp's in both runs: [sorted on Jan 2](#the-failed-steps-sorted-jan-2-2027). Most are no failures.
+2. **No time limit on a new test that meets the old code.** In the third `sometimes-fails` a new test hung there. Since Jan 2 a command with tests comes back after 10 idle seconds
+   (up to 15 with the looks in between) instead of 30 (35), once tests of the same kind have ended sooner in the chat. Here that would have been about 20 s less. What
+   followed, 40 s in which the model ran the same test four times with a limit of its own, may stay: the result now says how long the tests took before, and nobody has seen yet whether that settles it.
+3. **`sleep 1` before its own checks** is no fault of Teumi's, and the first reading of it here was wrong. All seven are in one round of `long-day`, and Teumi was slower there in the other two
+   as well. omp did it 12 times in the open chats, in five of them. It is a habit of the model after an edit, before Python or node loads the file again. Left alone.
 4. **A look at tests that went away because the person took the wish back.** One check a round in `not-like-that`, where the [replay](#checks-after-the-answer-only-on-a-doubt-dec-31-2026) showed it too, and
    probably the one in `undo-one-of-three` (its text wasn't read). A few seconds each.
 5. **The kit leaves the time of `/compact` out** of both programs' minutes: in `rule-after-summary` about 4 s for Teumi and 14 s for omp
    in the rounds that were read. That is about half a percent of a round, in omp's favour.
+
+### The failed steps, sorted (Jan 2, 2027)
+
+From the logs of the retest with `failed.py`, the kept-apart chats left out: 52 of Teumi's 1,434 steps in 126 chats, 24 of omp's 1,140.
+
+| Cause | Teumi | omp | |
+|---|---|---|---|
+| A command that gave its output and ended on a search without a hit or a file that isn't there (`...; grep -rn old src`) | 24 | 13 | Harmless: in all of them the model went on with the next thing |
+| `grep` or `glob` without a hit | 9 | 0 | Harmless. Teumi's tools call that an error, omp's don't, so 9 of the 28 more are a way of counting |
+| Tests that fail because the code is still wrong (`why-first`) | 6 | 0 | As they should |
+| **`write` refused, "has not been read"**, though the model had just printed the whole file | 4 | | **Fixed.** Two more turns each |
+| `write` refused because the person had changed the file | 2 | | As it should: this is what keeps the person's edit, which omp lost three times of three |
+| **`edit` on a file that the person had moved away** (`moved-file`, every round) | 3 | 3 | **Fixed** in what it says |
+| Python couldn't import that moved file | 1 | 3 | Follows from the one above |
+| A file written with a shell heredoc, refused | 2 | | On purpose, for the diff |
+| Others: an `edit` whose old text was not there, a guessed file name, a tool of omp's own | 1 | 5 | |
+
+What was changed, both by code alone; no instruction to the model was added:
+
+- **A file counts as read when a command found it by itself and printed all of it.** #201 knew only files that are named to `cat`. The model often writes `find . -name store.py | xargs cat -n` or
+  `for f in $(git ls-files src); do echo "== $f"; cat "$f"; done`. The recorded first step of `my-edit-stays` on Dec 31 was the first of these. As before only the text decides: all of the file's lines have to stand in the output, as they are now.
+- **A tool that can't find a file says where it went**: the file that holds exactly what this one held when the chat last saw it, under any name, or else files of the same name. In `moved-file` both agents
+  went on with the old path in the same turn and then had to look around.
+
+So about 7 of the 52 should go, and a hang costs 20 s less. That is a few seconds a round and can't be told from luck in the minutes, so don't pay for a run only to see it: look at it with `failed.py` after the next one.
 
 ### The first run (Dec 31, 2026)
 
@@ -305,7 +332,7 @@ Steps are for the 42 open chats. The eight kept-apart ones were all right at onc
   writing it whole took the person's change out. That has nothing to do with four at once. omp lost the same edit when it ran alone.
 - **Writes refused for files the model had seen (fixed).** `head -40 src/*.js` showed a file whole and still didn't count as reading it, so the write was refused
   and a read came first: two steps for nothing. What was printed decides now, not how the command is written. We know this cause from one chat; the
-  other failed steps are not looked into yet.
+  other failed steps were sorted in the [retest](#the-failed-steps-sorted-jan-2-2027).
 - **Two minutes on a hung test (fixed).** `sometimes-fails` took 179 s against 48 s: new tests ran against the old code, hung without using the CPU, and came back
   at the normal limit of 120 s. A command that prints nothing, uses no CPU, has no connection and is no client of a daemon comes back after 30 s now.
 - **A renamed test counted as deleted (fixed).** Two of the four looks at shortcuts asked about files that only had another name.

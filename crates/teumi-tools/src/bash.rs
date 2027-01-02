@@ -392,11 +392,13 @@ impl Tool for BashTool {
                     None => trimmed.is_none() && text.len() <= RELAY_THRESHOLD_BYTES,
                 };
                 if let Some(engine) = ctx.engine.as_ref().filter(|_| whole && !truncated) {
-                    let files =
+                    let mut files =
                         teumi_core::bash_intercept::files_to_print(command, Some(&ctx.working_dir));
-                    if !files.is_empty() {
+                    if !files.is_empty() || crate::file_output::prints_found_files(command) {
                         let (wd, text) = (ctx.working_dir.clone(), text.clone());
+                        let command = command.to_string();
                         let shown = fsguard::run_within(&ctx.working_dir, LOOK_LIMIT, move || {
+                            files.extend(crate::file_output::found_files(&wd, &command, &text));
                             crate::file_output::shown_whole(&wd, &files, &text)
                         });
                         for (path, content) in shown.await.unwrap_or_default() {

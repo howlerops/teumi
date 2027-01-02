@@ -55,9 +55,10 @@ const STUCK_TESTS: Duration = Duration::from_secs(10);
 const STUCK_TESTS: Duration = Duration::from_millis(500);
 
 /// How long a command may be idle whose work cannot be elsewhere, by what is
-/// known of it: how long it took before, and how long tests like its own took.
+/// known of it: how long it took before, and how long tests like its own took,
+/// since no pause in those was longer.
 pub fn patience(took: Option<Duration>, tests_took: Option<Duration>) -> Duration {
-    let tests = tests_took.map(|took| (took * 3).clamp(STUCK_TESTS, STUCK));
+    let tests = tests_took.map(|took| took.clamp(STUCK_TESTS, STUCK));
     tests.unwrap_or(STUCK).max(took.unwrap_or_default())
 }
 
