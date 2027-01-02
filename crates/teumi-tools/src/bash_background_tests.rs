@@ -213,6 +213,44 @@ async fn a_command_that_hangs_is_given_back_long_before_its_time_is_up() {
     jobs::forget(session);
 }
 
+/// Tests that ended in a moment before, and now one waits for what never
+/// comes, as a new test does on the old code: nobody waits long for that.
+#[cfg(unix)]
+#[tokio::test]
+async fn tests_that_hang_come_back_sooner_once_it_is_known_how_long_tests_take() {
+    let dir = tempdir().unwrap();
+    let (ctx, session) = ctx(dir.path());
+    let runner = dir.path().join("pytest");
+    std::fs::write(&runner, "#!/bin/sh\n[ -z \"$1\" ] || read line < \"$1\"\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(&runner, mode).unwrap();
+    let hangs = json!({"command": "[ -p p ] || mkfifo p; for i in 1 2; do ./pytest p; done"});
+
+    let started = std::time::Instant::now();
+    let out = bash(&ctx, hangs.clone()).await;
+    let unknown = started.elapsed();
+    assert!(out.content.contains("background as bg1"), "{out:?}");
+    assert!(!out.content.contains("tests here ended"), "{out:?}");
+
+    let out = bash(&ctx, json!({"command": "./pytest"})).await;
+    assert!(out.content.contains("exit code: 0"), "{out:?}");
+    let started = std::time::Instant::now();
+    let out = bash(&ctx, hangs).await;
+    let known = started.elapsed();
+    assert!(
+        out.content.contains("(tests here ended within 1 s before)"),
+        "{out:?}"
+    );
+    assert!(
+        known + Duration::from_millis(500) < unknown,
+        "{known:?} {unknown:?}"
+    );
+    // Something else that waits is given its time.
+    let out = bash(&ctx, json!({"command": "read line < p"})).await;
+    assert!(!out.content.contains("tests here ended"), "{out:?}");
+    jobs::forget(session);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_silent_command_at_work_and_one_that_sleeps_run_on() {

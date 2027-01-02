@@ -223,6 +223,54 @@ pub(crate) fn read_gate_message(raw_path: &str, resolved: &Path, why: &str) -> S
     )
 }
 
+/// Entries looked at, and time spent, to find a file that is gone.
+const LOST_ENTRIES: usize = 5_000;
+const LOST_TIME: Duration = Duration::from_secs(1);
+/// A larger file is not read to see whether it is the one.
+const LOST_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Why `path` could not be read. When it is not there, also where it went: the
+/// user moves files between two messages, and the model would have to search.
+pub(crate) fn cannot_read(ctx: &ToolCtx, path: &Path, error: &std::io::Error) -> String {
+    let gone = (error.kind() == std::io::ErrorKind::NotFound).then(|| where_it_went(ctx, path));
+    let gone = gone.flatten().unwrap_or_default();
+    format!("cannot read {}: {error}{gone}", path.display())
+}
+
+fn where_it_went(ctx: &ToolCtx, path: &Path) -> Option<String> {
+    let engine = ctx.engine.as_ref();
+    let same = engine.and_then(|e| e.tools.read_gate.held_by(ctx.session_id, path));
+    let until = std::time::Instant::now() + LOST_TIME;
+    let walk = walk_builder_with(&ctx.working_dir, |_| true).build();
+    let walk = walk
+        .flatten()
+        .take(LOST_ENTRIES)
+        .take_while(|_| std::time::Instant::now() < until);
+    let shown = |file: &Path| {
+        let file = file.strip_prefix(&ctx.working_dir).unwrap_or(file);
+        format!("`{}`", file.display())
+    };
+    let mut named = Vec::new();
+    for entry in walk {
+        let size = entry
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        let Some(size) = size else { continue };
+        let file = entry.path();
+        let is_it =
+            || (1..=LOST_MAX_BYTES).contains(&size) && same.as_ref().is_some_and(|same| same(file));
+        if is_it() {
+            return Some(format!("; what it held is in {} now", shown(file)));
+        }
+        if named.len() < 3 && file.file_name() == path.file_name() {
+            named.push(shown(file));
+        }
+    }
+    (!named.is_empty()).then(|| format!("; there is {}", named.join(", ")))
+}
+
 pub(crate) fn opt_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
         .and_then(Value::as_f64)

@@ -6,7 +6,8 @@
 //! refuses the whole edit and leaves the file untouched.
 
 use crate::common::{
-    arg_str, check_change, check_write_path, opt_usize, read_gate_message, resolve_path, tool_err,
+    arg_str, cannot_read, check_change, check_write_path, opt_usize, read_gate_message,
+    resolve_path, tool_err,
 };
 use crate::reduce::reduce_output;
 use crate::validate::validate_args;
@@ -155,13 +156,7 @@ impl Tool for EditLinesTool {
         let _turn = crate::common::turn_to_change(&path).await;
         let content = match tokio::fs::read_to_string(&path).await {
             Ok(content) => content,
-            Err(e) => {
-                return Ok(tool_err(
-                    NAME,
-                    format!("cannot read {}: {e}", path.display()),
-                    MAX_BYTES,
-                ))
-            }
+            Err(e) => return Ok(tool_err(NAME, cannot_read(ctx, &path, &e), MAX_BYTES)),
         };
 
         let pieces: Vec<&str> = content.split_inclusive('\n').collect();

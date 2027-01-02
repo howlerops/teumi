@@ -233,17 +233,23 @@ fn results_of_cut_off_calls(events: &[SessionEvent]) -> Vec<SessionEvent> {
             _ => false,
         };
     }
-    // A log from before starts were noted says nothing about them.
-    let noted = events.iter().rev().any(|event| match event {
-        SessionEvent::ToolStarted { .. } => true,
+    // Only a version that notes starts tells by their absence that a call
+    // never began. A session goes from one version to another and back, so
+    // the newest trace counts: it is that of the turn with the calls.
+    let made_by = events.iter().rev().find_map(|event| match event {
         SessionEvent::TurnTrace {
             harness_version, ..
-        } => {
-            harness_version == env!("CARGO_PKG_VERSION")
-                || teumi_types::update::parse_version(harness_version) > Some(NOTES_NO_STARTS)
-        }
-        _ => false,
+        } => Some(harness_version),
+        _ => None,
     });
+    let noted = match made_by {
+        _ if !started.is_empty() => true,
+        Some(version) => {
+            version == env!("CARGO_PKG_VERSION")
+                || teumi_types::update::parse_version(version) > Some(NOTES_NO_STARTS)
+        }
+        None => (events.iter()).any(|e| matches!(e, SessionEvent::ToolStarted { .. })),
+    };
     let cut_off = message.tool_calls.iter();
     let cut_off = cut_off.filter(|call| !answered.contains(&call.id));
     cut_off
@@ -7556,7 +7562,8 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             | SessionEvent::ToolStarted { .. }
             | SessionEvent::Steered {}
             | SessionEvent::CommandStarted { .. }
-            | SessionEvent::Changes { .. } => {}
+            | SessionEvent::Changes { .. }
+            | SessionEvent::Unknown(_) => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } | SessionEvent::LongMessagesCut { .. } => {}
             SessionEvent::Rewound { note, .. } => {

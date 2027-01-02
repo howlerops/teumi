@@ -14,6 +14,7 @@
 //! `teumi_core::bash_intercept::file_prints`).
 
 use ignore::overrides::OverrideBuilder;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use teumi_core::bash_intercept::{FilePrint, PrintKind};
@@ -225,6 +226,45 @@ pub fn cap_file_output(
 /// Files looked for in one output.
 const MAX_SHOWN: usize = 50;
 
+/// Entries of the project looked at for the names of printed files.
+const MAX_LOOKED_AT: usize = 5_000;
+
+/// Whether a command may print files that it finds by itself.
+pub fn prints_found_files(command: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    let prints = |w: &str| matches!(w, "cat" | "head" | "tail" | "sed" | "awk" | "nl");
+    let finds =
+        command.contains(['$', '`']) || command.contains("xargs") || command.contains("-exec");
+    finds && command.split(|c| !word(c)).any(prints)
+}
+
+/// The project files that a command may have printed without naming them to the
+/// program that prints: `find . -name a.py | xargs cat -n`, `for f in $(git
+/// ls-files src); do echo "$f"; cat "$f"; done`. Their names stand in the
+/// command or in its output; whether they were shown whole, [`shown_whole`]
+/// tells by their text.
+pub fn found_files(dir: &Path, command: &str, output: &str) -> Vec<String> {
+    if !prints_found_files(command) {
+        return Vec::new();
+    }
+    let named: HashSet<&str> = [command, output]
+        .iter()
+        .flat_map(|text| text.split(|c: char| c.is_whitespace() || "/'\"`:;()".contains(c)))
+        .collect();
+    let walk = crate::common::walk_builder_with(dir, |_| true).build();
+    let files = walk.flatten().take(MAX_LOOKED_AT).filter(|entry| {
+        entry.file_type().is_some_and(|kind| kind.is_file())
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| named.contains(name))
+    });
+    let files = files.take(MAX_SHOWN);
+    files
+        .map(|entry| entry.path().display().to_string())
+        .collect()
+}
+
 /// The files among `names` (globs in the last part allowed) whose text stands
 /// whole in `output`, plain or as `cat -n` numbers it, with that text.
 pub fn shown_whole(dir: &Path, names: &[String], output: &str) -> Vec<(PathBuf, String)> {
@@ -332,6 +372,40 @@ mod tests {
         // Neither the first line alone nor a part of longer lines will do.
         for output in ["one", "none\ntwo", "one\ntwo more", ""] {
             assert!(shown(&["a.js", "empty.js", "gone.js"], output).is_empty());
+        }
+    }
+
+    #[test]
+    fn files_that_a_command_finds_by_itself_are_known_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        for name in ["store.py", "src/other.py", "last.py"] {
+            std::fs::write(dir.path().join(name), "x = 1\n").unwrap();
+        }
+        let found = |command: &str, output: &str| {
+            let found = found_files(dir.path(), command, output).into_iter();
+            let mut found: Vec<String> = found
+                .map(|path| path.rsplit('/').next().unwrap().to_string())
+                .collect();
+            found.sort();
+            found
+        };
+        let find = "find . -name store.py -not -path '*/node_modules/*' | xargs cat -n";
+        assert_eq!(found(find, "     1\tx = 1\n"), ["store.py"]);
+        assert_eq!(
+            found("find . -name store.py -exec cat {} +", "x = 1"),
+            ["store.py"]
+        );
+        let each = "for f in $(git ls-files); do echo \"== $f\"; cat \"$f\"; done";
+        let output = "== src/other.py\nx = 1\n== store.py\nx = 1\n";
+        assert_eq!(found(each, output), ["other.py", "store.py"]);
+        // Nothing is printed, or the files are named as they are.
+        for command in [
+            "find . -name store.py",
+            "cat store.py",
+            "echo $HOME store.py",
+        ] {
+            assert!(found(command, "store.py\n").is_empty(), "{command}");
         }
     }
 

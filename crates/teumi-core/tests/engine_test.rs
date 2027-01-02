@@ -581,6 +581,15 @@ fn resume_engine(provider: Arc<dyn ModelProvider>, store: Arc<InMemoryStore>) ->
 /// with `after` in the log behind it, goes on with "keep going": what the
 /// model gets for each call, in the order it gets them, and the session.
 async fn after_a_cut(calls: &[(&str, &str)], after: Vec<SessionEvent>) -> Vec<(String, String)> {
+    after_a_cut_later_on(Vec::new(), calls, after).await
+}
+
+/// The same, with `before` in the log in front of it.
+async fn after_a_cut_later_on(
+    before: Vec<SessionEvent>,
+    calls: &[(&str, &str)],
+    after: Vec<SessionEvent>,
+) -> Vec<(String, String)> {
     let store = Arc::new(InMemoryStore::new());
     let id = store.create_session("interrupted").await.unwrap().id;
     let mut asks = teumi_core::Message::assistant("");
@@ -598,7 +607,8 @@ async fn after_a_cut(calls: &[(&str, &str)], after: Vec<SessionEvent>) -> Vec<(S
         parent_id: None,
         message: asks,
     };
-    for event in [task, asks].into_iter().chain(after) {
+    let cut = [task, asks].into_iter().chain(after);
+    for event in before.into_iter().chain(cut) {
         store.append(id, &event).await.unwrap();
     }
     let provider = Arc::new(MockProvider::new().then_text("one").then_text("two"));
@@ -673,11 +683,8 @@ async fn a_cut_off_call_of_an_older_log_may_have_run() {
     assert!(told[1].1.contains(CHANGED_NOTHING), "{told:?}");
 }
 
-/// Stopped while the first call of a session waits for an answer: no start is
-/// noted yet, and the version in the log says that one would have been.
-#[tokio::test]
-async fn a_call_cut_off_at_its_question_changed_nothing() {
-    let trace = |version: &str| SessionEvent::TurnTrace {
+fn trace(version: &str) -> SessionEvent {
+    SessionEvent::TurnTrace {
         turn: 1,
         harness_version: version.into(),
         provider: "mock".into(),
@@ -689,10 +696,31 @@ async fn a_call_cut_off_at_its_question_changed_nothing() {
         verifier: None,
         failure_label: None,
         tool_timings: Vec::new(),
-    };
+    }
+}
+
+/// Stopped while the first call of a session waits for an answer: no start is
+/// noted yet, and the version in the log says that one would have been.
+#[tokio::test]
+async fn a_call_cut_off_at_its_question_changed_nothing() {
     for (version, says) in [("0.1.20", MAY_HAVE_RUN), ("0.1.22", CHANGED_NOTHING)] {
         let told = after_a_cut(&[("c1", "write")], vec![trace(version)]).await;
         assert!(told[0].1.contains(says), "{version}: {told:?}");
+    }
+}
+
+/// A session goes from one version to another: the version that made the calls
+/// says what a missing start means, not one from earlier in the log.
+#[tokio::test]
+async fn a_cut_off_call_goes_by_the_version_that_made_it() {
+    let cases = [
+        ("0.1.22", "0.1.21", MAY_HAVE_RUN),
+        ("0.1.21", "0.1.22", CHANGED_NOTHING),
+    ];
+    for (earlier, newest, says) in cases {
+        let before = vec![trace(earlier), started("c0")];
+        let told = after_a_cut_later_on(before, &[("c1", "bash")], vec![trace(newest)]).await;
+        assert!(told[0].1.contains(says), "{earlier}, {newest}: {told:?}");
     }
 }
 

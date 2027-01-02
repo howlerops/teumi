@@ -261,6 +261,7 @@ fn render_events<'a>(
             | SessionEvent::Changes { .. }
             | SessionEvent::OutputDropped { .. }
             | SessionEvent::LongMessagesCut { .. }
+            | SessionEvent::Unknown(_)
             | SessionEvent::Usage { .. } => {}
         }
     }
