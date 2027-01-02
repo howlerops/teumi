@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use crate::wake::{ArmedWake, LoopStep};
 use async_trait::async_trait;
 use teumi_core::instances::{self, ClaimError, ServerRecord, SessionLease};
+use teumi_core::lessons;
 use teumi_core::permissions::{Rule, RuleEffect, RuleSet};
 use teumi_core::secrets::SessionSecrets;
 use teumi_core::{
@@ -74,7 +75,7 @@ pub fn default_approval_timeout() -> Option<std::time::Duration> {
     }
 }
 
-fn unix_ms_now() -> u64 {
+pub(crate) fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1284,8 +1285,15 @@ impl SessionHandle {
     /// from the run itself, so they skip that check.
     pub fn approve_gate(&self, call: &ToolCall, agent: Option<&str>) -> bool {
         // `/init` and `/learn` ask before each write, whatever was allowed,
-        // and so does a run that wants the user's screen.
-        let always = call.name == teumi_core::screen::ASK
+        // and so does a run that wants the user's screen or saves a lesson.
+        let lesson = call.name == lessons::ASK;
+        // The work is done: no message waits for this, and nobody is asked who
+        // is not there.
+        if lesson && (self.tx.receiver_count() == 0 || !lock(&self.queue).is_empty()) {
+            teumi_core::note_approval_denial(teumi_core::ApprovalDenial::NotShown);
+            return false;
+        }
+        let always = asks_the_owner(&call.name)
             || teumi_core::instructions::asks_first(Some(self.id), &call.name, &call.arguments);
         if !always
             && agent.is_none()
@@ -1294,7 +1302,10 @@ impl SessionHandle {
         {
             return true;
         }
-        let approval_timeout = self.approval_timeout();
+        let approval_timeout = match (self.approval_timeout(), lesson) {
+            (wait, false) => wait,
+            (wait, true) => Some(wait.map_or(lessons::WAIT, |wait| wait.min(lessons::WAIT))),
+        };
         let deadline_ms =
             approval_timeout.map(|t| unix_ms_now().saturating_add(t.as_millis() as u64));
         let request_id = format!("req-{}", Uuid::new_v4());
@@ -1394,11 +1405,11 @@ impl SessionHandle {
         allowed
     }
 
-    /// Whether the waiting request is for the use of the user's screen.
-    pub(crate) fn asks_for_screen(&self, request_id: &str) -> bool {
-        lock(&self.live_approval)
-            .iter()
-            .any(|p| p.request_id == request_id && p.call.name == teumi_core::screen::ASK)
+    /// The waiting request, when it is one of [`asks_the_owner`].
+    pub(crate) fn asked_of_owner(&self, request_id: &str) -> Option<String> {
+        let asked = lock(&self.live_approval);
+        let it = asked.iter().find(|p| p.request_id == request_id)?;
+        asks_the_owner(&it.call.name).then(|| it.call.name.clone())
     }
 
     /// Whether the patch newly lets runs use the user's screen unasked.
@@ -1434,10 +1445,10 @@ impl SessionHandle {
         let respond = lock(&self.pending)
             .remove(request_id)
             .ok_or_else(|| format!("unknown or already-resolved request id {request_id}"))?;
-        // A yes to the use of the screen is for that and for this run.
+        // A yes to one of these is for that one and nothing wider.
         let decision = match decision {
             Decision::Deny => decision,
-            _ if self.asks_for_screen(request_id) => Decision::AllowOnce,
+            _ if self.asked_of_owner(request_id).is_some() => Decision::AllowOnce,
             _ => decision,
         };
         if decision == Decision::AllowAll {
@@ -3562,12 +3573,18 @@ impl SessionHub {
         self.remove(&id);
     }
 
-    /// Whether the request, in `scope` or in any session, is for the use of
-    /// the user's screen.
-    pub(crate) fn asks_for_screen(&self, scope: Option<SessionId>, request_id: &str) -> bool {
+    /// The request, in `scope` or in any session, when only the owner of this
+    /// computer may say yes to it: the name of its call.
+    pub(crate) fn asked_of_owner(
+        &self,
+        scope: Option<SessionId>,
+        request_id: &str,
+    ) -> Option<String> {
         let sessions = lock(&self.inner.sessions);
-        let mut handles = sessions.values();
-        handles.any(|h| scope.is_none_or(|id| id == h.id) && h.asks_for_screen(request_id))
+        let mut handles = sessions
+            .values()
+            .filter(|h| scope.is_none_or(|id| id == h.id));
+        handles.find_map(|h| h.asked_of_owner(request_id))
     }
 
     /// Apply an approval decision wherever the request lives (first
@@ -3661,7 +3678,16 @@ fn notify_name(session: SessionId, title: Option<&str>) -> String {
 /// Notify text for a pending approval: `approval needed: <tool name>`. The
 /// tool's arguments never go here: the text becomes a phone push.
 pub(crate) fn notify_approval_text(tool: &str) -> String {
-    format!("approval needed: {tool}")
+    match tool {
+        teumi_core::lessons::ASK => "done, with a question: remember a fix?".into(),
+        _ => format!("approval needed: {tool}"),
+    }
+}
+
+/// Calls that stand for a question of Teumi's own, asked whatever the run may
+/// do. Its yes is for one thing, and not for a guest to give.
+fn asks_the_owner(call: &str) -> bool {
+    matches!(call, teumi_core::screen::ASK | teumi_core::lessons::ASK)
 }
 
 /// Notify text for a failed run: its first error line, cut to 120 chars.

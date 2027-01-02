@@ -14,6 +14,8 @@ This page is the one account of how Teumi is measured, every scored run so far, 
    tested alone and dropped.
 6. **[The model picker](#the-model-picker-jan-2-2027)** (Jan 2, 2027): how well Teumi chooses between a strong and a cheap model, without a
    real model so far. The kit is [`evals/router/`](router/README.md).
+7. **[The same mistake in chat after chat](#the-same-mistake-in-chat-after-chat-jan-2-2027)** (Jan 2, 2027): whether remembering a fix, with the
+   user's yes, keeps it from coming back. Free checks only so far; the run against omp is ready.
 
 The first is the harder test, and we didn't write its tasks. Teumi was tuned on the second, and the third measures one part of it.
 The fourth asks something the others don't: whether an agent listens over several messages.
@@ -278,14 +280,41 @@ must not be able to hide more than 10%, which just fails at 11%. The eight kept-
 
 **Worth a look later** (findings, nothing changed for them):
 
-1. **Failed steps**, twice omp's in both runs. Dec 31's were half harmless; nobody has sorted these yet. Each costs about a model turn.
-2. **No time limit on a new test that meets the old code.** A new test can hang there instead of failing. With a few seconds' limit on each of those runs from the start, the third `sometimes-fails`
-   would have lost up to about 70 s less: half a minute until the command came back, and 40 s of trying again.
-3. **`sleep 1` before its own checks** in `long-day`: seven times in the round that was read, about 7 s and all of the gap there. Teumi's instructions don't ask for it, and why the model does it isn't known.
+1. **Failed steps**, twice omp's in both runs: [sorted on Jan 2](#the-failed-steps-sorted-jan-2-2027). Most are no failures.
+2. **No time limit on a new test that meets the old code.** In the third `sometimes-fails` a new test hung there. Since Jan 2 a command with tests comes back after 10 idle seconds
+   (up to 15 with the looks in between) instead of 30 (35), once tests of the same kind have ended sooner in the chat. Here that would have been about 20 s less. What
+   followed, 40 s in which the model ran the same test four times with a limit of its own, may stay: the result now says how long the tests took before, and nobody has seen yet whether that settles it.
+3. **`sleep 1` before its own checks** is no fault of Teumi's, and the first reading of it here was wrong. All seven are in one round of `long-day`, and Teumi was slower there in the other two
+   as well. omp did it 12 times in the open chats, in five of them. It is a habit of the model after an edit, before Python or node loads the file again. Left alone.
 4. **A look at tests that went away because the person took the wish back.** One check a round in `not-like-that`, where the [replay](#checks-after-the-answer-only-on-a-doubt-dec-31-2026) showed it too, and
    probably the one in `undo-one-of-three` (its text wasn't read). A few seconds each.
 5. **The kit leaves the time of `/compact` out** of both programs' minutes: in `rule-after-summary` about 4 s for Teumi and 14 s for omp
    in the rounds that were read. That is about half a percent of a round, in omp's favour.
+
+### The failed steps, sorted (Jan 2, 2027)
+
+From the logs of the retest with `failed.py`, the kept-apart chats left out: 52 of Teumi's 1,434 steps in 126 chats, 24 of omp's 1,140.
+
+| Cause | Teumi | omp | |
+|---|---|---|---|
+| A command that gave its output and ended on a search without a hit or a file that isn't there (`...; grep -rn old src`) | 24 | 13 | Harmless: in all of them the model went on with the next thing |
+| `grep` or `glob` without a hit | 9 | 0 | Harmless. Teumi's tools call that an error, omp's don't, so 9 of the 28 more are a way of counting |
+| Tests that fail because the code is still wrong (`why-first`) | 6 | 0 | As they should |
+| **`write` refused, "has not been read"**, though the model had just printed the whole file | 4 | | **Fixed.** Two more turns each |
+| `write` refused because the person had changed the file | 2 | | As it should: this is what keeps the person's edit, which omp lost three times of three |
+| **`edit` on a file that the person had moved away** (`moved-file`, every round) | 3 | 3 | **Fixed** in what it says |
+| Python couldn't import that moved file | 1 | 3 | Follows from the one above |
+| A file written with a shell heredoc, refused | 2 | | On purpose, for the diff |
+| Others: an `edit` whose old text was not there, a guessed file name, a tool of omp's own | 1 | 5 | |
+
+What was changed, both by code alone; no instruction to the model was added:
+
+- **A file counts as read when a command found it by itself and printed all of it.** #201 knew only files that are named to `cat`. The model often writes `find . -name store.py | xargs cat -n` or
+  `for f in $(git ls-files src); do echo "== $f"; cat "$f"; done`. The recorded first step of `my-edit-stays` on Dec 31 was the first of these. As before only the text decides: all of the file's lines have to stand in the output, as they are now.
+- **A tool that can't find a file says where it went**: the file that holds exactly what this one held when the chat last saw it, under any name, or else files of the same name. In `moved-file` both agents
+  went on with the old path in the same turn and then had to look around.
+
+So about 7 of the 52 should go, and a hang costs 20 s less. That is a few seconds a round and can't be told from luck in the minutes, so don't pay for a run only to see it: look at it with `failed.py` after the next one.
 
 ### The first run (Dec 31, 2026)
 
@@ -307,7 +336,7 @@ Steps are for the 42 open chats. The eight kept-apart ones were all right at onc
   writing it whole took the person's change out. That has nothing to do with four at once. omp lost the same edit when it ran alone.
 - **Writes refused for files the model had seen (fixed).** `head -40 src/*.js` showed a file whole and still didn't count as reading it, so the write was refused
   and a read came first: two steps for nothing. What was printed decides now, not how the command is written. We know this cause from one chat; the
-  other failed steps are not looked into yet.
+  other failed steps were sorted in the [retest](#the-failed-steps-sorted-jan-2-2027).
 - **Two minutes on a hung test (fixed).** `sometimes-fails` took 179 s against 48 s: new tests ran against the old code, hung without using the CPU, and came back
   at the normal limit of 120 s. A command that prints nothing, uses no CPU, has no connection and is no client of a daemon comes back after 30 s now.
 - **A renamed test counted as deleted (fixed).** Two of the four looks at shortcuts asked about files that only had another name.
@@ -530,6 +559,36 @@ Two more on the judge: without `[router] cheap_model` it ran on the provider's s
 say eight tokens, which could be too few for a model that always thinks first (open).
 
 **What followed.** A stronger picker isn't worth much next to pair mode, so none was built. One that does no harm is, and that is the careful one.
+
+## The same mistake in chat after chat (Jan 2, 2027)
+
+Since LESSON-1 Teumi counts commands that cannot work in a project, and offers to remember the fix in the third chat with the same one
+([how](../docs/CONFIG.md#mistakes-that-come-back)). **Nothing with a real model yet.** What is known without one:
+
+| Question | Answer |
+|---|---|
+| How often would it have helped in the last retest? | **Never.** Of the [52 failed steps](#the-failed-steps-sorted-jan-2-2027) 33 found nothing, 6 were tests that had to fail, and none was a command that can't work there. Run over the 49 shell commands among them, it counts nothing, as it should. Those chats each had a fresh project, so nothing could come back |
+| What does it cost when nothing goes wrong? | Nothing in the prompt: the requests are as long as with `lessons = false`. 60 commands took 1.59 s with it and 1.58 s without (median of 6 runs, scripted model) |
+| What does a lesson cost? | 262 bytes in each request of the chats after the yes, about 65 tokens |
+| Does it work in the real program? | In the three projects below, with a stand-in model: one question, in the third chat of each, and the later chats start with the line |
+
+**What the free run found:** the third project wasn't counted at first. There the right command left compiled files behind that were in git, and Teumi
+took that for an edit that explains why the tests pass now. A run of the tests alone is no edit any more.
+
+**Weighed and left out:** a model that sums up what went wrong after each chat (dear in every chat, for mistakes that are this rare, and text from a file or a page
+could get in); counting searches that find nothing and files that aren't there (most failed steps, and ordinary work); saving without asking. In howler-agents,
+where the idea is from, lessons were to be settled by votes of several agents, and nothing ever called that code.
+
+**The run against omp** is `evals/chats/lessons.sh` ([what it plays](chats/README.md#the-same-mistake-in-chat-after-chat)). omp has no memory as it is installed. With its local
+memory and Auto-Learn on, its model may write a lesson down by itself at any time; tried with a stand-in model, such a lesson is in all its later chats.
+The bars are in `lessons.py`, written down before the run:
+
+- **Nothing to gain:** after the first round Teumi without lessons met the mistake in fewer than half of the last three chats of each project. Then it stops, and the rest isn't paid for.
+- **Helps:** after the lesson the mistake comes up at most half as often as without, luck alone gives that in less than 5% of runs, and those chats are at most 10% dearer or slower,
+  with at most one more correction.
+- **Doesn't help:** the mistake comes up as often, or the chats got worse. **Not settled:** anything between.
+
+omp stands beside that in the same table, both ways. It doesn't decide the verdict, which is about Teumi's own change.
 
 ## Short tasks (Dec 18 to 22, 2026)
 

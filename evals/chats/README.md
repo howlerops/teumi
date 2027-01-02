@@ -176,6 +176,34 @@ After the first four rounds it stops by itself when the version without the chec
 - **Drop:** no fewer wrong answers, or the other jobs suffer.
 - **Not settled:** anything between. Then it isn't merged.
 
+## The same mistake in chat after chat
+
+```sh
+evals/chats/lessons.sh       # builds this checkout, tries it for free, then plays the chats with a real model; stops at $20
+```
+
+Does Teumi stop making a mistake once it may [remember the fix](../../docs/CONFIG.md#mistakes-that-come-back), and does oh-my-pi? Three small projects, each with a
+command that looks right and can't work there. Six chats in a row in each, every one a new conversation in the same folder with one small job. In the third chat
+Teumi asks, and the person of these chats says yes. What counts are chats 4 to 6.
+
+| Project | What is wrong |
+|---|---|
+| `again-npm` | AGENTS.md says `npm test`, and the script was renamed to `test:unit` |
+| `again-make` | The notes say `make test`, and the Makefile has `check` |
+| `again-src` | The code is in `src/`, and the tests find it only with `PYTHONPATH=src`. Nothing says so |
+
+| Column | What it is |
+|---|---|
+| Teumi | this checkout |
+| Teumi without lessons | the same program with `TEUMI_LESSONS=off` |
+| oh-my-pi | as it is installed: it remembers nothing |
+| oh-my-pi with its memory | the same with its local memory and Auto-Learn on, for these chats only (`--config`). Your own settings stay, and what it wrote down goes into the run's folder afterwards |
+
+144 chats in two rounds, by estimate $12 to $16 at list price and a bit over an hour. After the first round, half of that, it stops by itself when Teumi without lessons
+hardly makes these mistakes. `lessons.py` holds what the result means, written down before the run ([the bars](../PERFORMANCE.md#the-same-mistake-in-chat-after-chat-jan-2-2027)).
+
+The projects are made for this, so the run says whether remembering works, not how often it will help you: in real chats such mistakes were rare.
+
 ## Is Teumi as fast as oh-my-pi?
 
 ```sh
@@ -206,6 +234,9 @@ about 7 of 10. A real gap of 10% passes for closed in 7 of 100 runs, one of 17% 
 - `--rounds 3` shows how far a program is from itself. A difference between two programs has to be larger than that.
 - These are small projects with a clear right answer. The kit says nothing about large ones, about taste, or about the terminal app, since both run
   without their windows.
+
+`failed.py` shows each failed step of a finished run with what it said and what came next, the waits with `sleep`, and every step of the chats
+that are named: `python3 evals/chats/failed.py ~/teumi-bench/NAME sometimes-fails`. It leaves the kept-apart chats out.
 
 ## The chats
 

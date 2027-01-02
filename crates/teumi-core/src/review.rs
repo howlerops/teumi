@@ -1021,6 +1021,22 @@ pub fn is_test_command(command: &str) -> bool {
         .any(|words| segment_runs_tests(words))
 }
 
+/// What runs the tests in a command line, by program (`node`, `cargo`); also
+/// inside a loop, a condition or a subshell.
+pub fn test_runners(command: &str) -> Vec<String> {
+    const IN_FRONT: [&str; 9] = ["do", "then", "else", "if", "while", "until", "!", "{", "("];
+    let mut runners = Vec::new();
+    for words in command_segments(command) {
+        let words: Vec<&str> = (words.iter().map(|w| w.trim_start_matches(['(', '`'])))
+            .skip_while(|w| w.is_empty() || IN_FRONT.contains(w) || w.contains('='))
+            .collect();
+        let named = |w: &&str| program(w).to_string();
+        let runner = words.first().map(named);
+        runners.extend(runner.filter(|r| segment_runs_tests(&words) && !runners.contains(r)));
+    }
+    runners
+}
+
 /// Whether a bash command line is a verification-like command: a test run
 /// (see [`is_test_command`]) or a build, typecheck or lint. The engine's
 /// finish gate treats a passing one after the last file change as the
@@ -1610,6 +1626,23 @@ mod tests {
             assert_eq!(texts(&f), vec![NO_TEST], "answer: {answer}");
             assert_eq!(f[0].severity, Severity::P2);
             assert_eq!(f[0].path, None);
+        }
+    }
+
+    #[test]
+    fn what_runs_the_tests_is_named_wherever_it_stands() {
+        for (command, runners) in [
+            ("node --test", &["node"][..]),
+            ("cp a b; node --test x.js; cp b a", &["node"]),
+            ("for i in 1 2 3; do node --test || exit 1; done", &["node"]),
+            (
+                "if ! (CI=1 ./bin/pytest -q); then go test ./...; fi",
+                &["pytest", "go"],
+            ),
+            ("cargo test && cargo test -p x", &["cargo"]),
+            ("node build.js && ls tests", &[]),
+        ] {
+            assert_eq!(test_runners(command), runners, "{command}");
         }
     }
 

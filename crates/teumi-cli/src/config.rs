@@ -37,6 +37,10 @@ pub struct Config {
     /// nor stopped ([`teumi_core::EngineConfig::stuck_check`]).
     #[serde(default)]
     pub stuck_check: Option<bool>,
+    /// `lessons = false`: commands that cannot work in a project are not
+    /// counted over its chats, and no fix is offered to remember
+    /// ([`teumi_core::EngineConfig::lessons`]).
+    pub lessons: Option<bool>,
     /// Verify-failure escalation model id (engine `escalate_on_check_failure`):
     /// when the finish gate exhausts its feedback rounds with verification
     /// still failing, the run gets ONE extra model turn on this model whose

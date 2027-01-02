@@ -3,7 +3,7 @@ import random
 
 import kit
 
-SHOWN = {"teumi": "Teumi", "omp": "oh-my-pi", "teumi2": "Teumi, second build", "teumi3": "Teumi, plans not reviewed"}
+SHOWN = {"teumi": "Teumi", "omp": "oh-my-pi", "teumi2": "Teumi, second build", "teumi3": "Teumi, plans not reviewed", "teumi4": "Teumi without lessons", "omp2": "oh-my-pi with its memory"}
 ALONE, BESIDE = "one at a time", "at the same time"
 
 
@@ -72,7 +72,7 @@ def table(rows, agents):
         out.append("| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %.0f | %d | %s | %s | %d%% | $%.2f%s |" % (
             shown(a), len(mine), s(lambda r: r["first_time"]), s(lambda r: r["right"] and not r["first_time"]), s(lambda r: not r["right"]), s(lambda r: r["corrections"]), s(lambda r: len(r["rules_broken"])), s(lambda r: r["quiet_broken"]),
             s(lambda r: len(r["files_wrong"])), s(lambda r: len(r["files_left"])), s(lambda r: r["seconds"]) / 60, s(lambda r: r.get("turns", 0)), count(read + new + s(lambda r: r.get("output", 0))), count(s(lambda r: r.get("output", 0))), round(100 * read / max(read + new, 1)),
-            s(lambda r: r.get("usd", 0)), " to $%.2f" % s(lambda r: r.get("most", 0)) if a != "omp" else ""))
+            s(lambda r: r.get("usd", 0)), " to $%.2f" % s(lambda r: r.get("most", 0)) if not a.startswith("omp") else ""))
     return out
 
 

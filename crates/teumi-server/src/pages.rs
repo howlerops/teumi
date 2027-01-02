@@ -386,6 +386,17 @@ fn memory(engine: &Engine) -> String {
         Some(root) => {
             out.push_str("\n# remembered about this project\n");
             out.push_str(&facts(MemoryStore::for_workspace(root, dir)));
+            let waiting = teumi_core::lessons::waiting(root, dir);
+            if !waiting.is_empty() {
+                let chats = teumi_core::lessons::CHATS;
+                out.push_str(&format!(
+                    "\n# mistakes it may learn from\n\
+                     not remembered: you are asked once one comes up in {chats} chats\n"
+                ));
+                for line in waiting {
+                    out.push_str(&format!("- {}\n", sanitize_display(&line)));
+                }
+            }
             out.push_str("\n# remembered about you, in every project\n");
             out.push_str(&facts(MemoryStore::for_global(root)));
             out.push_str("\n/memory forget <title> removes one.\n");

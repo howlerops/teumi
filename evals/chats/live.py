@@ -23,7 +23,10 @@ CACHE = os.path.join(ROOT, "cache")
 WORK = os.path.join(ROOT, "work")
 
 
-SETTINGS = {"teumi3": {"TEUMI_PLAN_REVIEW": "off"}}  # what sets an agent apart from another one with the same program
+SETTINGS = {"teumi3": {"TEUMI_PLAN_REVIEW": "off"}, "teumi4": {"TEUMI_LESSONS": "off"}}  # what sets an agent apart from another one with the same program
+
+# What oh-my-pi has to remember a project by, as its settings menu turns it on. Without the last line it would also sum up the person's own old chats.
+OMP_MEMORY = "memory:\n  backend: local\nautolearn:\n  enabled: true\nmemories:\n  maxRolloutsPerStartup: 0\n"
 
 CHECKS = ("Before finishing:", "Before you finish:", "Spec check:")  # how Teumi asks its model to look again once it has answered
 
@@ -53,11 +56,20 @@ class Purse:
             return self.limit - self.done - sum(self.now.values())
 
 
+def omp_homes(home=bench.HOME):
+    """Where oh-my-pi keeps what it writes down."""
+    return [s for s in [os.environ.get("PI_CODING_AGENT_DIR") if home == bench.HOME else None, os.path.join(home, ".omp", "agent"), os.path.join(home, ".pi", "agent")] + glob.glob(os.path.join(home, ".omp", "profiles", "*", "agent")) if s]
+
+
+def omp_notes(run, home=bench.HOME):
+    """What oh-my-pi remembers of the project in `run`, and all skills it wrote by itself: folders in its own home."""
+    return [p for spot in omp_homes(home) for p in glob.glob(os.path.join(glob.escape(spot), "memories", "*%s*" % os.path.basename(run))) + glob.glob(os.path.join(glob.escape(spot), "managed-skills", "*"))]
+
+
 def omp_files(session, home=bench.HOME):
     """The files oh-my-pi keeps of a conversation; helpers have files of their own in a folder beside it."""
-    spots = [os.environ.get("PI_CODING_AGENT_DIR") if home == bench.HOME else None, os.path.join(home, ".omp", "agent"), os.path.join(home, ".pi", "agent")] + glob.glob(os.path.join(home, ".omp", "profiles", "*", "agent"))
-    for spot in spots:
-        found = glob.glob(os.path.join(glob.escape(spot), "sessions", "*", "*_%s*" % session)) if spot else []
+    for spot in omp_homes(home):
+        found = glob.glob(os.path.join(glob.escape(spot), "sessions", "*", "*_%s*" % session))
         if found:
             return found
     return []
@@ -108,10 +120,13 @@ def together(opts):
     return os.path.join(WORK, opts.name) if getattr(opts, "at_once", None) else None
 
 
-def command(kind, path, run, opts):
+def command(kind, path, run, opts, name=""):
     """How each is started: same model, same effort, nothing asked, none of the person's MCP servers."""
     base = bench.launcher(path)
     if kind == "omp":  # it finds a saved chat again only in its own folder, so its sessions go there first
+        if name == "omp2":
+            bench.write(os.path.join(run, "memory.yml"), OMP_MEMORY)
+            base += ["--config", os.path.join(run, "memory.yml")]
         return base + ["--mode", "acp", "--model", "anthropic/" + opts.model, "--thinking", opts.effort, "--auto-approve", "--only-mcp=none"]
     who = ["--provider", "anthropic", "--model", opts.model]
     if opts.pick == "one":
@@ -149,8 +164,10 @@ class Live:
         self.chat, self.name, self.kind, self.run, self.root, self.opts, self.purse, self.home = chat, name, kind, run, root, opts, purse, home
         self.env = dict(surroundings(run, extra), PWD=root, **SETTINGS.get(name, {}))
         guard = bench.fence(run, home, bench.state_paths(home) + [CACHE] + [p for p in [together(opts)] if p]) if fence else []
-        self.cmd = guard + command(kind, path, run, opts)
+        self.cmd = guard + command(kind, path, run, opts, name)
         self.agent = self.session = self.usual = None
+        self.before = []  # the chats of this project that are over
+        self.mine = omp_notes(run, home) if name == "omp2" else []
         self.seen, self.checked = None, 0.0
         self.begin()
 
@@ -162,7 +179,7 @@ class Live:
 
     def paths(self):
         if self.kind == "omp":
-            return omp_files(self.session, self.home)
+            return [p for s in [*self.before, self.session] for p in omp_files(s, self.home)]
         shared = together(self.opts)
         return glob.glob(os.path.join(glob.escape(shared), "%s*" % self.session)) if shared else [os.path.join(self.run, "sessions")]
 
@@ -236,6 +253,12 @@ class Live:
         self.end()
         self.begin()
 
+    def fresh(self):
+        self.end()
+        self.before.append(self.session)
+        self.session = self.usual = None
+        self.begin()
+
     def mode(self, name):
         self.agent.mode(name)
 
@@ -256,6 +279,9 @@ class Live:
                         os.rmdir(os.path.dirname(p))  # only when nothing else is in it
                     except OSError:
                         pass
+        for p in omp_notes(self.run, self.home) if self.name == "omp2" else ():
+            if p not in self.mine:  # what it learned here stays with the run, and out of the person's own chats
+                shutil.move(p, os.path.join(self.run, "sessions", "learned-" + os.path.basename(p)))
 
 
 def one_run(chat, name, kind, path, dest, opts, purse, extra=None, home=bench.HOME, fence=True, tell=bench.say):

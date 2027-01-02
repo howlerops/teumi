@@ -37,6 +37,7 @@ pub fn ask_title(tool: &str, args: &Value) -> String {
         ("webfetch", _) => "Open this page?".into(),
         ("web_search", _) => "Search the web for this?".into(),
         ("remember", _) => "Remember this?".into(),
+        (teumi_view::SAVE_LESSON, _) => "Remember this for your next chats?".into(),
         (teumi_view::USE_SCREEN, _) => "Let Teumi see and use this computer's screen?".into(),
         ("delegate" | "task", _) => "Hand this over to a helper?".into(),
         _ => format!("Use {}?", teumi_view::sanitize_display(&plain_tool(tool))),
@@ -61,6 +62,8 @@ fn covers(tool: &str) -> String {
 pub fn answer_text(decision: Decision, tool: &str, label: &str) -> String {
     match decision {
         Decision::AllowOnce if tool == teumi_view::USE_SCREEN => "Yes, for this run".into(),
+        Decision::AllowOnce if tool == teumi_view::SAVE_LESSON => "Yes, remember it".into(),
+        Decision::Deny if tool == teumi_view::SAVE_LESSON => "No, and don't ask again".into(),
         Decision::AllowOnce => "Yes, this once".into(),
         Decision::AllowAll => "Yes to everything for the rest of this run".into(),
         Decision::AllowTool => {
@@ -119,5 +122,8 @@ mod tests {
             answer_text(Decision::AllowOnce, "use_screen", ""),
             "Yes, for this run"
         );
+        let lesson = |decision| answer_text(decision, "save_lesson", "");
+        assert_eq!(lesson(Decision::AllowOnce), "Yes, remember it");
+        assert_eq!(lesson(Decision::Deny), "No, and don't ask again");
     }
 }

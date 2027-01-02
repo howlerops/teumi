@@ -744,6 +744,9 @@ async fn dispatch_frame(
 ) -> Flow {
     let request_id = frame.id;
     let guest = is_guest(ctx, trusted);
+    // Somebody the owner shared the session with, as far as anybody can tell.
+    let owner = frame.role == Some(teumi_protocol::RelayRole::Owner) && ctx.trusted_relay;
+    let shared = ctx.scope.is_some() && !owner;
     if guest && ctx.authed {
         if let Some(session) = acts_in(ctx, &frame.payload) {
             hold_for_guest(state, session).await;
@@ -1731,9 +1734,21 @@ async fn dispatch_frame(
         } => {
             // The screen is in front of whoever sits there. A yes from
             // elsewhere would move the pointer under their hand.
-            if guest && decision != Decision::Deny && state.hub.asks_for_screen(ctx.scope, &req) {
-                let message = "only someone at that computer can let Teumi use its screen: \
-                               answer there, or say no here";
+            // What Teumi remembers is in all of the owner's next chats, so the
+            // yes is the owner's, from wherever they are.
+            let asked = state.hub.asked_of_owner(ctx.scope, &req);
+            let asked = asked.filter(|_| decision != Decision::Deny);
+            let message = match asked.as_deref() {
+                Some(teumi_core::screen::ASK) if guest => {
+                    "only someone at that computer can let Teumi use its screen: answer there, or \
+                     say no here"
+                }
+                Some(teumi_core::lessons::ASK) if shared => {
+                    "only the owner can have Teumi remember something for the next chats"
+                }
+                _ => "",
+            };
+            if !message.is_empty() {
                 send(ctx, error(request_id, message));
                 return Flow::Continue;
             }
@@ -5552,6 +5567,71 @@ mod tests {
         handle_frame(&state, &mut ctx, false, lifts).await;
         handle_frame(&state, &mut ctx, false, Frame::request(7, rule("read"))).await;
         assert_eq!(handle.live_state().rules[0].spec, "read");
+    }
+
+    /// What is remembered is in every next chat of the owner: somebody the
+    /// session is shared with can say no to it, and the owner yes from
+    /// anywhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_owner_has_a_lesson_remembered() {
+        let (state, _dir) = test_state_with(vec![], allow_all());
+        let id = state.store.create_session("s").await.unwrap().id;
+        let (mut ctx, _seen) = authed_ctx();
+        handle_frame(&state, &mut ctx, true, Frame::request(1, attach_to(id))).await;
+        let handle = state.hub.handle(&id).unwrap();
+        // (the decision, over a share link, the role its bridge vouches for,
+        // whether the question is still open after it)
+        use teumi_protocol::RelayRole::{Approver, Owner};
+        let cases = [
+            (Decision::AllowOnce, true, None, true),
+            (Decision::AllowOnce, true, Some(Approver), true),
+            (Decision::Deny, true, Some(Approver), false),
+            (Decision::AllowOnce, true, Some(Owner), false),
+            (Decision::AllowOnce, false, None, false),
+        ];
+        for (decision, link, role, open) in cases {
+            let gate = Arc::clone(&handle);
+            let asked = tokio::task::spawn(async move {
+                let call = teumi_core::ToolCall {
+                    id: "c".into(),
+                    name: teumi_core::lessons::ASK.into(),
+                    arguments: serde_json::json!({"lesson": "l"}),
+                };
+                gate.approve_gate(&call, None)
+            });
+            let request_id = loop {
+                if let Some(asked) = handle.live_state().pending_approval {
+                    // The work is done, so it does not hold the chat for long.
+                    let left = asked.deadline_ms.unwrap() - crate::hub::unix_ms_now();
+                    assert!(left <= 120_000, "{left}");
+                    break asked.request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            let (mut from, _out) = authed_ctx();
+            from.scope = link.then_some(id);
+            from.trusted_relay = role.is_some();
+            let mut frame = Frame::request(
+                2,
+                Payload::Approve {
+                    request_id: request_id.clone(),
+                    decision,
+                },
+            );
+            frame.role = role;
+            dispatch_frame(&state, &mut from, false, frame).await;
+            let case = format!("{decision:?} {link} {role:?}");
+            assert_eq!(
+                handle.live_state().pending_approval.is_some(),
+                open,
+                "{case}"
+            );
+            if open {
+                handle.resolve(&request_id, Decision::Deny).unwrap();
+            }
+            let yes = !open && decision == Decision::AllowOnce;
+            assert_eq!(asked.await.unwrap(), yes, "{case}");
+        }
     }
 
     fn attach_to(session_id: SessionId) -> Payload {

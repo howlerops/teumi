@@ -1718,7 +1718,7 @@ impl AgentSinks {
     fn for_mode(mode: RunMode) -> Self {
         Self {
             approver: if mode.interactive {
-                tty_approver()
+                tty_approver(mode.stream)
             } else {
                 None
             },
@@ -2215,6 +2215,9 @@ fn build_agent_opt(
         weighted_budget: false,
         limit_check_in: false,
         stuck_check: cfg.stuck_check.unwrap_or(true),
+        lessons: teumi_core::brand::env_var("TEUMI_LESSONS")
+            .map_or(cfg.lessons.unwrap_or(true), |word| word != "off")
+            .then(|| teumi_core::lessons::Lessons::new(&memory_root)),
         subagent_depth: 0,
         background_subagents: Default::default(),
         roles: config::model_roles(cfg),
@@ -2759,7 +2762,9 @@ fn serve_provider_setup(engine: &Engine) -> Option<teumi_server::ProviderSetupWi
 /// so piped stdin keeps working. `y` allows once, `a` allows for the rest of
 /// the run, anything else denies. Returns `None` when stdin is not a
 /// terminal — Ask mode then keeps its block-and-explain behavior.
-fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
+/// `chat`: somebody is there for the next message. A one-off job may be a line
+/// of a script, which a question after its work would hold up.
+fn tty_approver(chat: bool) -> Option<Arc<teumi_core::Approver>> {
     use std::io::IsTerminal as _;
     if !std::io::stdin().is_terminal() {
         return None;
@@ -2768,8 +2773,13 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
     use std::sync::atomic::Ordering;
     Some(Arc::new(move |ask: &teumi_core::ApprovalAsk<'_>| {
         let call = ask.call;
-        let screen = call.name == teumi_core::screen::ASK;
-        if rest_approved.load(Ordering::Relaxed) && !screen {
+        let plain = teumi_view::yes_or_no(&call.name);
+        let lesson = call.name == teumi_core::lessons::ASK;
+        if lesson && !chat {
+            teumi_core::note_approval_denial(teumi_core::ApprovalDenial::NotShown);
+            return false;
+        }
+        if rest_approved.load(Ordering::Relaxed) && !plain {
             return true;
         }
         // A delegated child names itself so its ask is not mistaken for the
@@ -2792,10 +2802,11 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             };
             use std::io::Write as _;
             let args = short(&call.arguments.to_string(), 90);
-            let _ = match screen {
+            let _ = match plain {
                 true => write!(
                     tty,
-                    "\r\nteumi: {} [y/N] ",
+                    "\r\n{}\r\nteumi: {} [y/N] ",
+                    teumi_view::approval_summary(&call.name, &call.arguments, 400),
                     teumi_mobile_core::ask::ask_title(&call.name, &call.arguments)
                 ),
                 false => write!(
@@ -2819,10 +2830,15 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             }
             match line.trim() {
                 "a" | "A" => {
-                    rest_approved.fetch_or(!screen, Ordering::Relaxed);
+                    rest_approved.fetch_or(!plain, Ordering::Relaxed);
                     true
                 }
                 "y" | "Y" | "yes" => true,
+                // An Enter meant for something else is not a no for good.
+                "" if lesson => {
+                    teumi_core::note_approval_denial(teumi_core::ApprovalDenial::TimedOut);
+                    false
+                }
                 _ => false,
             }
         })
@@ -4960,6 +4976,9 @@ fn run_memory(action: MemoryAction, sessions_dir: &Path, working_dir: &Path) -> 
                 );
             } else {
                 println!("{}", index.trim_end());
+            }
+            for line in teumi_core::lessons::waiting(&memory_root, working_dir) {
+                println!("not remembered, a mistake that may come back: {line}");
             }
         }
         MemoryAction::Show { title } => match store.read_entry(&title)? {

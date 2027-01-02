@@ -2148,6 +2148,13 @@ fn change_rows(
             rows
         }
         "write" => mark("+ ", field("content")),
+        teumi_view::SAVE_LESSON => vec![
+            field("lesson").to_string(),
+            format!(
+                "It came up in {} chats. /memory lists what Teumi remembers and forgets it again.",
+                args["chats"]
+            ),
+        ],
         teumi_view::USE_SCREEN => {
             let first = format!("{} {}", field("first"), args["arguments"]);
             vec![
@@ -2557,9 +2564,8 @@ impl PendingApprovalView {
             arguments_text: teumi_view::sanitize_display(&full),
             options: DECISION_LABELS
                 .iter()
-                // A yes to the screen is for the run, and for nothing else.
                 .filter(|(d, _)| {
-                    call.name != teumi_view::USE_SCREEN
+                    !teumi_view::yes_or_no(&call.name)
                         || matches!(d, Decision::AllowOnce | Decision::Deny)
                 })
                 .map(|(d, label)| DecisionOption {
@@ -2569,6 +2575,10 @@ impl PendingApprovalView {
                         Decision::AllowOnce if call.name == teumi_view::USE_SCREEN => {
                             "allow for this run".into()
                         }
+                        Decision::AllowOnce if call.name == teumi_view::SAVE_LESSON => {
+                            "remember it".into()
+                        }
+                        Decision::Deny if call.name == teumi_view::SAVE_LESSON => "no".into(),
                         _ => (*label).to_string(),
                     },
                 })
@@ -4605,6 +4615,29 @@ pub(crate) fn fold_turn_unfinished(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lesson_is_asked_for_in_full_with_a_yes_and_a_no() {
+        use super::*;
+        let lesson = "In this project run `make check`, not `npm test`: there is no such \
+                      script or target.";
+        let call = ToolCall {
+            id: "c".into(),
+            name: teumi_view::SAVE_LESSON.into(),
+            arguments: serde_json::json!({"lesson": lesson, "title": "t", "chats": 3}),
+        };
+        let asked = PendingApprovalView::new("r".into(), &call);
+        let options: Vec<_> = asked.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(options, ["remember it", "no"]);
+        let start = "In this project run `make check`, not `npm test`";
+        assert!(
+            asked.args_summary.starts_with(start),
+            "one line: what to run"
+        );
+        let rows = approval_preview(&call.name, &call.arguments, 6);
+        assert_eq!(rows[0], lesson);
+        assert!(rows[1].starts_with("It came up in 3 chats."), "{rows:?}");
+    }
+
     #[test]
     fn the_screen_is_asked_for_with_what_it_means_and_warned_of() {
         use super::*;

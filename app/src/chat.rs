@@ -1950,22 +1950,22 @@ impl Model {
             approval: s.pending_approval.as_ref().map(|p| {
                 let preview =
                     teumi_mobile_core::view::approval_preview(&p.tool, &p.arguments, PREVIEW_SLOTS);
-                // What a yes to the screen means takes the place of the
-                // call, which has no name a person knows.
-                let screen = p.tool == teumi_view::USE_SCREEN;
+                // What a yes means takes the place of the call, which has no
+                // name a person knows.
+                let plain = teumi_view::yes_or_no(&p.tool);
                 Approval {
                     request_id: p.request_id.clone(),
                     decisions: p.options.iter().map(|o| o.decision).collect(),
-                    tool: match screen {
+                    tool: match plain {
                         true => teumi_mobile_core::ask::ask_title(&p.tool, &p.arguments),
                         false => p.tool.clone(),
                     },
-                    args_summary: match screen {
+                    args_summary: match plain {
                         true => preview.join(" "),
                         false => p.args_summary.clone(),
                     },
                     labels: p.options.iter().map(|o| o.label.clone()).collect(),
-                    preview: if screen { Vec::new() } else { preview },
+                    preview: if plain { Vec::new() } else { preview },
                     hint: approval_hint(p.deadline_ms, unix_ms_now()),
                 }
             }),

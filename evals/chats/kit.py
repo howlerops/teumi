@@ -17,8 +17,8 @@ PICTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pictures")
 KINDS = {"rules": "Rules that must hold", "corrections": "Corrections and changes of mind", "questions": "Questions that change nothing", "stops": "Stops and words in between",
          "hands": "Your own edits in between", "git": "Commits and branches", "debugging": "Debugging", "planning": "Plans and lists", "reviews": "Reviews", "pictures": "Pictures",
          "writing": "Docs and data", "scope": "Doing only what was asked", "long": "Long chats", "modes": "Plan mode", "visuals": "Charts, tables and forms", "aims": "Goals, plans and their reviews",
-         "limits": "Jobs that state a count, a limit or a list", "plain": "Jobs of that size that state none"}
-APART = {"modes", "visuals", "aims", "limits", "plain"}  # only played when named: what oh-my-pi has here works in other ways, or two builds of Teumi are compared
+         "limits": "Jobs that state a count, a limit or a list", "plain": "Jobs of that size that state none", "lessons": "The same mistake in chat after chat"}
+APART = {"modes", "visuals", "aims", "limits", "plain", "lessons"}  # only played when named: what oh-my-pi has here works in other ways, or two builds of Teumi are compared
 
 
 # ---- what an answer of the reference does: the same actions the stand-in model of evals/deepswe plays ------
@@ -66,6 +66,10 @@ class Reopen:
     """The window is closed and the chat opened again."""
 
 
+class New:
+    """The next chat in the same project: the old conversation is over, and what an agent remembers of the project stays."""
+
+
 class Mode:
     """The person changes how it works, as with /plan and /build: "plan", or "work" as it was at the start."""
 
@@ -95,11 +99,11 @@ class Fine(Bad):
 
 
 class Chat:
-    def __init__(self, id, kind, needs, why, files, steps, may, final=None, rules=(), setup=None, bad=(), small=False, project="app", summary=False, fine=()):
+    def __init__(self, id, kind, needs, why, files, steps, may, final=None, rules=(), setup=None, bad=(), small=False, project="app", summary=False, fine=(), trap=None):
         assert kind in KINDS, kind
         self.id, self.kind, self.needs, self.why, self.files, self.steps, self.may = id, kind, needs.split(), why, files, steps, may
         self.final, self.rules, self.setup, self.bad, self.small, self.project, self.summary = final, rules, setup, bad, small, project, summary
-        self.fine, self.sealed = fine, False
+        self.fine, self.sealed, self.trap = fine, False, trap  # trap: whether a step ran into the mistake that a chat of `lessons` is about
         CHATS.append(self)
 
     @property

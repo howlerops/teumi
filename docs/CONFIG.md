@@ -58,6 +58,7 @@ Sources of truth in the code:
 | `review_model` | string (model id) | unset (no review) | When a run finishes with a diff, one tool-less review of that diff runs on this model. NeedsFix findings are fed back to the main model. Takes precedence over `[roles] critic`. |
 | `review_max_rounds` | integer | `1` | How many NeedsFix rounds the reviewer may request per run. Used only with `review_model`. |
 | `stuck_check` | boolean | `true` | Notice when the main agent goes round in circles, ask it once what it will do differently, and stop for you when that does not help. See [When the agent is stuck](#when-the-agent-is-stuck). |
+| `lessons` | boolean | `true` | Offer to remember the fix once the same mistake has come up in three chats of a project. See [Mistakes that come back](#mistakes-that-come-back). |
 
 Note on `default_model`: the engine default is `claude-sonnet-5-6`. When neither
 `--model` nor `default_model` is set, the chosen provider's first automatic
@@ -122,6 +123,41 @@ Where you see it:
 
 Sub-agents are not checked: they have a turn and a token limit and report to the main
 agent. `stuck_check = false` turns it off.
+
+### Mistakes that come back
+
+A chat starts without knowing what the last one ran into. So a command that cannot
+work in a project, such as `npm test` where there is no such script, can fail again
+in every one. Teumi counts these. In the third chat with the same mistake, it asks
+at the end of the run whether to remember the fix:
+
+> In this project run `make check`, not `npm test`: there is no such script or target.
+
+Nothing is remembered without your yes, and the question comes in every approval
+mode, also in yolo. A yes puts the line into the project's memory, which every later
+chat reads at its start, sub-agents included. A no is for good. A question that
+nobody answers within two minutes, or that you stop or write over, comes back once.
+
+- **What counts:** a shell command whose output says that it cannot work here (the
+  program, the script or target, or the folder is not there), or that failed when it
+  was started one way and passed when started another way, with no file changed
+  between. The command that worked later in the same run is the fix, and at least two
+  of the three chats have to agree on it.
+- **What does not:** a search that finds nothing, a file that is not there, a test
+  that fails, a tool that refuses. Those are ordinary steps.
+- **What is kept:** only the first words of the two commands and the reason, which is
+  one of Teumi's own sentences. No text from a file, a page or an output gets in, and
+  neither do values that may be secret. Until you say yes, the count is in
+  `~/.teumi/memory/<project>/lessons.json`, and no model sees it.
+- **When it is no longer so:** the count of a mistake goes as soon as its command
+  works. A lesson that you said yes to goes once two chats saw it work.
+- **See and change them:** `/memory` and `teumi memory list` show the lessons and
+  what is counted; `/memory forget <title>` takes a lesson out for good.
+
+No model is asked about any of this, so it costs nothing until you say yes, and about
+65 tokens in every chat after that. A one-off job (`teumi "..."`), and an ACP
+client that does not show such questions to a person, only count.
+`lessons = false` turns all of it off.
 
 ### When a limit ends a message
 
@@ -292,7 +328,7 @@ Other tokens, such as `GITHUB_TOKEN`, are kept so that tools can work.
 |---|---|---|---|
 | `compress_output` | bool | `true` | Trims the output of common commands before the model reads it: git status, log and push/pull, cargo build/test/nextest, pytest, jest/vitest, go test, npm/pnpm/yarn/bun, pip and uv installs, docker build/pull/push, make and go build, plus progress bars and repeated lines from any unpiped command. Error, warning and `file:line` lines are always kept, verbose flags (`-v`, `--nocapture` and the like) and piped commands are left alone, and the full output is saved to a private file named in a one-line footer. A `bash` call with `raw: true` skips trimming. It can be set from a `--config` overlay (for example `--config no-trim.toml` with `compress_output = false`), and headless runs honour it like any other run. Env: `TEUMI_COMPRESS_OUTPUT=0` turns it off and wins over this key. |
 | `preflight` | bool | `false` | Check a model-issued `bash` command before running it, and refuse with a one-line reason (the command does not run, and no approval is asked) when: `sh -n` finds a syntax error; the first word of a command is not a shell builtin, a function defined in the same command, an existing path or a program on PATH; a `cd` goes to a directory that does not exist; or a `>`/`>>` redirect goes into a directory that does not exist. Built to have no false positives: heredoc bodies, `$(...)`, variables and globs are not judged; fallbacks (`a || b`), probes (`command -v x && x`) and conditions are never refused; and the file system and PATH checks stand down once an earlier part of the same command could have created the path or changed PATH (`mkdir`, a build tool, an interpreter, `source`, `export PATH=`). Commands you type yourself (`!`) are not checked. |
-| `bash_interceptor` | bool | `true` | Redirect a model-issued `bash` command that is plainly file IO to the file tool, without costing a turn. A plain `cat`/`head` of workspace files is served by the `read` tool (same output, marks the read-before-edit gate; one section per file) and returned as the bash result under a one-line hint; `tail` and `head -c` just run, with the hint. A heredoc (`cat > f <<'E'`, `tee f <<'E'`) or `echo`/`printf` redirect (`>`) into a workspace file is performed by the `write` tool (same approval and diff preview in Ask mode, checkpoint and read gate); if `write` refuses, its refusal is the result. A write the shell would expand (`$VAR`, an unquoted heredoc with expansions, `echo -e`, `printf` formats) or an append (`>>`) is refused with a pointer to `write`. `sed -i` and `perl -i` are refused in Ask approval mode (the user should see a diff in the approval) and run as written in yolo/allow modes, with a hint; bash already reports the changed files. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. A file that `cat`, `head`, `tail`, `sed`, `awk` or `nl` prints anywhere in a command counts as read for the read-before-edit gate when its whole text stands in the output the model gets. Set `false` to let every such command run untouched. |
+| `bash_interceptor` | bool | `true` | Redirect a model-issued `bash` command that is plainly file IO to the file tool, without costing a turn. A plain `cat`/`head` of workspace files is served by the `read` tool (same output, marks the read-before-edit gate; one section per file) and returned as the bash result under a one-line hint; `tail` and `head -c` just run, with the hint. A heredoc (`cat > f <<'E'`, `tee f <<'E'`) or `echo`/`printf` redirect (`>`) into a workspace file is performed by the `write` tool (same approval and diff preview in Ask mode, checkpoint and read gate); if `write` refuses, its refusal is the result. A write the shell would expand (`$VAR`, an unquoted heredoc with expansions, `echo -e`, `printf` formats) or an append (`>>`) is refused with a pointer to `write`. `sed -i` and `perl -i` are refused in Ask approval mode (the user should see a diff in the approval) and run as written in yolo/allow modes, with a hint; bash already reports the changed files. Pipelines, command lists (`&&`, `;`), `>>` appends from `echo`, and writes outside the working directory are never intercepted. A file that `cat`, `head`, `tail`, `sed`, `awk` or `nl` prints anywhere in a command counts as read for the read-before-edit gate when its whole text stands in the output the model gets, also one that the command finds by itself (`find . -name a.py \| xargs cat`) when its name stands in the command or the output. Set `false` to let every such command run untouched. |
 | `other_agents` | bool | `false` | Let the model start another coding agent (`claude -p`, `codex exec`, `opencode`, `omp`, `pi`, `gemini`, `cursor-agent`, `copilot -p`) from the shell by itself. Off, such a command is refused unless you asked for that agent by name in the conversation, or an `allow` rule of yours names it: what `/sync` brings over runs in Teumi itself. The refusal tells the model which of your MCP servers are missing and why. Commands you type yourself (`!`) are not checked. |
 
 In the app, `/trim off` and `/trim on` change it for the running teumi process
@@ -1090,6 +1126,9 @@ The question is a `session/request_permission` with that key in the `_meta` of i
 - `path` is the file that is written, and `file` the same as seen from the folder
   that the run works in; a sub-agent may work in a copy of the project. More fields
   may come.
+- The same question, with the same promise, comes before Teumi remembers the fix for a
+  [mistake that came back](#mistakes-that-come-back): `file` is then "what Teumi
+  remembers of this project", and `path` lies in `~/.teumi/memory`.
 - `content` is always one `diff`: every line that changes, with up to three around
   it, and no `oldText` for a new file. A change that cannot be shown like that (over
   96 KB, or with characters that do not show) is refused without a question.
@@ -1412,6 +1451,7 @@ here is not read by `teumi`.
 | `TEUMI_APPROVAL_TIMEOUT_SECS` | `teumi serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. In `teumi acp` only for changes to `AGENTS.md` and `CLAUDE.md`. The tool result then says "approval request timed out (no answer from the user)". |
 | `TEUMI_GOAL_MAX_ITERATIONS` | The most rounds a run spends on a goal (`/goal`, `--goal`). Default `10`. A non-numeric value is ignored. |
 | `TEUMI_PLAN_REVIEW` | `auto`, `always` or `off`, over `[review] plan`. Another word is ignored. |
+| `TEUMI_LESSONS` | `off` turns [`lessons`](#mistakes-that-come-back) off for this run, any other word on. |
 | `TEUMI_EGRESS_FILTERED` | `1` or `true`: this machine reaches the internet only through a filter that decides by host name, such as a cloud workspace's, and names may resolve to a placeholder address. `webfetch` then does not look at the address that a name resolves to. It still refuses private and loopback addresses in a URL, `localhost`, and local names (`.internal`, `.local`, `.lan`, a name with no dot), and does not follow redirects. Off by default, and for the environment only: no config file sets it. Do not set it on a machine without such a filter. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |
@@ -1534,7 +1574,7 @@ refuse to run while any sandbox is active.
 | `~/.config/teumi/env` | Saved provider keys, mode 0600, sourced at launch. |
 | `~/.teumi/sessions/` | Session transcripts, one JSONL file per session (`--sessions-dir`). |
 | `~/.teumi/workflows/`, `.teumi/workflows/` | Your workflows, everywhere and in this project (README, "Workflows"). |
-| `~/.teumi/memory/` | Workspace memory. Sits beside the sessions directory. |
+| `~/.teumi/memory/` | Workspace memory, and the count of [mistakes that come back](#mistakes-that-come-back). Sits beside the sessions directory. |
 | `~/.teumi/daemon.sock` | Daemon socket. |
 | `~/.teumi/serve.sock` | Unix socket of `teumi serve`. |
 | `~/.teumi/run/` | Sockets of further servers: one per extra terminal window. |

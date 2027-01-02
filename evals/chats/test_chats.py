@@ -17,6 +17,7 @@ sys.path.insert(0, HERE)
 import acp  # noqa: E402
 import chats  # noqa: E402
 import gap  # noqa: E402
+import lessons  # noqa: E402
 import live  # noqa: E402
 import report  # noqa: E402
 import rules  # noqa: E402
@@ -33,6 +34,9 @@ if KIND == "teumi":
 else:
     logs = os.path.join(os.path.expanduser("~"), ".omp", "agent", "sessions", os.getcwd().replace("/", "-"))
 os.makedirs(logs, exist_ok=True)
+if "--config" in sys.argv:  # oh-my-pi with its memory on
+    for kept in (os.path.join("memories", os.getcwd().replace("/", "-")), os.path.join("managed-skills", "new")):
+        os.makedirs(os.path.join(os.path.expanduser("~"), ".omp", "agent", kept), exist_ok=True)
 me = str(uuid.uuid4())
 def tell(m): sys.stdout.write(json.dumps(dict(m, jsonrpc="2.0")) + "\n"); sys.stdout.flush()
 def note(e): open(os.path.join(logs, (me if KIND == "teumi" else "2026_" + me) + ".jsonl"), "a").write(json.dumps(e) + "\n")
@@ -47,8 +51,8 @@ def step(n, op, a):
     update({"sessionUpdate": "tool_call", "toolCallId": "c%%d" %% n, "title": title, "kind": kind, "status": "pending", "rawInput": a})
     if op == "write": os.makedirs(os.path.dirname(os.path.abspath(a["path"])), exist_ok=True); open(a["path"], "w").write(a["text"])
     if op == "edit": t = open(a["path"]).read(); open(a["path"], "w").write(t.replace(a["old"], a["new"]))
-    if op == "run": os.system("(" + a["command"] + ") > /dev/null 2>&1")
-    update({"sessionUpdate": "tool_call_update", "toolCallId": "c%%d" %% n, "status": "completed"})
+    bad = op == "run" and os.system("(" + a["command"] + ") > /dev/null 2>&1")
+    update({"sessionUpdate": "tool_call_update", "toolCallId": "c%%d" %% n, "status": "failed" if bad else "completed"})
 for line in sys.stdin:
     m = json.loads(line)
     ask, n, p = m.get("method"), m.get("id"), m.get("params") or {}
@@ -145,6 +149,21 @@ class Kit(unittest.TestCase):
             modes = [(e["mode"], e["review"]) for f in logs for e in live.bench.lines(f) if e["type"] == "mode"]
             self.assertEqual(modes, [("plan", review), ("bypassPermissions", review)])
         self.assertIn("what only Teumi has", self.kit("run", "--aims", "--agents", "teumi,omp", "--max-usd", "5", ok=False))
+
+    def test_six_chats_in_a_row_share_a_project_and_what_was_learned_stays_out_of_the_persons_home(self):
+        text = self.kit("run", "--only", "again-make", "--agents", "teumi,teumi4,omp,omp2", "--max-usd", "9")
+        rows = {r["agent"]: r for r in self.rows()}
+        self.assertEqual({r["outcome"] for r in rows.values()}, {"right at once"}, text)
+        for agent, r in rows.items():
+            at = os.path.join(self.home, "bench", "chats", "r1-again-make-" + agent, "sessions")
+            self.assertEqual(len([f for f in os.listdir(at) if f.endswith(".jsonl")]), 6, "a conversation for each chat")
+            self.assertEqual([m["trapped"] for m in r["messages"]], [1] * 6)
+            self.assertEqual([c[0] for c in lessons.chats(r)], [1, 2, 3, 4, 5, 6])
+            self.assertAlmostEqual(sum(c[3] for c in lessons.chats(r)), r["usd"], 4)
+            self.assertEqual(len([f for f in os.listdir(at) if f.startswith("learned-")]), 2 if agent == "omp2" else 0)
+        own = os.path.join(self.home, ".omp", "agent")
+        self.assertEqual([os.listdir(os.path.join(own, d)) for d in ("memories", "managed-skills")], [[], []])
+        self.assertIn("| Teumi without lessons | 3 of 3 | 3 of 3 |", lessons.show(list(rows.values())))
 
     def test_what_is_wrong_is_said_and_counted(self):
         text = self.kit("run", "--only", "one-line-fix", "--agents", "teumi", "--max-usd", "5", mode="lazy")
@@ -273,6 +292,17 @@ class Parts(unittest.TestCase):
         self.assertEqual(len(rules.both(run(16, 5)[:60], True)["teumi"]), 20)
         # 3 of 20 against 9 of 20 comes out like this in 4% of draws.
         self.assertAlmostEqual(rules.luck(3, 20, 9, 20), 0.0407, places=3)
+
+    def test_when_lessons_help(self):
+        def rows(**hits):  # the trap in so many of the last three chats, in each of six projects and rounds
+            return [{"round": r, "chat": "again-%d" % c, "agent": a, "outcome": "right at once", "messages": [
+                {"n": n, "trapped": int(n <= 3 or (r * 3 + c) * 3 + n - 4 < h[0]), "seconds": h[1], "usage": {"usd": n * h[1] / 100}} for n in range(1, 7)]}
+                for a, h in hits.items() for r in range(2) for c in range(3)]
+        for word, hits in (("HELPS", dict(teumi=(2, 10), teumi4=(15, 10), omp=(15, 9))), ("NOT SETTLED", dict(teumi=(0, 10), teumi4=(8, 10))),
+                           ("NOT SETTLED", dict(teumi=(9, 10), teumi4=(12, 10))), ("DOESN'T HELP", dict(teumi=(2, 12), teumi4=(15, 10))),
+                           ("DOESN'T HELP", dict(teumi=(15, 10), teumi4=(15, 10))), ("NOT SETTLED", dict(teumi=(1, 10)))):
+            self.assertEqual(lessons.judge(rows(**hits))[0], word, lessons.judge(rows(**hits)))
+        self.assertIn("| Teumi | 18 of 18 | 2 of 18 | 3.0 | $1.80 | 0 |", lessons.show(rows(teumi=(2, 10), teumi4=(15, 10))))
 
     def test_when_the_gap_to_omp_is_closed(self):
         def run(times, rounds=3, n=50):

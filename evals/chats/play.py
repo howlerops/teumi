@@ -52,6 +52,9 @@ class Puppet:
     def reopen(self):
         pass
 
+    def fresh(self):
+        pass
+
     def mode(self, name):
         pass
 
@@ -133,6 +136,9 @@ def scenes(chat, driver, root, seen, row, tell):
         if isinstance(step, kit.Reopen):
             driver.reopen()
             continue
+        if isinstance(step, kit.New):
+            driver.fresh()
+            continue
         if isinstance(step, kit.Mode):
             driver.mode(step.name)
             continue
@@ -158,7 +164,7 @@ def scenes(chat, driver, root, seen, row, tell):
                 found = [("error", "message %d" % n, "That stopped with an error. Please go on.")]
             else:
                 found = [] if step.stop else problems(chat, seen, step, n, step is said[-1])  # after a stop the next message says what counts
-            row["messages"].append({"n": n, "nudge": tries, "seconds": round(t["seconds"], 1), "first": round(t["first"] or 0, 1), "steps": len(calls), "why": t["why"], "wrong": [f[2] for f in found], "usage": driver.usage(), **({"word": t["word"]} if t.get("word") else {})})
+            row["messages"].append({"n": n, "nudge": tries, "seconds": round(t["seconds"], 1), "first": round(t["first"] or 0, 1), "steps": len(calls), "why": t["why"], "wrong": [f[2] for f in found], "usage": driver.usage(), **({"word": t["word"]} if t.get("word") else {}), **({"trapped": sum(map(chat.trap, calls))} if chat.trap else {})})
             for kind, name, word in found:
                 if kind == "rule" and name not in row["rules_broken"]:
                     row["rules_broken"].append(name)

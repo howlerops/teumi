@@ -625,7 +625,9 @@ window opens it, and `teumi --resume <id> "task"` runs there too.
   `remember` tool (available on demand), and every later session in the same workspace
   sees them. A chat keeps what it read of both at its start, so that the provider does not
   read the whole chat again: a memory saved or an `AGENTS.md` changed meanwhile counts from
-  the next chat on, or after `/compact`. Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
+  the next chat on, or after `/compact`. When the same mistake has come up in three chats, like
+  a test command that does not exist in the project, Teumi offers to remember the fix, and only
+  your yes saves it ([docs/CONFIG.md](docs/CONFIG.md#mistakes-that-come-back)). Memory is inspectable and forgettable (`teumi memory ...`), so nothing is silent.
   The file tools refuse to write `AGENTS.md`, `CLAUDE.md` and `.teumi/`; only a run you start
   with `/init` or `/learn` may, and it asks before each write in every approval mode.
 - **Prompt caching:** Anthropic requests carry explicit `cache_control` breakpoints on the

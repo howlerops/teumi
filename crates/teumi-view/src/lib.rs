@@ -540,6 +540,16 @@ pub fn terminal_text(text: &str) -> std::borrow::Cow<'_, str> {
 /// before its first one (`teumi_core::screen::ASK`).
 pub const USE_SCREEN: &str = "use_screen";
 
+/// The call that stands for the question whether the fix of a mistake that
+/// comes back is remembered (`teumi_core::lessons::ASK`).
+pub const SAVE_LESSON: &str = "save_lesson";
+
+/// Whether the question about this call has a yes and a no and nothing wider:
+/// there is nothing that "all" or "this session" could stand for.
+pub fn yes_or_no(tool: &str) -> bool {
+    matches!(tool, USE_SCREEN | SAVE_LESSON)
+}
+
 /// The one-line approval prompt text (AGENTS.md D7): the essential
 /// argument first (`bash` -> the command, `write`/`edit` -> the path,
 /// anything else -> compact JSON), sanitized, capped at `max` chars. A
@@ -548,6 +558,7 @@ pub fn approval_summary(name: &str, args: &serde_json::Value, max: usize) -> Str
     let essential = match name {
         "bash" => args.get("command").and_then(serde_json::Value::as_str),
         "write" | "edit" | "edit_lines" => args.get("path").and_then(serde_json::Value::as_str),
+        SAVE_LESSON => args.get("lesson").and_then(serde_json::Value::as_str),
         _ => None,
     };
     let screen = (name == USE_SCREEN).then(|| {
@@ -1484,7 +1495,8 @@ impl ReplayFolder {
             // For whoever continues the log, not for whoever reads it.
             SessionEvent::ToolStarted { .. }
             | SessionEvent::CommandStarted { .. }
-            | SessionEvent::LongMessagesCut { .. } => {}
+            | SessionEvent::LongMessagesCut { .. }
+            | SessionEvent::Unknown(_) => {}
             SessionEvent::Steered {} => {
                 self.flush_tools();
                 self.entries.push(TranscriptEntry::Steered);
