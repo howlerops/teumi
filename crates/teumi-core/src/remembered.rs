@@ -120,6 +120,18 @@ fn project_key(dir: &Path) -> String {
     root.unwrap_or(dir).to_string_lossy().into_owned()
 }
 
+/// The folder of the main work tree that `dir` is in its own of: a run in a
+/// linked work tree learns for the project, not for a folder that goes.
+pub(crate) fn main_folder(dir: &Path) -> PathBuf {
+    let Ok(real) = std::fs::canonicalize(dir) else {
+        return dir.to_path_buf();
+    };
+    let root = real.ancestors().find(|a| a.join(".git").exists());
+    let main =
+        root.and_then(|root| Some(main_work_tree(root)?.join(real.strip_prefix(root).ok()?)));
+    main.unwrap_or(real)
+}
+
 /// The main work tree of the linked work tree at `root`. Git itself must
 /// know the link: `.git/worktrees/<name>/gitdir` names `root` back. A
 /// `.git` file is part of whatever a project unpacks, so it alone must not

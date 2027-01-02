@@ -40,6 +40,7 @@ pub mod jobs;
 pub mod judge;
 pub mod known_keys;
 pub mod leftover;
+pub mod lessons;
 pub mod line_diff;
 pub mod live_output;
 pub(crate) mod lockfile;
@@ -1672,6 +1673,10 @@ pub struct EngineConfig {
     /// ([`stuck`]). For the lead only: a sub-agent has limits of its own.
     /// Default `false`; the binary turns it on.
     pub stuck_check: bool,
+    /// `lessons`: count the commands that cannot work in this project over the
+    /// chats, and ask the user to save the fix of one that comes back
+    /// ([`lessons`]). Needs [`Self::memory_root`].
+    pub lessons: lessons::Lessons,
 }
 
 /// Per-tier ordered fallback candidates for [`EngineConfig::tier_fallbacks`].
@@ -1875,6 +1880,7 @@ impl Default for EngineConfig {
             weighted_budget: false,
             limit_check_in: false,
             stuck_check: false,
+            lessons: lessons::Lessons::Off,
         }
     }
 }

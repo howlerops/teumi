@@ -470,6 +470,25 @@ impl MemoryStore {
         }
     }
 
+    /// Run `work` while no other Teumi changes this store. Makes its folder.
+    pub(crate) fn locked<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        fs::create_dir_all(&self.root)
+            .map_err(|err| io_err(&err, format!("cannot create {}", self.root.display())))?;
+        let _lock = self.lock()?;
+        work()
+    }
+
+    /// A fact of this title was of use ([`Self::record_outcome`]).
+    pub(crate) fn record_success(&self, title: &str) {
+        let facts = self.facts_oldest_first();
+        let it = facts
+            .into_iter()
+            .find(|(_, label, _)| entry_title(label) == title);
+        if let Some((id, ..)) = it {
+            self.record_outcome(&[id], true);
+        }
+    }
+
     /// Acquire the cross-process lock for this store (see [`acquire_lock`]).
     fn lock(&self) -> Result<StoreLock> {
         acquire_lock(&self.root)
@@ -814,7 +833,7 @@ fn short_hash(s: &str) -> String {
 /// Write via temp file + rename so a crash never leaves a half-written file.
 /// The temp name is unique to this write (pid, clock, process-wide counter)
 /// and created with `create_new`, so concurrent writers never share one.
-fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

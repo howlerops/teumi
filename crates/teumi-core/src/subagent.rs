@@ -1550,6 +1550,10 @@ async fn run_child(
     // just stop).
     config.limit_check_in = subagent_role && !owner.review_only;
     config.stuck_check = false;
+    // It counts for the chat it works for, and the lead asks.
+    if config.lessons == crate::lessons::Lessons::Ask {
+        config.lessons = crate::lessons::Lessons::Count;
+    }
     config.asked_in = parent.config.asked_in.or(owner.session);
     if owner.review_only {
         // Pre-approved: the guard on `bash` is the restriction, and a review

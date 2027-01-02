@@ -16,6 +16,7 @@ use crate::hooks;
 use crate::instruction_guard::{By, Change, Guard, Seen, Watch};
 use crate::instructions::ProposedWrite;
 use crate::leftover;
+use crate::lessons;
 use crate::other_agents;
 use crate::parallel::{self, CallClass};
 use crate::permissions::{RuleEffect, RuleSet, Verdict};
@@ -1576,6 +1577,8 @@ struct RunLoopState {
     /// what the latest turn says about that.
     watch: stuck::Watch,
     stuck: Option<stuck::Advice>,
+    /// Counts the commands that cannot work here, over the chats.
+    lessons: lessons::Watch,
     /// This run's task came with pictures (see [`limit_images`]).
     own_images: bool,
     job_marks: std::collections::HashMap<String, u32>,
@@ -1776,6 +1779,7 @@ impl RunLoopState {
             plan_nudges: 0,
             watch: stuck::Watch::default(),
             stuck: None,
+            lessons: lessons::Watch::off(),
             own_images,
             job_marks: Default::default(),
             warned_unfinished_jobs: Vec::new(),
@@ -2026,6 +2030,7 @@ impl Engine {
         let mut prompt_hash = prompt_wire_hash(&system, &tool_specs);
         let mut state = RunLoopState::new(transcript, self.config.max_total_tokens);
         state.log_start = self.store.event_count(session_id).await.ok();
+        state.lessons = lessons::Watch::start(&self.config, session_id);
         crate::rules::start(session_id);
         if self.config.weighted_budget {
             state.governor = BudgetGovernor::new_weighted(self.config.max_total_tokens);
@@ -2328,6 +2333,12 @@ impl Engine {
                     // Last, so that the reviewer of the goal sees the work
                     // as it stays.
                     if self.goal_check(session_id, asked, &mut state).await? {
+                        continue;
+                    }
+                    // The work is done and answered. Words typed in place of
+                    // an answer to this question go on with the run.
+                    self.offer_lesson(&mut state).await;
+                    if self.steer_pending() {
                         continue;
                     }
                     // Escalation (ONE per run): the gate just exhausted its
@@ -3529,6 +3540,7 @@ impl Engine {
         // command changes nothing.
         let mut delegate_ran = false;
         for (at, (call, (outcome, ran))) in tool_calls.iter().zip(&dispatched).enumerate() {
+            self.count_mistakes(call, outcome, *ran, state);
             if !*ran {
                 continue;
             }
@@ -3622,6 +3634,7 @@ impl Engine {
             }
             if !changed.is_empty() {
                 state.closing.changed();
+                state.lessons.changed();
             }
             for path in changed {
                 if !state.delegated_files.contains(&path) {
@@ -3716,6 +3729,70 @@ impl Engine {
         self.steer_toward_delegation(session_id, tool_calls, &outcomes, state)
             .await?;
         Ok(())
+    }
+
+    /// Tells [`lessons`] of a call that came to its end.
+    fn count_mistakes(
+        &self,
+        call: &ToolCall,
+        outcome: &ToolOutcome,
+        ran: bool,
+        state: &mut RunLoopState,
+    ) {
+        if ran && call_changed_files(call, outcome) {
+            state.lessons.changed();
+        }
+        let goes_on = outcome
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.get("job").is_some());
+        let command = call.arguments.get("command").and_then(|c| c.as_str());
+        if let Some(command) = command.filter(|_| call.name == "bash" && !goes_on) {
+            let text = &outcome.content;
+            state.lessons.saw(command, text, outcome.is_error, ran);
+        }
+    }
+
+    /// Asks the user whether the fix of a mistake that comes back is saved for
+    /// the next chats. Each yes is for one lesson, whatever the run may do.
+    async fn offer_lesson(&self, state: &mut RunLoopState) {
+        let asks = self.config.lessons == lessons::Lessons::Ask
+            && self.config.phase() != Phase::Plan
+            && state.stop_label == "end_turn";
+        let Some(approver) = self.config.approver.as_ref().filter(|_| asks) else {
+            return;
+        };
+        let Some(offer) = state.lessons.offer() else {
+            return;
+        };
+        let call = ToolCall {
+            id: format!("lesson-{}", uuid::Uuid::new_v4()),
+            name: lessons::ASK.into(),
+            arguments: offer.arguments(),
+        };
+        let _ = crate::take_approval_denial();
+        let yes = approver(&crate::ApprovalAsk {
+            call: &call,
+            agent: None,
+            instructions: None,
+        });
+        let answer = match (yes, crate::take_approval_denial()) {
+            (true, _) => lessons::Answer::Yes,
+            (false, Some(crate::ApprovalDenial::NotShown)) => return,
+            (false, Some(crate::ApprovalDenial::TimedOut)) => lessons::Answer::None,
+            (false, _) => {
+                // A run that is stopped says no to everything that waits, and
+                // ends here. That is no answer.
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                match self.steer_pending() {
+                    true => lessons::Answer::None,
+                    false => lessons::Answer::No,
+                }
+            }
+        };
+        if let Err(error) = state.lessons.answer(&offer, answer) {
+            tracing::warn!(%error, "the lesson was not saved");
+        }
     }
 
     /// Saves what a call came to, with what a child of it spent.

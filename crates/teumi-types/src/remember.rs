@@ -413,6 +413,21 @@ pub fn offer(entries: &[String], line: &str) -> Option<Vec<String>> {
     (1..=3).contains(&out.len()).then_some(out)
 }
 
+/// Whether a variable of this name changes only how a program prints.
+pub fn only_prints(name: &str) -> bool {
+    HARMLESS_ENV.contains(&name)
+}
+
+/// How many of a command's first words say what it runs: two for `cargo test`,
+/// three for `npm run lint`, else one.
+pub fn leading_words(program: &str, second: Option<&str>) -> usize {
+    match second {
+        Some(second) if THREE_WORDS.contains(&(program, second)) => 3,
+        Some(_) if TWO_WORDS.contains(&program) => 2,
+        _ => 1,
+    }
+}
+
 /// Whether an entry is a whole command, not the first words of one.
 pub fn is_exact(entry: &str) -> bool {
     entry.starts_with(EXACT)
