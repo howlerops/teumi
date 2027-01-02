@@ -16,6 +16,12 @@ TAG=$1 COMMIT=$2 DIR=$3
 NOTES="docs/releases/$TAG.md"
 [ -f "$NOTES" ] || NOTES=
 
+# A run can wait for Apple for days and then go on.
+LATEST="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+if [ "$(printf '%s\n' "$LATEST" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+    echo "::error::$LATEST is out, and $TAG is older"; exit 1
+fi
+
 if [ "${SIGN_ONLY:-}" = true ]; then
     # Somebody may have installed these files: others never take their place.
     FILES="$(gh release view "$TAG" --json assets --jq '.assets[].name')"

@@ -31,7 +31,8 @@ cmp "$TEUMI" "$WORK/old/modron"
 cmp "$APP" "$WORK/old/modron-app-tui"
 if [ "$TARGET" = aarch64-apple-darwin ]; then
     codesign --verify --strict --verbose=2 "$TEUMI" "$APP"
-    if codesign --display --verbose=2 "$TEUMI" 2>&1 | grep -q '^Authority=Developer ID Application'; then
+    SIGNED="$(codesign --display --verbose=2 "$TEUMI" 2>&1)"
+    if [[ "$SIGNED" == *"Authority=Developer ID Application"* ]]; then
         # The second asks Apple, so it needs the network.
         codesign --verify --strict -R='anchor apple generic' "$TEUMI" "$APP" || fail "not signed through Apple"
         codesign --verify --check-notarization -R='notarized' "$TEUMI" "$APP" || fail "Apple knows no check of these programs"

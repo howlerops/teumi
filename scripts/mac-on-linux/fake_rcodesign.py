@@ -81,7 +81,9 @@ elif command == "notary-submit":
     sent.write_text("\n".join([*lines, f"{pathlib.Path(arguments[-1]).name} {' '.join(hashes)}"]) + "\n")
 elif command == "notary-wait":
     if answer == "In Progress":
-        sys.exit("Error: reached wait limit")
+        sys.exit("reached wait limit after 0s\nError: notarization took too long")
+    if answer == "Lost":
+        sys.exit("Error: no route")
 elif command == "notary-log":
     hashes = sent.read_text().splitlines()[int(arguments[-1].removeprefix("id-"))].split()[1:]
     log = {"status": "Accepted", "statusSummary": "Ready for distribution", "issues": None}

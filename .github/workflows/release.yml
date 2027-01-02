@@ -334,12 +334,18 @@ jobs:
       - name: Take the archives on the release
         if: ${{ inputs.sign_only }}
         run: gh release download "$RELEASE_TAG" --pattern '*.tar.gz' --pattern '*.tar.gz.sha256' --dir assets
-      # With `sign_only` these are the signed macOS ones, in place of those above.
-      - name: Take this run's archives
+      - name: Take this run's Linux archives
+        if: ${{ !inputs.sign_only }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: archives-*
-          merge-multiple: true
+          name: archives-x86_64-unknown-linux-gnu
+          path: assets
+      # By name, which fails when they are gone. Always the signed ones of this
+      # run, with `sign_only` in place of those above.
+      - name: Take this run's macOS archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: archives-aarch64-apple-darwin
           path: assets
       # Whatever happened before: no macOS program without Apple's signature.
       - name: Check the macOS programs

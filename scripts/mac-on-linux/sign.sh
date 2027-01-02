@@ -6,9 +6,9 @@
 # release:  with the Developer ID of the Apple developer account, and then has
 #           Apple check them (notarization). Needs MAC_CERTIFICATE (base64 of
 #           the .p12), MAC_CERTIFICATE_PASSWORD, APPLE_API_KEY (the text of the
-#           .p8), APPLE_API_KEY_ID and APPLE_API_ISSUER. It fails, and never
-#           leaves a program without Apple's signature, when one is missing or
-#           Apple says anything but yes.
+#           .p8), APPLE_API_KEY_ID and APPLE_API_ISSUER. It fails when one is
+#           missing or Apple says anything but yes, and never falls back to
+#           what `practice` does.
 # practice: the same signature but for the certificate. Needs no secret and
 #           asks nobody.
 #
@@ -120,9 +120,9 @@ END=$(($(date +%s) + WAIT_SECONDS))
 until notary wait --max-wait-seconds 0 "$ID" > "$WORK/look" 2>&1; do
     [ "$(date +%s)" -lt "$END" ] || {
         tail -n 5 "$WORK/look" >&2
-        fail "Apple has not answered yet ($ID). Run the failed jobs of this run again later: it goes on waiting for the same answer"
+        fail "Apple has not answered yet ($ID). Run the failed jobs of this run again later: it goes on waiting for the same answer. Was the run stopped during the upload, start a new one"
     }
-    echo "Apple is at work"
+    if grep -q "reached wait limit" "$WORK/look"; then echo "Apple is at work"; else tail -n 1 "$WORK/look"; fi
     sleep "${POLL_SECONDS:-30}"
 done
 notary log "$ID" > "$WORK/log.json" || fail "Apple's answer ($ID) could not be read. Run the failed jobs again"

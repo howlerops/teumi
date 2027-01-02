@@ -26,6 +26,7 @@ case "$1 $2" in
     [ ! -f "$ROOT/runs.next" ] || mv "$ROOT/runs.next" "$ROOT/runs.json" ;;
   "api repos/o/r/actions/runs/7/jobs?per_page=100") jq -r "$filter" "$ROOT/jobs.json" ;;
   "api repos/o/r/git/ref/tags/v1.2.3") [ -f "$ROOT/tag" ] ;;
+  "api repos/o/r/releases/latest") cat "$ROOT/latest" ;;
   "release view") [ -f "$ROOT/release.json" ] && jq -r "$filter" "$ROOT/release.json" ;;
   "release download") cat "$ROOT/SUMS" ;;
   "release create" | "release edit" | "release delete" | "release upload") echo "$*" >> "$ROOT/did" ;;
@@ -81,6 +82,9 @@ expect "no Mac and a failure" fail "not every check passed" by_hand
 
 publish() { rm -f "$ROOT/did"; "$HERE/publish-release.sh" v1.2.3 c0ffee "$ROOT/assets" && cat "$ROOT/did" 2>/dev/null || return 1; }
 for f in a.tar.gz x-apple-darwin.tar.gz x-apple-darwin.tar.gz.sha256 SHA256SUMS SHA256SUMS.sig; do echo "$f" > "$ROOT/assets/$f"; done
+echo v1.10.0 > "$ROOT/latest"
+expect "a newer version is out" fail "v1.10.0 is out" publish
+echo v1.2.2 > "$ROOT/latest"
 expect "tag comes with the published draft" pass \
   "release edit v1.2.3 --draft=false --latest" publish
 expect "a draft first, on the commit" pass \
@@ -151,6 +155,8 @@ apple Invalid
 expect "Apple says no" fail "The signature is bad" sign release "${SECRETS[@]}"
 apple "In Progress"
 WAIT_SECONDS=0 expect "Apple takes its time" fail "has not answered yet" sign release "${SECRETS[@]}"
+apple Lost
+WAIT_SECONDS=0 expect "the line to Apple is down" fail "no route" sign release "${SECRETS[@]}"
 apple Half
 expect "a ticket for one program only" fail "made no ticket for" sign release "${SECRETS[@]}"
 apple Down

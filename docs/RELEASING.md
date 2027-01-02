@@ -176,7 +176,8 @@ gh release create $V dist/* --repo howlerops/teumi --target "$(git rev-parse HEA
 
 Then start the workflow on main with `sign_only`: it builds nothing, signs what
 is on the release, the macOS programs with the Apple certificate too, and
-publishes it.
+publishes it. Until then the files are on GitHub without Apple's signature, and
+nothing installs them.
 
 ## Apple's signature
 
@@ -206,14 +207,15 @@ digest, so a release still needs no Mac:
   Apple, and a Mac looks it up when it first starts a program with a browser's
   mark. Offline it then warns, as it does for every command-line program.
 
-`check.py --release` wants all of this, in that job and once more in the last
-one on the packed archives. So a release without Apple's signature stops before
-anything is public.
+The job fails unless Apple accepted both programs, and the last job takes the
+macOS archives from that job alone and looks at their signature once more
+(`check.py --release`). So no release gets its `SHA256SUMS`, without which
+nothing installs it, before its macOS programs are signed and accepted.
 
 ### The certificate and Apple's key
 
 In GitHub, under Settings > Environments, the environment `mac-release` allows
-only the branch `main` and holds five secrets. Only that one job sees them:
+only the branch `main` and holds five secrets. Only that one job names it:
 
 - `MAC_CERTIFICATE`: the Developer ID Application certificate with its key, as a
   `.p12` file in base64;
@@ -232,7 +234,7 @@ refuses everything signed with it: publish a release with the new one first.
 
 ### When it fails
 
-Nothing is public then. The run names the cause:
+Nothing is published then. The run names the cause:
 
 - **A secret is missing or wrong.** Fix it in `mac-release`, then run the failed
   jobs again.
@@ -240,7 +242,8 @@ Nothing is public then. The run names the cause:
   at some uploads, mostly the first ones of an account, and that can take hours
   or days. Run the failed jobs of the same run again later: it goes on waiting
   for the same answer. A new run would send the programs again and wait behind
-  the first.
+  the first. Only when a run was stopped during the upload does it need a new one:
+  Apple then waits for a file that never comes.
 - **Apple said no.** Its reasons are in the run, one line for each.
 
 ### Checking it by hand, on a Mac
