@@ -1488,6 +1488,16 @@ impl ReplayFolder {
                     text: dropped_note(call_ids.len()),
                 });
             }
+            SessionEvent::Moved { to, text, .. } => {
+                self.flush_tools();
+                self.flush_turn();
+                self.entries.push(TranscriptEntry::Note {
+                    text: match text.is_empty() {
+                        true => moved_note(to),
+                        false => text.clone(),
+                    },
+                });
+            }
             SessionEvent::Rewound { files, .. } => {
                 self.flush_tools();
                 self.flush_turn();
@@ -1649,6 +1659,11 @@ pub fn stop_note(stop_label: &str, turns: u32) -> Option<String> {
 /// stop at the spend cap.
 pub fn limit_note(stop_label: &str, turns: u32) -> Option<String> {
     stop_note(stop_label, turns).filter(|_| stop_label != "spend_cap")
+}
+
+/// The transcript row of a move (`/move`).
+pub fn moved_note(to: &str) -> String {
+    format!("this chat works in {to} now")
 }
 
 /// The transcript row of a rewind: where the conversation goes on from is

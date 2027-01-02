@@ -78,6 +78,14 @@ pub async fn rewind(
             teumi_core::Error::Session(text) => text,
             other => other.to_string(),
         })?;
+    // Back before a move, the conversation thinks of the folder it was in
+    // then, and the chat stays in the one it is in.
+    let log = state.store.load(id).await.map_err(|e| e.to_string())?;
+    let engine = handle.engine_cell().clone();
+    engine
+        .tell_folder(id, &log)
+        .await
+        .map_err(|e| e.to_string())?;
     show(state, &handle).await?;
     handle.refresh_context().await;
     handle.refresh_workspace_detached();
@@ -99,6 +107,21 @@ pub(crate) async fn show(
         .await
         .map_err(|e| e.to_string())?;
     handle.publish_snapshot(wire_events(&events));
+    Ok(())
+}
+
+/// The same after a change that left the conversation as it was: a plan that
+/// waits goes on waiting.
+pub(crate) async fn show_again(
+    state: &Arc<ServerState>,
+    handle: &Arc<SessionHandle>,
+) -> Result<(), String> {
+    let (_guard, events) = state
+        .store
+        .load_snapshot_locked(handle.id)
+        .await
+        .map_err(|e| e.to_string())?;
+    handle.publish_hidden(wire_events(&events));
     Ok(())
 }
 

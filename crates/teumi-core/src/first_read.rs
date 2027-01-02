@@ -80,6 +80,27 @@ pub(crate) fn of(
     read
 }
 
+/// The chat moved to `to`, a folder of the same project. It keeps what it was
+/// told, so that the provider does not read it all anew; only instructions
+/// that are others there take the place of the old ones.
+pub fn moved(session: SessionId, to: &std::path::Path) {
+    let known = READ
+        .lock()
+        .ok()
+        .and_then(|all| all.as_ref()?.get(&session).cloned());
+    let Some(known) = known else { return };
+    let read = FirstRead {
+        working_dir: to.to_path_buf(),
+        memory_root: known.memory_root.clone(),
+        instructions: context::memory_section(&context::load_memory(to)),
+        project: known.project.clone(),
+        global: known.global.clone(),
+    };
+    if let Ok(mut all) = READ.lock() {
+        all.get_or_insert_default().insert(session, Arc::new(read));
+    }
+}
+
 /// The chat was summed up: its next request reads the files again.
 pub(crate) fn read_again(session: SessionId) {
     if let Ok(mut all) = READ.lock() {

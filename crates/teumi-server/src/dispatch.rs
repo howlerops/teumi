@@ -386,8 +386,14 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // The persona list is the same class as the model catalog: owner
         // only on a relayed tunnel (approvers and viewers do not pick
         // personas).
-        | Payload::PersonasReq {}
+        | Payload::PersonasReq { session_id: None }
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        Payload::PersonasReq {
+            session_id: Some(id),
+        } => match own(id) {
+            true => Ok(Owner),
+            false => Err(OTHER_SESSION),
+        },
         // Its sub-agents' work is part of what a watcher of the session sees.
         Payload::AgentLogReq { session_id, .. } => {
             if own(session_id) {
@@ -398,6 +404,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         }
         Payload::RewindPointsReq { session_id }
         | Payload::Rewind { session_id, .. }
+        | Payload::MoveSession { session_id, .. }
         | Payload::Btw { session_id, .. }
         | Payload::Recap { session_id }
         | Payload::Subtask { session_id, .. }
@@ -498,6 +505,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Personas { .. }
         | Payload::Skills { .. }
         | Payload::RewindPoints { .. }
+        | Payload::SessionMoved { .. }
         | Payload::AgentLog { .. }
         | Payload::Sync { .. }
         | Payload::Rewound { .. }
@@ -831,6 +839,9 @@ async fn dispatch_frame(
                         // served repo or its worktree from an earlier run.
                         let working_dir = match state.hub.handle(&meta.id) {
                             Some(handle) => Some(handle.working_dir().display().to_string()),
+                            None if meta.folder.as_ref().is_some_and(|folder| folder.moved) => {
+                                meta.folder.as_ref().map(|folder| folder.path.clone())
+                            }
                             None => state
                                 .hub
                                 .open_elsewhere(&meta.id)
@@ -879,11 +890,14 @@ async fn dispatch_frame(
         Payload::ExportSession { session_id } => {
             export_session(state, ctx, request_id, session_id).await;
         }
-        Payload::CreateTask { title, base } => {
+        Payload::CreateTask {
+            title,
+            base,
+            session_id,
+        } => {
             match crate::tasks::create_task(
                 state,
-                &state.hub,
-                &state.working_dir,
+                &crate::moving::checkout_of(state, session_id),
                 &title,
                 base.as_deref(),
             )
@@ -929,7 +943,8 @@ async fn dispatch_frame(
                 );
                 return Flow::Continue;
             };
-            match crate::rc::start_remote_control(state, session_id, &state.working_dir, &bridge) {
+            let folder = session_dir(state, Some(session_id));
+            match crate::rc::start_remote_control(state, session_id, &folder, &bridge) {
                 Ok(url) => send(
                     ctx,
                     reply(
@@ -1033,8 +1048,8 @@ async fn dispatch_frame(
         Payload::ModelsReq {} => {
             handle_models_req(state, ctx, request_id);
         }
-        Payload::PersonasReq {} => {
-            handle_personas_req(state, ctx, request_id);
+        Payload::PersonasReq { session_id } => {
+            handle_personas_req(state, ctx, request_id, session_id);
         }
         Payload::AgentLogReq {
             session_id,
@@ -1078,6 +1093,13 @@ async fn dispatch_frame(
             };
             send(ctx, answer);
         }
+        Payload::MoveSession { session_id, folder } => answer_later(
+            ctx,
+            state,
+            request_id,
+            session_id,
+            move |state| async move { crate::moving::move_session(&state, session_id, &folder).await },
+        ),
         // These wait for a model, so this connection goes on meanwhile.
         Payload::Btw {
             session_id,
@@ -1397,7 +1419,7 @@ async fn dispatch_frame(
         } => {
             match crate::tasks::merge_task(
                 state,
-                &state.working_dir,
+                &crate::moving::task_checkout(state, session_id),
                 &session_id,
                 message.as_deref(),
             )
@@ -1900,9 +1922,18 @@ fn handle_models_req(_state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: O
 /// The persona rows for `personas_req`: the configured personas sorted by
 /// name, each with its forced model and a one-line summary. The full system
 /// prompt never leaves the server.
-fn handle_personas_req(state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: Option<u64>) {
-    let personas = persona_rows(&state.hub.personas());
-    let styles = crate::workspace::style_rows(&state.working_dir, &state.hub.skills());
+fn handle_personas_req(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: Option<SessionId>,
+) {
+    let personas = match session_id.and_then(|id| state.hub.handle(&id)) {
+        Some(handle) => persona_rows(&handle.engine_cell().config.personas),
+        None => persona_rows(&state.hub.personas()),
+    };
+    let dir = session_dir(state, session_id);
+    let styles = crate::workspace::style_rows(&dir, &state.hub.skills());
     send(
         ctx,
         reply(request_id, None, Payload::Personas { personas, styles }),
@@ -1910,7 +1941,10 @@ fn handle_personas_req(state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: 
 }
 
 /// Where a session works; the server's own directory for an unknown one.
-fn session_dir(state: &ServerState, session_id: Option<SessionId>) -> std::path::PathBuf {
+pub(crate) fn session_dir(
+    state: &ServerState,
+    session_id: Option<SessionId>,
+) -> std::path::PathBuf {
     session_id
         .and_then(|id| state.hub.handle(&id))
         .map(|handle| handle.engine_cell().config.working_dir.clone())
@@ -2133,7 +2167,7 @@ async fn handle_fork(
             }
             match state.store.fork_at(session_id, turn).await {
                 Ok(new_id) => {
-                    let forked = state.hub.ensure_session(new_id, None);
+                    let forked = ensure_session_for(state, new_id);
                     if guest {
                         forked.hold_for_guest();
                     }
@@ -2171,8 +2205,16 @@ pub(crate) fn ensure_session_for(
             .hub
             .set_run_starter(queued_run_starter(Arc::downgrade(state)));
     }
-    let worktree = state.tasks.get(&id).map(|record| record.worktree);
-    state.hub.ensure_session_in(id, Some(id), worktree)
+    if let Some(handle) = state.hub.handle(&id) {
+        return handle;
+    }
+    if let Some(opened) = crate::moving::moved_to(state, id) {
+        return state.hub.ensure_session_moved(id, opened);
+    }
+    match state.tasks.get(&id) {
+        Some(record) => crate::moving::task_session(state, id, record.worktree),
+        None => state.hub.ensure_session_in(id, Some(id), None),
+    }
 }
 
 /// Set or take away a secret of the session (`set_secret`); returns what to
@@ -3459,7 +3501,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::RouterDefaults { .. } => "router_defaults",
         Payload::ModelsReq {} => "models_req",
         Payload::Models { .. } => "models",
-        Payload::PersonasReq {} => "personas_req",
+        Payload::PersonasReq { .. } => "personas_req",
         Payload::Personas { .. } => "personas",
         Payload::AgentLogReq { .. } => "agent_log_req",
         Payload::AgentLog { .. } => "agent_log",
@@ -3467,6 +3509,8 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::RewindPoints { .. } => "rewind_points",
         Payload::Rewind { .. } => "rewind",
         Payload::Rewound { .. } => "rewound",
+        Payload::MoveSession { .. } => "move_session",
+        Payload::SessionMoved { .. } => "session_moved",
         Payload::Btw { .. } => "btw",
         Payload::BtwAnswer { .. } => "btw_answer",
         Payload::Recap { .. } => "recap",
@@ -4266,6 +4310,7 @@ mod tests {
                 Payload::CreateTask {
                     title: text(),
                     base: None,
+                    session_id: None,
                 },
                 [false, false, false, false],
             ),
@@ -4412,12 +4457,20 @@ mod tests {
             ),
             (
                 "personas_req",
-                Payload::PersonasReq {},
+                Payload::PersonasReq { session_id: None },
                 [false, true, false, false],
             ),
             (
                 "rewind_points_req",
                 Payload::RewindPointsReq { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "move_session",
+                Payload::MoveSession {
+                    session_id: own,
+                    folder: "..".into(),
+                },
                 [false, true, false, false],
             ),
             (
@@ -4685,6 +4738,7 @@ mod tests {
         "ping",
         "router_defaults_req",
         "models_req",
+        "move_session",
         "personas_req",
         "rewind_points_req",
         "rewind",
@@ -5289,6 +5343,7 @@ mod tests {
                 "models_req",
                 "personas_req",
                 "rewind_points_req",
+                "move_session",
                 "rewind",
                 // Side questions and recaps run no tools.
                 "btw",

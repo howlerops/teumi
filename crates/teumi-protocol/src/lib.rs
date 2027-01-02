@@ -325,11 +325,14 @@ pub enum Payload {
     },
     /// Create a task: a new session bound to a fresh git worktree and
     /// branch off `base` (default HEAD of the server's repo). Answered by
-    /// a correlated `task_created`.
+    /// a correlated `task_created`. With `session_id`, one that was moved to
+    /// another project, it is that project's repo.
     CreateTask {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
     },
     /// Diff/branch status of a task session. Answered by `task_status`.
     GetTaskStatus { session_id: Uuid },
@@ -696,7 +699,11 @@ pub enum Payload {
     Models { models: Vec<ModelWire> },
     /// Ask for the configured personas (`[agents.<name>]` in config.toml),
     /// answered by `personas`. Clients send it when a persona picker opens.
-    PersonasReq {},
+    /// With `session_id`, those of the folder that session works in.
+    PersonasReq {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
+    },
     /// The reply to `personas_req`. UI effect (every client): the persona
     /// picker replaces its list with `personas`, in the order given (the
     /// server sorts by name). The row whose name equals
@@ -856,6 +863,19 @@ pub enum Payload {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prompt: Option<String>,
+    },
+    /// Move the session to another folder on the server's machine (`/move`).
+    /// `folder` is absolute, `~/...`, or from the session's folder on; `-` is
+    /// the one it was in before, and empty asks where it is. Refused while a
+    /// run or a sub-agent is at work. Answered by `session_moved`; every
+    /// attached client gets a fresh `snapshot`.
+    MoveSession { session_id: Uuid, folder: String },
+    /// The reply to `move_session`. UI effect: `text` as a note. `folder` is
+    /// where the session works now. A client that asked nothing never gets it.
+    SessionMoved {
+        session_id: Uuid,
+        folder: String,
+        text: String,
     },
     /// Ask something beside the conversation (`/btw`): answered from what the
     /// session knows, while a run goes on or not, without a trace in the
@@ -1835,6 +1855,16 @@ pub struct LiveState {
     /// set. UI effect: marks the current row in the style picker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
+    /// The folder the session works in. UI effect: the folder on the status
+    /// surface and in the list of sessions. Older peers omit it and still
+    /// parse: the client then goes by the list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// The project commands and skills of a session that was moved to another
+    /// folder than the server's (`move_session`), in place of `Welcome`'s
+    /// while the client shows this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<CommandWire>>,
 }
 
 /// A scheduled wake on the wire (H5a): when it next fires and what it runs.
@@ -2549,10 +2579,13 @@ mod tests {
     /// and never carry more than the name, model and one-line summary.
     #[test]
     fn personas_frames_roundtrip_with_snake_case_tags() {
-        let req = Frame::request(9, Payload::PersonasReq {});
+        let req = Frame::request(9, Payload::PersonasReq { session_id: None });
         let tag = serde_json::to_value(&req.payload).unwrap();
         assert_eq!(tag["type"], "personas_req");
-        assert!(matches!(roundtrip(&req).payload, Payload::PersonasReq {}));
+        assert!(matches!(
+            roundtrip(&req).payload,
+            Payload::PersonasReq { .. }
+        ));
 
         let rows = vec![
             PersonaWire {

@@ -99,7 +99,7 @@ async fn task_create_status_merge_roundtrip() {
     let repo = git_repo(dir.path()).unwrap();
     let (state, _store) = server_state(dir.path(), &repo);
 
-    let record = tasks::create_task(&state, &state.hub, &repo, "Fix the Login Bug", None)
+    let record = tasks::create_task(&state, &repo, "Fix the Login Bug", None)
         .await
         .unwrap();
     assert!(record.branch.starts_with("teumi/fix-the-login-bug-"));
@@ -162,7 +162,7 @@ async fn merge_conflict_aborts_cleanly() {
     let repo = git_repo(dir.path()).unwrap();
     let (state, _store) = server_state(dir.path(), &repo);
 
-    let record = tasks::create_task(&state, &state.hub, &repo, "Rewrite a.txt", None)
+    let record = tasks::create_task(&state, &repo, "Rewrite a.txt", None)
         .await
         .unwrap();
     commit_in_worktree(&record.worktree, "from the task\n", "task rewrites");
@@ -208,7 +208,7 @@ async fn create_task_requires_a_git_repo() {
     std::fs::create_dir_all(&plain).unwrap();
     let repo = dir.path().join("repo");
     let (state, _store) = server_state(dir.path(), &repo);
-    let err = tasks::create_task(&state, &state.hub, &plain, "no git here", None)
+    let err = tasks::create_task(&state, &plain, "no git here", None)
         .await
         .unwrap_err();
     assert!(err.to_string().contains("not a git repository"), "{err}");
@@ -238,7 +238,7 @@ async fn merge_refuses_when_checkout_is_not_the_base() {
     let dir = tempfile::tempdir().unwrap();
     let repo = git_repo(dir.path()).unwrap();
     let (state, _store) = server_state(dir.path(), &repo);
-    let record = tasks::create_task(&state, &state.hub, &repo, "Add line two", None)
+    let record = tasks::create_task(&state, &repo, "Add line two", None)
         .await
         .unwrap();
     commit_in_worktree(&record.worktree, "line1\nline2\n", "add line2");
@@ -276,7 +276,7 @@ async fn merge_conflict_reports_the_conflicted_files() {
     let dir = tempfile::tempdir().unwrap();
     let repo = git_repo(dir.path()).unwrap();
     let (state, _store) = server_state(dir.path(), &repo);
-    let record = tasks::create_task(&state, &state.hub, &repo, "Rewrite a.txt again", None)
+    let record = tasks::create_task(&state, &repo, "Rewrite a.txt again", None)
         .await
         .unwrap();
     commit_in_worktree(&record.worktree, "from the task\n", "task rewrites");
@@ -309,7 +309,7 @@ async fn create_task_rejects_malformed_base() {
         let dir = tempfile::tempdir().unwrap();
         let repo = git_repo(dir.path()).unwrap();
         let (state, _store) = server_state(dir.path(), &repo);
-        let err = tasks::create_task(&state, &state.hub, &repo, "Bad base", Some(bad))
+        let err = tasks::create_task(&state, &repo, "Bad base", Some(bad))
             .await
             .expect_err("malformed base must be refused");
         assert!(err.to_string().contains("invalid base"), "{bad:?}: {err}");

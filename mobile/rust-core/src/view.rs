@@ -3014,6 +3014,15 @@ pub struct SessionViewModel {
     /// local notice (see `teumi_protocol::Payload::Welcome`).
     #[serde(default)]
     pub project_commands: Vec<teumi_protocol::CommandWire>,
+    /// Those of the server's folder. A session that was moved to another one
+    /// has its own in `project_commands` (`LiveState.commands`).
+    #[serde(default)]
+    pub server_commands: Vec<teumi_protocol::CommandWire>,
+    #[serde(default)]
+    pub own_commands: bool,
+    /// Where the session works (`LiveState.folder`).
+    #[serde(default)]
+    pub folder: Option<String>,
     /// The output styles (they arrive with the personas), in server order.
     #[serde(default)]
     pub styles: Vec<teumi_protocol::StyleWire>,
@@ -3277,6 +3286,9 @@ pub struct ViewModelSnapshot {
     pub connection: ConnectionState,
     pub connection_label: String,
     pub session_id: Option<Uuid>,
+    /// The folder the session works in, on the server's machine.
+    #[serde(default)]
+    pub folder: Option<String>,
     pub server_version: String,
     /// The project command names the server listed in its welcome. The
     /// slash popup lists them after the built-ins, and a `/name` line is
@@ -3762,6 +3774,7 @@ impl ViewModelSnapshot {
             model,
             provider,
             goal: vm.goal.clone(),
+            folder: vm.folder.clone(),
             sessions: vm.sessions.clone(),
             automations: vm.automations.clone(),
             providers: vm.providers.clone(),
@@ -4124,6 +4137,16 @@ pub(crate) fn commit(vm: &mut SessionViewModel, mut entry: TranscriptEntry) {
     cap_rows(&mut vm.new_entries);
 }
 
+impl SessionViewModel {
+    /// The commands and skills of the server's folder are `rows` now.
+    pub(crate) fn set_server_commands(&mut self, rows: Vec<teumi_protocol::CommandWire>) {
+        self.server_commands = rows;
+        if !self.own_commands {
+            self.project_commands = self.server_commands.clone();
+        }
+    }
+}
+
 /// Fold a snapshot: `replay(events)` replaces the committed history in
 /// full, the live half seeds the in-flight view, and the naming prefix
 /// rolls forward from the log. Usage resets to the snapshot's cumulative
@@ -4245,6 +4268,16 @@ pub(crate) fn fold_snapshot(
     vm.model = live.model.clone();
     vm.provider = live.provider.clone();
     vm.model_auto = live.model_auto;
+    vm.own_commands = live.commands.is_some();
+    vm.project_commands = match &live.commands {
+        Some(own) => own.clone(),
+        None => vm.server_commands.clone(),
+    };
+    vm.folder = live.folder.clone();
+    let listed = vm.sessions.iter_mut().find(|row| row.id == session_id);
+    if let (Some(row), Some(folder)) = (listed, &live.folder) {
+        row.working_dir = Some(folder.clone());
+    }
     vm.goal = live.goal.clone();
     vm.persona = live.persona.clone();
     vm.style = live.style.clone();
@@ -6162,6 +6195,37 @@ mod copy_tests {
             pinned: false,
             subagent: false,
         }
+    }
+
+    /// A chat that was moved has the commands and the folder it works in; the
+    /// next chat on the screen has the server's.
+    #[test]
+    fn a_moved_session_has_its_folders_commands() {
+        let row = |name: &str| teumi_protocol::CommandWire {
+            name: name.into(),
+            ..Default::default()
+        };
+        let id = Uuid::from_u128(7);
+        let mut vm = SessionViewModel {
+            sessions: vec![meta(&id.to_string(), "moved", 1, None)],
+            ..SessionViewModel::default()
+        };
+        vm.set_server_commands(vec![row("home")]);
+        let mut fold = FoldState::default();
+        let live = LiveState {
+            folder: Some("/else".into()),
+            commands: Some(vec![row("there")]),
+            ..LiveState::default()
+        };
+        fold_snapshot(&mut vm, &mut fold, id, 1, &[], &live);
+        assert_eq!(vm.sessions[0].working_dir.as_deref(), Some("/else"));
+        assert_eq!(vm.folder.as_deref(), Some("/else"));
+        // The server's own list does not take its place.
+        vm.set_server_commands(vec![row("newer")]);
+        assert_eq!(vm.project_commands, [row("there")]);
+        let next = Uuid::from_u128(8);
+        fold_snapshot(&mut vm, &mut fold, next, 1, &[], &LiveState::default());
+        assert_eq!(vm.project_commands, [row("newer")]);
     }
 
     const ID_A: &str = "abcdef01-2345-6789-abcd-ef0123456789";

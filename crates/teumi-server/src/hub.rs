@@ -260,6 +260,18 @@ impl SessionStore for BroadcastingStore {
         Ok(())
     }
 
+    fn saved_folder(&self, id: SessionId) -> Option<teumi_types::folder::SessionFolder> {
+        self.inner.saved_folder(id)
+    }
+
+    fn save_folder(
+        &self,
+        id: SessionId,
+        folder: teumi_types::folder::SessionFolder,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_folder(id, folder)
+    }
+
     fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
         self.inner.saved_plan_state(id)
     }
@@ -431,6 +443,18 @@ impl SessionStore for PinnedCreateStore {
         self.inner.save_goal(id, goal)
     }
 
+    fn saved_folder(&self, id: SessionId) -> Option<teumi_types::folder::SessionFolder> {
+        self.inner.saved_folder(id)
+    }
+
+    fn save_folder(
+        &self,
+        id: SessionId,
+        folder: teumi_types::folder::SessionFolder,
+    ) -> teumi_core::Result<()> {
+        self.inner.save_folder(id, folder)
+    }
+
     fn saved_plan_state(&self, id: SessionId) -> teumi_types::PlanState {
         self.inner.saved_plan_state(id)
     }
@@ -565,6 +589,10 @@ pub struct SessionHandle {
     /// Tools the user allowed for the rest of the session (the `s`
     /// answer): later calls of these tools auto-approve, in any run.
     allow_tools: Mutex<std::collections::HashSet<String>>,
+    /// In a folder of another project than the server's (see `crate::moving`).
+    elsewhere: AtomicBool,
+    /// The commands and skills of its folder, when that is not the server's.
+    commands: Mutex<Option<Vec<teumi_protocol::CommandWire>>>,
     /// Canonical grouped tool view for Snapshot `live`.
     tracker: Mutex<ActivityTracker>,
     /// In-flight streaming buffers (cleared on the `Done` delta).
@@ -834,6 +862,59 @@ impl SessionHandle {
         }
     }
 
+    /// Refuses what a sub-agent that goes on beside the conversation would
+    /// trip over.
+    pub(crate) fn no_helpers(&self) -> Result<(), String> {
+        let helpers = Arc::clone(&self.engine_cell().config.background_subagents);
+        let helpers = lock(&helpers);
+        let at_work = helpers.values().find(|helper| {
+            helper.lead == Some(self.id)
+                && matches!(helper.status, teumi_core::BackgroundStatus::Running)
+        });
+        match at_work {
+            Some(helper) => Err(format!(
+                "the helper {} is at work; wait for it or stop it first",
+                helper.label
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Where the session works now (see `crate::moving`).
+    pub(crate) fn set_place(&self, opened: &crate::moving::Opened) {
+        self.elsewhere.store(opened.elsewhere, Ordering::Relaxed);
+        *lock(&self.commands) = opened.commands.clone();
+    }
+
+    /// Whether the user said "allow for this session" to anything.
+    pub(crate) fn has_allowed(&self) -> bool {
+        !lock(&self.allow_tools).is_empty()
+    }
+
+    /// Takes back "allow for this session".
+    pub(crate) fn forget_allowed(&self) {
+        lock(&self.allow_tools).clear();
+    }
+
+    /// The persona the session works as.
+    pub(crate) fn persona_name(&self) -> Option<String> {
+        lock(&self.persona).clone()
+    }
+
+    /// Ends the persona the session works as, if any.
+    pub(crate) fn drop_persona(&self) {
+        if self.persona_name().is_none() {
+            return;
+        }
+        let patch = ConfigPatch {
+            persona: Some(String::new()),
+            ..ConfigPatch::default()
+        };
+        if let Err(error) = self.apply_config(&patch) {
+            tracing::warn!(session = %self.id, %error, "the persona stays");
+        }
+    }
+
     /// Whether `agent` is a `/subtask` at work.
     fn is_subtask(&self, agent: Option<&str>) -> bool {
         agent.is_some_and(|agent| lock(&self.subtasks).iter().any(|label| label == agent))
@@ -966,6 +1047,7 @@ impl SessionHandle {
         let serving = self.serving();
         let remembered = self.remembered();
         let paused = self.engine_cell().config.pause.is_paused();
+        let folder = self.working_dir().display().to_string();
         let tracker = lock(&self.tracker);
         let approvals: Vec<PendingApproval> = lock(&self.live_approval).iter().cloned().collect();
         let live = LiveState {
@@ -1016,6 +1098,8 @@ impl SessionHandle {
             workspace_dirty: *lock(&self.workspace_dirty),
             wake: self.wake_wire(),
             jobs: teumi_core::jobs::list(self.id),
+            folder: Some(folder),
+            commands: lock(&self.commands).clone(),
         };
         self.secrets.clean(&live).unwrap_or(live)
     }
@@ -2561,6 +2645,7 @@ struct HubInner {
     wake_owner: Mutex<std::collections::HashSet<SessionId>>,
     /// `/reload` (set by `teumi serve`).
     workspace_reloader: OnceLock<crate::workspace::WorkspaceReloader>,
+    folder_opener: OnceLock<crate::moving::FolderOpener>,
     mcp_control: OnceLock<crate::mcp::McpControl>,
     sync_control: OnceLock<crate::sync::SyncControl>,
     handoff_control: OnceLock<crate::cloud::HandoffControl>,
@@ -2610,6 +2695,7 @@ impl SessionHub {
                 leases: Mutex::new(None),
                 wake_owner: Mutex::new(std::collections::HashSet::new()),
                 workspace_reloader: OnceLock::new(),
+                folder_opener: OnceLock::new(),
                 mcp_control: OnceLock::new(),
                 sync_control: OnceLock::new(),
                 handoff_control: OnceLock::new(),
@@ -2635,6 +2721,32 @@ impl SessionHub {
     /// Install the `/reload` rebuilder (first one wins).
     pub fn set_workspace_reloader(&self, reloader: crate::workspace::WorkspaceReloader) {
         let _ = self.inner.workspace_reloader.set(reloader);
+    }
+
+    /// Install what gives a session another project's folder (first one wins).
+    pub fn set_folder_opener(&self, opener: crate::moving::FolderOpener) {
+        let _ = self.inner.folder_opener.set(opener);
+    }
+
+    /// `base` for a session in `dir`, a folder of another project than the
+    /// server's. Without an opener it has no agents or tool servers of that
+    /// folder, and none of the server's folder either.
+    pub(crate) fn open_folder(
+        &self,
+        base: &Engine,
+        dir: &std::path::Path,
+    ) -> anyhow::Result<Engine> {
+        if let Some(opener) = self.inner.folder_opener.get() {
+            return (opener.0)(base, dir);
+        }
+        let mut engine = base.clone();
+        let mut tools = teumi_core::ToolRegistry::clone(&base.tools);
+        let servers = teumi_core::mcp_set::McpSet::elsewhere(Arc::clone(base.tools.mcp()));
+        servers.list(Vec::new());
+        tools.set_mcp(Arc::new(servers));
+        engine.tools = Arc::new(tools);
+        engine.config.working_dir = dir.to_path_buf();
+        Ok(engine)
     }
 
     /// Whether nobody was told yet which MCP servers do not run; now they are.
@@ -2693,7 +2805,23 @@ impl SessionHub {
         let handles: Vec<Arc<SessionHandle>> =
             lock(&self.inner.sessions).values().cloned().collect();
         for handle in handles {
-            adopt_workspace(&mut handle.engine_cell(), fresh, &old_rules);
+            if lock(&handle.commands).is_some() {
+                let rows =
+                    crate::workspace::command_rows(&handle.working_dir(), &fresh.config.skills);
+                *lock(&handle.commands) = Some(rows);
+            }
+            if !handle.elsewhere.load(Ordering::Relaxed) {
+                adopt_workspace(&mut handle.engine_cell(), fresh, &old_rules);
+                continue;
+            }
+            // It works in another project's folder, which is read again too.
+            let dir = handle.working_dir();
+            match self.open_folder(fresh, &dir) {
+                Ok(there) => adopt_workspace(&mut handle.engine_cell(), &there, &old_rules),
+                Err(error) => {
+                    tracing::warn!(session = %handle.id, %error, "its folder was not read again");
+                }
+            }
         }
         adopt_workspace(&mut template, fresh, &old_rules);
         self.set_engine(template);
@@ -2961,6 +3089,25 @@ impl SessionHub {
         pinned: Option<SessionId>,
         working_dir: Option<PathBuf>,
     ) -> Arc<SessionHandle> {
+        self.ensure_session_with(id, pinned, working_dir, None)
+    }
+
+    /// The handle of a session the user moved to another folder.
+    pub(crate) fn ensure_session_moved(
+        &self,
+        id: SessionId,
+        opened: crate::moving::Opened,
+    ) -> Arc<SessionHandle> {
+        self.ensure_session_with(id, Some(id), None, Some(opened))
+    }
+
+    fn ensure_session_with(
+        &self,
+        id: SessionId,
+        pinned: Option<SessionId>,
+        working_dir: Option<PathBuf>,
+        opened: Option<crate::moving::Opened>,
+    ) -> Arc<SessionHandle> {
         // Callers that can refuse ask `claim` first; this covers sessions
         // this server just created.
         let claimed = self.claim(id);
@@ -2979,6 +3126,9 @@ impl SessionHub {
         });
         let shared_store = Arc::clone(&template.store);
         let mut engine = template;
+        if let Some(opened) = &opened {
+            opened.furnish(&mut engine, opened.elsewhere);
+        }
         engine.store = PinnedCreateStore::new(Arc::clone(&shared_store), pinned);
         let secrets = SessionSecrets::default();
         secrets.guard(&mut engine);
@@ -3087,6 +3237,8 @@ impl SessionHub {
             approval_timeout: Mutex::new(default_approval_timeout()),
             allow_rest: AtomicBool::new(false),
             allow_tools: Mutex::new(std::collections::HashSet::new()),
+            elsewhere: AtomicBool::new(opened.as_ref().is_some_and(|o| o.elsewhere)),
+            commands: Mutex::new(opened.and_then(|o| o.commands)),
             tracker: Mutex::new(ActivityTracker::new()),
             text: Mutex::new(String::new()),
             reasoning: Mutex::new(String::new()),
