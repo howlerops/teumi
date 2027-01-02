@@ -244,7 +244,7 @@ def together(opts):
     plans, missing = [], []
     for a in opts.agents:
         build, rounds = bench.which_build(agents[a][0])["build"], range(1, opts.rounds + 1)
-        same = lambda r: r and (r["model"], r["effort"], r.get("build")) == (opts.model, opts.effort, build)
+        same = lambda r: r and (r["model"], r["effort"], r.get("build"), r.get("pick", "pair"), r.get("cheap_model")) == (opts.model, opts.effort, build, *who_answers(opts))
         plans.append([(rnd, c, a) for rnd in rounds for c in chats if same(alone.get((rnd, c.id, a)))])
         missing += ["%s %s" % (a, c.id) for rnd in rounds for c in chats if not same(alone.get((rnd, c.id, a)))]
     if missing:
@@ -255,10 +255,18 @@ def together(opts):
     carry_out(opts, agents, [p for p in plans if p], results(opts))
 
 
+def who_answers(opts):
+    """(how Teumi chooses the model, the cheap model when its picker does)."""
+    return opts.pick, opts.cheap_model if opts.pick == "picker" else None
+
+
 def carry_out(opts, agents, plans, done):
     """Play what is left of each plan in turn, and stop for good when the money, a plan or a sign-in is used up."""
     plan = [job for part in plans for job in part]
     first = next((r for r in done.values() if r["outcome"] not in AGAIN and (r["model"], r["effort"]) != (opts.model, opts.effort)), None)
+    other = next((r for r in done.values() if r["outcome"] not in AGAIN and (r.get("pick", "pair"), r.get("cheap_model")) != who_answers(opts)), None)
+    if other:
+        stop("The results in %s were played with --pick %s. Take another --name for this." % (opts.name, other.get("pick", "pair")))
     if first:
         stop("The results in %s are from %s at %s effort. Take another --name for %s at %s." % (opts.name, first["model"], first["effort"], opts.model, opts.effort))
     due = lambda part: [x for x in part if done.get((x[0], x[1].id, x[2]), {}).get("outcome", AGAIN[0]) in AGAIN]
@@ -285,7 +293,7 @@ def carry_out(opts, agents, plans, done):
         say(tag + (" ..." if opts.jobs == 1 else " starts"))
 
         def keep_row(row):
-            row.update({"round": rnd, "kind": chat.kind, "sealed": chat.sealed, "small": chat.small, "version": version, "jobs": opts.jobs, **({"at_once": opts.at_once, "beside": opts.beside} if opts.at_once else {}), **bench.which_build(path)})
+            row.update({"round": rnd, "kind": chat.kind, "sealed": chat.sealed, "small": chat.small, "version": version, "jobs": opts.jobs, "pick": who_answers(opts)[0], "cheap_model": who_answers(opts)[1], **({"at_once": opts.at_once, "beside": opts.beside} if opts.at_once else {}), **bench.which_build(path)})
             with lock:
                 bench.write(results_file(opts), json.dumps(row) + "\n", "a")
         mine = argparse.Namespace(**vars(opts), keep_row=keep_row)
@@ -465,6 +473,8 @@ def main():
     ap.add_argument("--max-usd", type=float, help="stop here, at list prices, everything in this results folder counted; needed for run and together")
     ap.add_argument("--jobs", type=int, default=1, help="chats at the same time (default 1; more is quicker, but the minutes mean less)")
     ap.add_argument("--model", default="claude-opus-5-6")
+    ap.add_argument("--pick", default="pair", choices=["pair", "one", "picker"], help="who answers in Teumi: --model with a cheaper partner (pair, as installed), --model alone (one), or the model picker, between --cheap-model and --model")
+    ap.add_argument("--cheap-model", default="claude-haiku-5-5", help="for --pick picker (default claude-haiku-5-5)")
     ap.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh", "max"])
     ap.add_argument("--minutes", type=float, default=15, help="time limit of one message (default 15)")
     ap.add_argument("--name", help="folder for the results, inside the bench folder (default chats, and aims for --aims)")
