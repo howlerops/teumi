@@ -4585,8 +4585,8 @@ mod tests {
     #[test]
     fn a_lesson_is_asked_for_in_full_with_a_yes_and_a_no() {
         use super::*;
-        let lesson = "`npm test` does not work in this project: there is no such script or \
-                      target. Run `pnpm test` instead.";
+        let lesson = "In this project run `make check`, not `npm test`: there is no such \
+                      script or target.";
         let call = ToolCall {
             id: "c".into(),
             name: teumi_view::SAVE_LESSON.into(),
@@ -4595,7 +4595,11 @@ mod tests {
         let asked = PendingApprovalView::new("r".into(), &call);
         let options: Vec<_> = asked.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(options, ["remember it", "no"]);
-        assert_eq!(asked.args_summary, lesson);
+        let start = "In this project run `make check`, not `npm test`";
+        assert!(
+            asked.args_summary.starts_with(start),
+            "one line: what to run"
+        );
         let rows = approval_preview(&call.name, &call.arguments, 6);
         assert_eq!(rows[0], lesson);
         assert!(rows[1].starts_with("It came up in 3 chats."), "{rows:?}");

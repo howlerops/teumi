@@ -58,6 +58,7 @@ Sources of truth in the code:
 | `review_model` | string (model id) | unset (no review) | When a run finishes with a diff, one tool-less review of that diff runs on this model. NeedsFix findings are fed back to the main model. Takes precedence over `[roles] critic`. |
 | `review_max_rounds` | integer | `1` | How many NeedsFix rounds the reviewer may request per run. Used only with `review_model`. |
 | `stuck_check` | boolean | `true` | Notice when the main agent goes round in circles, ask it once what it will do differently, and stop for you when that does not help. See [When the agent is stuck](#when-the-agent-is-stuck). |
+| `lessons` | boolean | `true` | Offer to remember the fix once the same mistake has come up in three chats of a project. See [Mistakes that come back](#mistakes-that-come-back). |
 
 Note on `default_model`: the engine default is `claude-sonnet-5-6`. When neither
 `--model` nor `default_model` is set, the chosen provider's first automatic
@@ -122,6 +123,41 @@ Where you see it:
 
 Sub-agents are not checked: they have a turn and a token limit and report to the main
 agent. `stuck_check = false` turns it off.
+
+### Mistakes that come back
+
+A chat starts without knowing what the last one ran into. So a command that cannot
+work in a project, such as `npm test` where there is no such script, can fail again
+in every one. Teumi counts these. In the third chat with the same mistake, it asks
+at the end of the run whether to remember the fix:
+
+> In this project run `make check`, not `npm test`: there is no such script or target.
+
+Nothing is remembered without your yes, and the question comes in every approval
+mode, also in yolo. A yes puts the line into the project's memory, which every later
+chat reads at its start, sub-agents included. A no is for good. A question that
+nobody answers within two minutes, or that you stop or write over, comes back once.
+
+- **What counts:** a shell command whose output says that it cannot work here (the
+  program, the script or target, or the folder is not there), or that failed when it
+  was started one way and passed when started another way, with no file changed
+  between. The command that worked later in the same run is the fix, and at least two
+  of the three chats have to agree on it.
+- **What does not:** a search that finds nothing, a file that is not there, a test
+  that fails, a tool that refuses. Those are ordinary steps.
+- **What is kept:** only the first words of the two commands and the reason, which is
+  one of Teumi's own sentences. No text from a file, a page or an output gets in, and
+  neither do values that may be secret. Until you say yes, the count is in
+  `~/.teumi/memory/<project>/lessons.json`, and no model sees it.
+- **When it is no longer so:** the count of a mistake goes as soon as its command
+  works. A lesson that you said yes to goes once two chats saw it work.
+- **See and change them:** `/memory` and `teumi memory list` show the lessons and
+  what is counted; `/memory forget <title>` takes a lesson out for good.
+
+No model is asked about any of this, so it costs nothing until you say yes, and about
+30 tokens a lesson in every chat after. A one-off job (`teumi "..."`), and an ACP
+client that does not show such questions to a person, only count.
+`lessons = false` turns all of it off.
 
 ### When a limit ends a message
 
@@ -1076,6 +1112,9 @@ The question is a `session/request_permission` with that key in the `_meta` of i
 - `path` is the file that is written, and `file` the same as seen from the folder
   that the run works in; a sub-agent may work in a copy of the project. More fields
   may come.
+- The same question, with the same promise, comes before Teumi remembers the fix for a
+  [mistake that came back](#mistakes-that-come-back): `file` is then "what Teumi
+  remembers of this project", and `path` lies in `~/.teumi/memory`.
 - `content` is always one `diff`: every line that changes, with up to three around
   it, and no `oldText` for a new file. A change that cannot be shown like that (over
   96 KB, or with characters that do not show) is refused without a question.
@@ -1520,7 +1559,7 @@ refuse to run while any sandbox is active.
 | `~/.config/teumi/env` | Saved provider keys, mode 0600, sourced at launch. |
 | `~/.teumi/sessions/` | Session transcripts, one JSONL file per session (`--sessions-dir`). |
 | `~/.teumi/workflows/`, `.teumi/workflows/` | Your workflows, everywhere and in this project (README, "Workflows"). |
-| `~/.teumi/memory/` | Workspace memory. Sits beside the sessions directory. |
+| `~/.teumi/memory/` | Workspace memory, and the count of [mistakes that come back](#mistakes-that-come-back). Sits beside the sessions directory. |
 | `~/.teumi/daemon.sock` | Daemon socket. |
 | `~/.teumi/serve.sock` | Unix socket of `teumi serve`. |
 | `~/.teumi/run/` | Sockets of further servers: one per extra terminal window. |

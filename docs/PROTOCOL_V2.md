@@ -189,6 +189,15 @@ UI effect: `PlanProposed` blocks on a decision exactly like an approval
   `SetConfig` from there with a rule that would lift the question. No picture of
   a tool is in any frame.
 
+- Additive: `ApprovalRequested` whose call is `save_lesson { lesson, title, chats }`
+  asks at the end of a run whether the fix of a mistake that came back may be
+  remembered ([CONFIG.md](CONFIG.md#mistakes-that-come-back)). `lesson` is the line
+  in full. It comes in every approval mode, with a `deadline_ms` of two minutes at
+  most, and only while a client is attached. Clients offer `allow_once` and `deny`;
+  any other yes counts as `allow_once`. Somebody the session is shared with may say
+  no; their yes is refused with an `Error`. An older client shows the call's name and
+  arguments, which say the same.
+
 UI effect: swarm rows update in place, and an overview lists every row, the
 ones at work first; a row opens the page of the agent's
 work, which takes the events as a transcript of its own; `AgentFinished` raises a toast when the agent is not the
@@ -876,7 +885,8 @@ All additive. `session_id` is absent before the first message of a client.
   - `context`: what fills the session's context, part by part, and how much of
     it `drop_output` would take out;
   - `usage`: tokens, cache and cost of the session by model, and by day;
-  - `memory`: the instruction files and the remembered facts;
+  - `memory`: the instruction files, the remembered facts, and the mistakes that
+    are counted and not remembered yet;
   - `todo`: the agent's list in full;
   - `debug`: versions, settings, tools and the last model calls;
   - `report`: the last seven days over all sessions, counted; `report_advice`:

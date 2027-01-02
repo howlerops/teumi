@@ -1691,7 +1691,7 @@ impl AgentSinks {
     fn for_mode(mode: RunMode) -> Self {
         Self {
             approver: if mode.interactive {
-                tty_approver()
+                tty_approver(mode.stream)
             } else {
                 None
             },
@@ -2677,7 +2677,9 @@ fn serve_provider_setup(engine: &Engine) -> Option<teumi_server::ProviderSetupWi
 /// so piped stdin keeps working. `y` allows once, `a` allows for the rest of
 /// the run, anything else denies. Returns `None` when stdin is not a
 /// terminal — Ask mode then keeps its block-and-explain behavior.
-fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
+/// `chat`: somebody is there for the next message. A one-off job may be a line
+/// of a script, which a question after its work would hold up.
+fn tty_approver(chat: bool) -> Option<Arc<teumi_core::Approver>> {
     use std::io::IsTerminal as _;
     if !std::io::stdin().is_terminal() {
         return None;
@@ -2687,6 +2689,11 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
     Some(Arc::new(move |ask: &teumi_core::ApprovalAsk<'_>| {
         let call = ask.call;
         let plain = teumi_view::yes_or_no(&call.name);
+        let lesson = call.name == teumi_core::lessons::ASK;
+        if lesson && !chat {
+            teumi_core::note_approval_denial(teumi_core::ApprovalDenial::NotShown);
+            return false;
+        }
         if rest_approved.load(Ordering::Relaxed) && !plain {
             return true;
         }
@@ -2742,6 +2749,11 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
                     true
                 }
                 "y" | "Y" | "yes" => true,
+                // An Enter meant for something else is not a no for good.
+                "" if lesson => {
+                    teumi_core::note_approval_denial(teumi_core::ApprovalDenial::TimedOut);
+                    false
+                }
                 _ => false,
             }
         })

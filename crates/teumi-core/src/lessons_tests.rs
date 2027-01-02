@@ -434,6 +434,36 @@ fn nothing_is_read_or_written_when_it_is_off_or_nothing_goes_wrong() {
     assert_eq!(std::fs::read_dir(lab.memory.path()).unwrap().count(), 0);
 }
 
+/// Chats in linked work trees are chats of the project.
+#[test]
+fn a_work_tree_learns_for_its_project() {
+    let lab = Lab::new();
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+        let done = git.args(args).current_dir(lab.work.path()).output();
+        assert!(done.unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    let trees = tempdir().unwrap();
+    for n in 1..CHATS {
+        let tree = trees.path().join(n.to_string());
+        git(&["worktree", "add", "-q", "--detach", tree.to_str().unwrap()]);
+        let config = crate::EngineConfig {
+            working_dir: tree,
+            lessons: Some(Lessons::new(lab.memory.path())),
+            ..Default::default()
+        };
+        let mut watch = Watch::start(&config, SessionId::new_v4());
+        for (command, output) in [MISSING, WORKS] {
+            watch.saw(command, output, command == MISSING.0, true);
+        }
+        assert_eq!(watch.offer(), None);
+    }
+    assert!(lab.chat().run(&[MISSING, WORKS]).offer().is_some());
+}
+
 #[test]
 fn a_damaged_file_costs_the_count_and_nothing_else() {
     let lab = Lab::new();

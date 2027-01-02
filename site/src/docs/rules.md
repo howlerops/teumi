@@ -75,6 +75,8 @@ teumi memory show "build order"
 teumi memory forget "build order"
 ```
 
+When the same mistake comes up in three chats, like a test command that the project doesn't have, Teumi offers to remember the fix. Nothing is saved without your yes. `lessons = false` in your config turns that off.
+
 In the app, `/memory` shows the same, along with everything Teumi is told at the start.
 
 ## How it talks
