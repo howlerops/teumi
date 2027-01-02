@@ -10,19 +10,17 @@ use std::collections::HashMap;
 use teumi_core::{ActionKind, ModelChoice, ModelSelector, SelectRequest};
 
 use crate::catalog::{lookup, Tier};
+use crate::lookup::is_clear_lookup;
 
 /// Remaining USD below which the selector downgrades to the cheap tier
 /// (budget pressure, Phase-3a R2).
 const BUDGET_PRESSURE_USD: f64 = 0.50;
 
-/// Chat tasks shorter than this many chars stay on the cheap tier.
-const SHORT_TASK_CHARS: usize = 240;
-/// Chat turns with context below this many tokens stay on the cheap tier.
-const SMALL_CONTEXT_TOKENS: u64 = 50_000;
-
-/// Conservative size/keyword router: cheap models for mechanical work
-/// (search, summarize, short chat), strong models for judgment work
-/// (planning, edits, long or large-context turns). Escalates to the strong
+/// Careful by design: the cheap model gets what the engine itself calls
+/// mechanical (searches by helpers, summaries) and messages that are clearly
+/// look-ups ([`is_clear_lookup`]); everything else runs on the strong model.
+/// A message keeps its model for all its steps ([`ModelSelector::select_step`]).
+/// Escalates to the strong
 /// tier when the chosen model's context window (from the R2 catalog) cannot
 /// hold the request's context.
 #[derive(Clone, Debug)]
@@ -85,7 +83,7 @@ impl HeuristicSelector {
     /// tier decision. Shared by the direct heuristic path (`select`) and the
     /// learned router's tier path (`select_with_tier`) — persona pins and
     /// `[router.actions]` overrides must hold on both.
-    fn pre_tier(&self, req: &SelectRequest) -> Option<ModelChoice> {
+    pub(crate) fn pre_tier(&self, req: &SelectRequest) -> Option<ModelChoice> {
         // Budget pressure (Phase-3a R2): inside the last ~$0.50 of a capped
         // run, everything downgrades — finishing the task cheaply beats
         // failing mid-edit on an exhausted budget.
@@ -129,40 +127,38 @@ impl HeuristicSelector {
         None
     }
 
-    /// Resolve a request against an already-decided tier (used by the
-    /// learned router, Phase-3a R3): same overflow escalation, caller's
-    /// reason (or the tier's default when empty).
+    /// Resolve a request against an already-decided tier: budget pressure and
+    /// overrides first, then the tier's model, or the strong one when the
+    /// cheap model's window cannot hold the context.
     pub(crate) fn select_with_tier(
         &self,
         req: &SelectRequest,
         tier: Tier,
-        reason: String,
+        mut reason: String,
     ) -> ModelChoice {
         if let Some(choice) = self.pre_tier(req) {
             return choice;
         }
-        let (tier, mut reason) = if reason.is_empty() {
-            let (t, r) = route_tier(req);
-            (t, r)
-        } else {
-            (tier, reason)
-        };
         let (mut model, mut provider) = match tier {
             Tier::Cheap => self.cheap.clone(),
             Tier::Strong => self.strong.clone(),
         };
 
         // Overflow escalation: a model that cannot hold the context is the
-        // wrong model, whatever the tier rules said.
+        // wrong model, whatever the tier rules said. The strong pair is the
+        // ceiling: if even it overflows we keep it and say so.
         if let Some(info) = lookup(&model) {
-            if req.context_tokens > info.context_window && tier == Tier::Cheap {
-                reason = format!(
-                    "{}; context_tokens={} overflows cheap model {} window ({}) → stepped up to strong tier",
-                    reason, req.context_tokens, model, info.context_window
+            if req.context_tokens > info.context_window {
+                let over = format!(
+                    "context_tokens={} overflows {} window ({})",
+                    req.context_tokens, model, info.context_window
                 );
-                let strong = self.strong.clone();
-                model = strong.0;
-                provider = strong.1;
+                if tier == Tier::Cheap {
+                    reason = format!("{reason}; {over} → stepped up to strong tier");
+                    (model, provider) = self.strong.clone();
+                } else {
+                    reason = format!("{reason}; {over}; strong is the ceiling");
+                }
             }
         }
 
@@ -184,126 +180,48 @@ impl ModelSelector for HeuristicSelector {
     }
 
     fn select(&self, req: &SelectRequest) -> ModelChoice {
-        if let Some(choice) = self.pre_tier(req) {
-            return choice;
-        }
+        let (tier, reason) = route_tier(req);
+        self.select_with_tier(req, tier, reason)
+    }
 
-        let (tier, mut reason) = route_tier(req);
-        let (mut model, mut provider) = match tier {
-            Tier::Cheap => self.cheap.clone(),
-            Tier::Strong => self.strong.clone(),
-        };
-
-        // Overflow escalation: a model that cannot hold the context is the
-        // wrong model, whatever the tier rules said. The strong pair is the
-        // ceiling — if even it overflows we keep it and say so.
-        if let Some(info) = lookup(&model) {
-            if req.context_tokens > info.context_window {
-                if tier == Tier::Cheap {
-                    reason = format!(
-                        "heuristic: context_tokens={} overflows cheap model {} window ({}) → stepped up to strong tier",
-                        req.context_tokens, model, info.context_window
-                    );
-                    let strong = self.strong.clone();
-                    model = strong.0;
-                    provider = strong.1;
-                } else {
-                    reason = format!(
-                        "heuristic: context_tokens={} overflows strong model {} window ({}); strong is the ceiling",
-                        req.context_tokens, model, info.context_window
-                    );
-                }
-            }
-        }
-
-        ModelChoice {
-            model,
-            provider,
-            reason,
-            confident: true,
-            context_window: None,
-        }
+    fn select_step(&self, req: &SelectRequest) -> ModelChoice {
+        let (tier, reason) = message_tier(&req.task);
+        self.select_with_tier(req, tier, reason)
     }
 }
 
-/// Tier mapping. Search/Summarize → cheap; Plan/Edit → strong; Chat → cheap
-/// only when both task and context are small. `reason` is always populated
-/// and machine-readable (routing decisions are auditable training data).
-fn route_tier(req: &SelectRequest) -> (Tier, String) {
-    match req.action {
-        ActionKind::Search => (
-            Tier::Cheap,
-            "heuristic: action=Search → cheap tier".to_string(),
-        ),
-        ActionKind::Summarize => (
-            Tier::Cheap,
-            "heuristic: action=Summarize → cheap tier".to_string(),
-        ),
-        ActionKind::Plan => (
-            Tier::Strong,
-            "heuristic: action=Plan → strong tier".to_string(),
-        ),
-        ActionKind::Edit => (
-            Tier::Strong,
-            "heuristic: action=Edit → strong tier".to_string(),
-        ),
-        ActionKind::Chat => {
-            // Short imperative tasks that name judgment work still need the
-            // strong tier ("optimize session loading" is not mechanical just
-            // because it is brief) — Phase-3a: learned-router fallback fix.
-            if starts_with_strong_verb(&req.task) {
-                (
-                    Tier::Strong,
-                    "heuristic: imperative strong verb → strong tier".to_string(),
-                )
-            } else {
-                chat_size_rule(req)
-            }
-        }
-    }
+/// Tier mapping. Search/Summarize → cheap; Plan/Edit → strong; Chat goes by
+/// what the message asks. `reason` is always populated and machine-readable
+/// (routing decisions are auditable training data).
+pub(crate) fn route_tier(req: &SelectRequest) -> (Tier, String) {
+    let tier = match req.action {
+        ActionKind::Search | ActionKind::Summarize => Tier::Cheap,
+        ActionKind::Plan | ActionKind::Edit => Tier::Strong,
+        ActionKind::Chat => return message_tier(&req.task),
+    };
+    let name = if tier == Tier::Cheap {
+        "cheap"
+    } else {
+        "strong"
+    };
+    (
+        tier,
+        format!("heuristic: action={:?} → {name} tier", req.action),
+    )
 }
 
-/// Verbs that mark judgment work even in a one-line task.
-const STRONG_VERBS: [&str; 10] = [
-    "implement",
-    "refactor",
-    "fix ",
-    "optimize",
-    "migrate",
-    "design ",
-    "review ",
-    "harden",
-    "rewrite",
-    "debug ",
-];
-
-fn starts_with_strong_verb(task: &str) -> bool {
-    let t = task.trim_start().to_lowercase();
-    STRONG_VERBS.iter().any(|v| t.starts_with(v))
-}
-
-fn chat_size_rule(req: &SelectRequest) -> (Tier, String) {
-    let chars = req.task.chars().count();
-    if chars >= SHORT_TASK_CHARS {
+/// The tier of a whole message, from its words alone: neither the step it is
+/// at nor the size of the chat moves it to the other model.
+pub(crate) fn message_tier(task: &str) -> (Tier, String) {
+    if is_clear_lookup(task) {
         (
-            Tier::Strong,
-            format!("heuristic: long task ({} chars) → strong tier", chars),
-        )
-    } else if req.context_tokens >= SMALL_CONTEXT_TOKENS {
-        (
-            Tier::Strong,
-            format!(
-                "heuristic: large context ({} tokens) → strong tier",
-                req.context_tokens
-            ),
+            Tier::Cheap,
+            "heuristic: clear look-up → cheap tier".to_string(),
         )
     } else {
         (
-            Tier::Cheap,
-            format!(
-                "heuristic: action=Chat, short task ({} chars) → cheap tier",
-                chars
-            ),
+            Tier::Strong,
+            "heuristic: no clear look-up → strong tier".to_string(),
         )
     }
 }
@@ -400,39 +318,46 @@ mod tests {
     }
 
     #[test]
-    fn chat_short_task_small_context_is_cheap() {
-        let c = selector().select(&req(ActionKind::Chat, "hi there", 100));
+    fn only_a_clear_look_up_is_cheap() {
+        let c = selector().select(&req(ActionKind::Chat, "where is the config read", 100));
         assert_eq!(c.model, CHEAP);
-        assert!(c.reason.contains("cheap"), "reason: {}", c.reason);
+        assert!(c.reason.contains("clear look-up"), "reason: {}", c.reason);
+        // Short says nothing about easy.
+        for task in ["hi there", "yes", "make the upload resumable", ""] {
+            let c = selector().select(&req(ActionKind::Chat, task, 100));
+            assert_eq!(c.model, STRONG, "{task:?}: {}", c.reason);
+        }
     }
 
     #[test]
-    fn chat_long_task_is_strong() {
-        let task = "x".repeat(300);
-        let c = selector().select(&req(ActionKind::Chat, &task, 100));
-        assert_eq!(c.model, STRONG);
-        assert!(c.reason.contains("300 chars"), "reason: {}", c.reason);
+    fn a_message_keeps_its_model_for_all_its_steps() {
+        let s = selector();
+        for (task, model) in [
+            ("where is the config read", CHEAP),
+            ("make the upload resumable", STRONG),
+        ] {
+            for action in [ActionKind::Chat, ActionKind::Search, ActionKind::Edit] {
+                for tokens in [100, 49_999, 50_000, 300_000] {
+                    let c = s.select_step(&req(action, task, tokens));
+                    assert_eq!(
+                        c.model, model,
+                        "{task:?} {action:?} at {tokens}: {}",
+                        c.reason
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn chat_at_task_threshold_is_strong() {
-        // <240 chars is short; exactly 240 is not.
-        let task = "x".repeat(240);
-        let c = selector().select(&req(ActionKind::Chat, &task, 100));
-        assert_eq!(c.model, STRONG);
-    }
-
-    #[test]
-    fn chat_large_context_is_strong() {
-        let c = selector().select(&req(ActionKind::Chat, "short", 50_000));
-        assert_eq!(c.model, STRONG);
-        assert!(c.reason.contains("large context"), "reason: {}", c.reason);
-    }
-
-    #[test]
-    fn chat_just_under_context_threshold_is_cheap() {
-        let c = selector().select(&req(ActionKind::Chat, "short", SMALL_CONTEXT_TOKENS - 1));
-        assert_eq!(c.model, CHEAP);
+    fn an_override_for_an_action_holds_for_its_steps() {
+        let s = HeuristicSelector::default().with_overrides(HashMap::from([(
+            ActionKind::Edit,
+            "claude-opus-5-6".to_string(),
+        )]));
+        let step = |action| s.select_step(&req(action, "where is it", 100)).model;
+        assert_eq!(step(ActionKind::Edit), "claude-opus-5-6");
+        assert_eq!(step(ActionKind::Search), CHEAP);
     }
 
     #[test]

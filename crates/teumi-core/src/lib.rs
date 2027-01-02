@@ -735,6 +735,15 @@ pub struct ModelChoice {
 pub trait ModelSelector: Send + Sync {
     fn select(&self, req: &SelectRequest) -> ModelChoice;
 
+    /// The model for one step of a message in the main loop. `req.task` is
+    /// what the user asked and `req.action` what the step before it did. A
+    /// selector that reads the message overrides this, so that all steps of a
+    /// message run on one model: whoever reads the code also changes it, and
+    /// the prompt cache holds. Default: [`Self::select`].
+    fn select_step(&self, req: &SelectRequest) -> ModelChoice {
+        self.select(req)
+    }
+
     /// True when every selection is an explicit pin (`--model`, `--provider`,
     /// a `/model` pick or a persona's forced model). Configured
     /// [`ModelRoles`] yield to a pin (H7c precedence: pin > role > router).
@@ -1078,6 +1087,13 @@ impl ModelSelector for LiveSelector {
         match self.live.model() {
             Some(picked) => picked.select(req),
             None => self.base.select(req),
+        }
+    }
+
+    fn select_step(&self, req: &SelectRequest) -> ModelChoice {
+        match self.live.model() {
+            Some(picked) => picked.select(req),
+            None => self.base.select_step(req),
         }
     }
 

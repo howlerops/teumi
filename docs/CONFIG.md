@@ -67,10 +67,10 @@ gets an error and should set `claude-opus-5-5`.
 
 Which model answers: `--model`, or a `/model` pick in the session, answers every
 turn. So does `default_model`, unless `[pair] lead` names another lead, or
-`[router]`, `[judge]` or `[kev]` is set beside it (then each turn is routed);
+`[router]`, `[judge]` or `[kev]` is set beside it (then each message is routed);
 `[roles]` still applies over it. With neither, `--provider` pins its own default
 model, pair mode's lead answers, or, without a pair, the router picks for each
-turn. A model you chose is never swapped for another when its key or sign-in is
+message. A model you chose is never swapped for another when its key or sign-in is
 refused: the turn fails and says so. When the provider of `default_model` has no
 key or sign-in at start, a note says so and Teumi picks from your other
 providers. The status line names the model that answers; while the router picks
@@ -501,11 +501,23 @@ has 30 seconds; after that serve exits without it. See [HANDOFF.md](HANDOFF.md).
 
 ## [router]
 
-Model selection for each turn. `teumi router eval` scores the selector offline.
+Model selection for each message. It acts only without pair mode, see `[pair]`.
+
+The router is careful. The cheap model gets a message only when it is clearly a
+look-up: short, one that begins like "where", "which", "list" or "show me", and
+with no word of work or judgment in it. Everything else, and every language but
+English, runs on the strong model. A message keeps its model for all its steps,
+also when the chat is long. It changes only when the cheap model's window is too
+small for the chat, when the run nears its `--max-cost`, when an action has a model
+of its own under `actions`, or when you add something while it works. Helpers'
+searches and summaries run on the cheap model.
+
+`teumi router eval` scores the router on a few built-in examples. How it does on
+hundreds of others is in [evals/PERFORMANCE.md](../evals/PERFORMANCE.md#the-model-picker-jan-2-2027).
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `mode` | string | `learned` | `learned` uses corpus centroids with a rules fallback. `heuristic` uses rules only. Any other value stops startup. |
+| `mode` | string | `learned` | `learned` uses the rules above and a comparison with learned examples, which can only add to what the strong model gets. `heuristic` uses the rules only. Any other value stops startup. |
 | `cheap_model` | string (model id) | derived | Model for the cheap tier. |
 | `strong_model` | string (model id) | derived | Model for the strong tier. |
 | `actions` | table of action to model id | unset | Per-action overrides. Valid keys: `chat`, `search`, `summarize`, `plan`, `edit`. Overrides win over the tier models. |
@@ -584,12 +596,14 @@ its spend is `--max-cost <usd>`, which is unset by default.
 
 ## [judge]
 
-An optional LLM routing judge. It classifies task complexity before routing.
+An optional LLM routing judge. It reads a message once, before its first step, and
+what it says holds for all steps. Something you add while the work goes on is
+judged again, with the message.
 When `[judge]` is set, `[kev]` is ignored.
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `mode` | string | `ambiguous` | `ambiguous` asks the judge only when the router is unsure. `always` asks it for every decision. Any other value stops startup. |
+| `mode` | string | `ambiguous` | `ambiguous` asks the judge only when the router is unsure, which is for most messages that are no clear look-up. `always` asks it for every message. Any other value stops startup. |
 | `model` | string (model id) | the cheap-tier model | Judge model. |
 | `provider` | string | the run's default provider | Provider the judge model is called through. |
 

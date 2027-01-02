@@ -1938,6 +1938,10 @@ fn build_agent_opt(
                 .router
                 .as_ref()
                 .and_then(|r| r.cheap_model.clone())
+                .or_else(|| {
+                    teumi_router::derive_tiers(std::slice::from_ref(&judge_provider_id))
+                        .map(|(cheap, _)| cheap)
+                })
                 .or_else(|| default_model_for_provider(&judge_provider_id))
                 .unwrap_or_else(|| "claude-haiku-5-5".to_string());
             let model = judge.model.clone().unwrap_or(cheap_default);
