@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Offline test of the release scripts: a fake `gh` answers from files and
-# writes down what it was told to change. Run: scripts/test-release.sh
+# writes down what it was told to change, and a fake Apple checks the signed
+# macOS programs. Run: scripts/test-release.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -79,7 +80,7 @@ jobs cancelled "$MAC" failure b
 expect "no Mac and a failure" fail "not every check passed" by_hand
 
 publish() { rm -f "$ROOT/did"; "$HERE/publish-release.sh" v1.2.3 c0ffee "$ROOT/assets" && cat "$ROOT/did" 2>/dev/null || return 1; }
-for f in a.tar.gz SHA256SUMS SHA256SUMS.sig; do echo "$f" > "$ROOT/assets/$f"; done
+for f in a.tar.gz x-apple-darwin.tar.gz x-apple-darwin.tar.gz.sha256 SHA256SUMS SHA256SUMS.sig; do echo "$f" > "$ROOT/assets/$f"; done
 expect "tag comes with the published draft" pass \
   "release edit v1.2.3 --draft=false --latest" publish
 expect "a draft first, on the commit" pass \
@@ -94,12 +95,67 @@ again() { rm -f "$ROOT/did"; "$HERE/publish-release.sh" v1.2.3 c0ffee "$ROOT/ass
 expect "out with these files: nothing to do" pass "with these files" again
 rm "$ROOT/release.json"; touch "$ROOT/tag"
 expect "a tag without a release" fail "exists without a release" publish
-SIGN_ONLY=true expect "sign_only signs what is there" pass "release upload v1.2.3" publish
+echo '{"assets":[{"name":"x-apple-darwin.tar.gz"}]}' > "$ROOT/release.json"
+SIGN_ONLY=true expect "sign_only replaces the macOS archives" pass \
+  "x-apple-darwin.tar.gz.sha256 --clobber" publish
+SIGN_ONLY=true expect "sign_only signs what is there" pass "SHA256SUMS --clobber" publish
+echo '{"assets":[{"name":"SHA256SUMS"}]}' > "$ROOT/release.json"
+SIGN_ONLY=true expect "sign_only again: the same files" pass "release edit v1.2.3" publish
+echo other > "$ROOT/SUMS"
+SIGN_ONLY=true expect "sign_only never replaces files that are out" fail "out already, with other files" publish
 
 mkdir "$ROOT/dist"; echo cli > "$ROOT/cli"; echo app > "$ROOT/app"
 "$HERE/package-release.sh" t "$ROOT/cli" "$ROOT/app" "$ROOT/dist" > /dev/null
 contents() { (cd "$ROOT/dist" && shasum -a 256 -c ./*.sha256 && tar -tzf "$1-t.tar.gz" | tr '\n' ' '); }
 expect "teumi archive" pass "teumi teumi-app-tui " contents teumi
 expect "archive for old installs" pass "modron modron-app-tui " contents modron
+
+# sign.sh with a made-up Apple: fake_rcodesign.py signs tiny programs for real
+# as far as check.py looks, and answers from the folder $APPLE.
+export RCODESIGN="$HERE/mac-on-linux/fake_rcodesign.py" APPLE="$ROOT/apple" PROGRAMS="$ROOT/programs"
+SECRETS=(MAC_CERTIFICATE_PASSWORD=word APPLE_API_KEY=key APPLE_API_KEY_ID=id APPLE_API_ISSUER=issuer)
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$ROOT/key.pem" -out "$ROOT/cert.pem" \
+  -subj "/CN=Developer ID Application: Somebody (TEAM)" 2> /dev/null
+openssl pkcs12 -export -legacy -inkey "$ROOT/key.pem" -in "$ROOT/cert.pem" -passout pass:word -out "$ROOT/cert.p12"
+SECRETS+=("MAC_CERTIFICATE=$(base64 < "$ROOT/cert.p12")")
+# sign <release|practice> <variables...>: on fresh programs
+sign() {
+  local mode="$1"; shift
+  rm -rf "$PROGRAMS"; mkdir -p "$PROGRAMS" "$APPLE"
+  "$RCODESIGN" build "$PROGRAMS/teumi" "$PROGRAMS/teumi-app-tui"
+  env "$@" WAIT_SECONDS="${WAIT_SECONDS:-60}" "$HERE/mac-on-linux/sign.sh" "$mode" v1.2.3 "$PROGRAMS"
+}
+check() { python3 "$HERE/mac-on-linux/check.py" "$@" "$PROGRAMS/teumi" "$PROGRAMS/teumi-app-tui"; }
+apple() { rm -rf "$APPLE"; mkdir "$APPLE"; [ $# = 0 ] || echo "$1" > "$APPLE/answer"; }
+
+apple
+expect "practice needs no secret" pass "signed pages" sign practice
+expect "a practice run's programs are not for a release" fail "no signature of an Apple" check --release
+expect "nor is what the linker wrote" fail "not as dev.teumi.cli" eval \
+  '"$RCODESIGN" build "$PROGRAMS/teumi" "$PROGRAMS/teumi-app-tui"; check --release'
+expect "practice asks nobody" pass "" test ! -e "$APPLE/sent"
+for name in MAC_CERTIFICATE MAC_CERTIFICATE_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+  expect "a release without $name" fail "::error::no $name:" sign release "${SECRETS[@]}" "$name="
+done
+expect "a wrong password" fail "does not open" sign release "${SECRETS[@]}" MAC_CERTIFICATE_PASSWORD=other
+expect "no certificate" fail "is not base64" sign release "${SECRETS[@]}" MAC_CERTIFICATE=-----
+expect "nothing went to Apple" pass "" test ! -e "$APPLE/sent"
+expect "signed and accepted" pass "with a ticket for each" sign release "${SECRETS[@]}"
+expect "its programs are for a release" pass "signed pages" check --release
+expect "and not for a practice run" fail "this is not a release" check --practice
+printf x | dd of="$PROGRAMS/teumi" bs=1 seek=5000 conv=notrunc 2> /dev/null
+expect "a byte changed after that" fail "does not match the signature" check --release
+expect "run again: nothing is sent twice" pass "sent to Apple before" sign release "${SECRETS[@]}"
+expect "one upload in all" pass "" test "$(wc -l < "$APPLE/sent")" = 1
+apple Invalid
+expect "Apple says no" fail "The signature is bad" sign release "${SECRETS[@]}"
+apple "In Progress"
+WAIT_SECONDS=0 expect "Apple takes its time" fail "has not answered yet" sign release "${SECRETS[@]}"
+apple Half
+expect "a ticket for one program only" fail "made no ticket for" sign release "${SECRETS[@]}"
+apple Down
+expect "the service refuses the key" fail "does not take the key" sign release "${SECRETS[@]}"
+apple Upload
+expect "the upload breaks" fail "Start a new run" sign release "${SECRETS[@]}"
 
 exit "$FAILED"

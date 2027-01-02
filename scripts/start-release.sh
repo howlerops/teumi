@@ -29,7 +29,17 @@ tar -xzf "$DIR/modron-$TARGET.tar.gz" -C "$WORK/old"
 TEUMI="$WORK/new/teumi" APP="$WORK/new/teumi-app-tui"
 cmp "$TEUMI" "$WORK/old/modron"
 cmp "$APP" "$WORK/old/modron-app-tui"
-[ "$TARGET" != aarch64-apple-darwin ] || codesign --verify --strict --verbose=2 "$TEUMI" "$APP"
+if [ "$TARGET" = aarch64-apple-darwin ]; then
+    codesign --verify --strict --verbose=2 "$TEUMI" "$APP"
+    if codesign --display --verbose=2 "$TEUMI" 2>&1 | grep -q '^Authority=Developer ID Application'; then
+        # The second asks Apple, so it needs the network.
+        codesign --verify --strict -R='anchor apple generic' "$TEUMI" "$APP" || fail "not signed through Apple"
+        codesign --verify --check-notarization -R='notarized' "$TEUMI" "$APP" || fail "Apple knows no check of these programs"
+        echo "signed with the Apple certificate and checked by Apple"
+    else
+        echo "note: no Apple signature, as in a practice run that is not on main"
+    fi
+fi
 
 echo "== the programs"
 cd "$WORK/project"

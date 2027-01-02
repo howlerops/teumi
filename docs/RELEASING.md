@@ -2,13 +2,14 @@
 
 `release.yml` publishes a release: start the workflow on main with the version.
 It checks that CI passed on that exact commit, builds both platforms on Linux,
-writes `SHA256SUMS` over the archives and signs it. `teumi upgrade`, the update
+signs the macOS programs with the Apple certificate and has Apple check them
+("Apple's signature" below), writes `SHA256SUMS` over the archives and signs it. `teumi upgrade`, the update
 that downloads itself and `install.sh` take an archive only when its digest is
 in `SHA256SUMS` and `SHA256SUMS.sig` is a signature over that file by a key they
 know. Whoever can change the files of a release but does not have the key
 cannot get anything installed.
 
-The last job signs, tags and publishes, in one go. Until then nothing is public,
+The last job signs `SHA256SUMS`, tags and publishes, in one go. Until then nothing is public,
 the version is not used up and everybody stays on the one before.
 
 1. Set the version in `Cargo.toml`, `app/Cargo.toml`, `crates/teumi-cli/Cargo.toml`
@@ -25,8 +26,14 @@ the version is not used up and everybody stays on the one before.
 
 The site needs no step: the release starts its update ("The site" below).
 
-A practice run (`practice`) does all of it on any branch, but signs, tags and
-publishes nothing. Its archives are on the run's page for two weeks.
+A practice run (`practice`) does all of it on any branch, but tags and publishes
+nothing. Its archives are on the run's page for two weeks. What its macOS
+programs carry depends on the branch:
+
+- on main, the Apple signature, and Apple checks them: they are what a release
+  would publish;
+- on any other branch, the same signature without a certificate. They run under
+  the same rules on a Mac, so the ten-minute check can use them.
 
 ## The ten-minute check
 
@@ -144,10 +151,13 @@ zig as the linker, so a release needs no Mac. There is no Apple SDK in it:
 When a new or updated crate uses another one, the build stops with `undefined
 symbol: _Name`: add that name to the library's `.tbd` file, or a file for a new
 library. `check.py` then compares every page of the programs with their ad-hoc
-signature, without which Apple silicon does not start them.
+signature, without which Apple silicon does not start them. These programs are
+the artifact `unsigned-aarch64-apple-darwin` of a run, and the next job signs
+them again.
 
 `scripts/start-release.sh <version> <folder>` starts the finished programs
-on an Apple silicon Mac without installing them. No release does this, because
+on an Apple silicon Mac without installing them, and says whether they carry
+Apple's signature. No release does this, because
 GitHub rarely has such a Mac free. Do it by hand after a change to the build:
 `gh run download <run> --repo howlerops/teumi --name
 archives-aarch64-apple-darwin --dir <folder>` takes the files of a practice run.
@@ -165,7 +175,81 @@ gh release create $V dist/* --repo howlerops/teumi --target "$(git rev-parse HEA
 ```
 
 Then start the workflow on main with `sign_only`: it builds nothing, signs what
-is on the release and publishes it.
+is on the release, the macOS programs with the Apple certificate too, and
+publishes it.
+
+## Apple's signature
+
+From v0.1.24 on, the two macOS programs are signed with the Developer ID of an
+Apple developer account and checked by Apple (notarized). A browser marks what
+it downloads, and a Mac then starts only programs like that without a warning.
+`install.sh`, `teumi upgrade`, the background update and Homebrew set no such
+mark, unpack the same archives by the same digests, and change nothing in them,
+so they work as before. This signature is apart from the one over `SHA256SUMS`,
+which is what an update goes by.
+
+The job `sign the macOS programs` does it on Linux, between the build and the
+last job, with `scripts/mac-on-linux/sign.sh`. It uses `rcodesign`, pinned by
+digest, so a release still needs no Mac:
+
+- **Signed** with Apple's timestamp, so that the signature outlives the
+  certificate, and under the names `dev.teumi.cli` and `dev.teumi.app-tui`. Never
+  change these: a Mac keeps what somebody allowed under name and account.
+- **Hardened runtime.** Apple asks for it. It forbids code made at run time,
+  libraries from others and a debugger. Teumi does none of that, so there are no
+  exceptions (entitlements). What it starts, such as the shell, tool servers and
+  the recorder of `/voice`, runs under its own rules. One thing changes: macOS
+  takes `DYLD_*` variables of the shell away from such a program, so a tool
+  server that needs one gets it in its own `env`.
+- **Checked by Apple.** Usually in minutes. Apple's answer, a ticket for each
+  program, cannot be attached to a bare program or a `.tar.gz`. It stays with
+  Apple, and a Mac looks it up when it first starts a program with a browser's
+  mark. Offline it then warns, as it does for every command-line program.
+
+`check.py --release` wants all of this, in that job and once more in the last
+one on the packed archives. So a release without Apple's signature stops before
+anything is public.
+
+### The certificate and Apple's key
+
+In GitHub, under Settings > Environments, the environment `mac-release` allows
+only the branch `main` and holds five secrets. Only that one job sees them:
+
+- `MAC_CERTIFICATE`: the Developer ID Application certificate with its key, as a
+  `.p12` file in base64;
+- `MAC_CERTIFICATE_PASSWORD`: the password of that file;
+- `APPLE_API_KEY`: the App Store Connect API key, the text of the `.p8` file;
+- `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`: its two ids.
+
+The holder of the Apple developer account makes them: the certificate under
+Certificates, Identifiers & Profiles, the key in App Store Connect under Users
+and Access > Integrations, as a team key with the role Developer. The name on the
+account and its team ID are in every signed program, for anyone to read.
+
+A certificate lasts five years; what it signed stays good. For a new one, replace
+the first two secrets. One that leaked is revoked at Apple, and then a Mac
+refuses everything signed with it: publish a release with the new one first.
+
+### When it fails
+
+Nothing is public then. The run names the cause:
+
+- **A secret is missing or wrong.** Fix it in `mac-release`, then run the failed
+  jobs again.
+- **Apple has not answered.** The job waits 50 minutes. Apple takes a closer look
+  at some uploads, mostly the first ones of an account, and that can take hours
+  or days. Run the failed jobs of the same run again later: it goes on waiting
+  for the same answer. A new run would send the programs again and wait behind
+  the first.
+- **Apple said no.** Its reasons are in the run, one line for each.
+
+### Checking it by hand, on a Mac
+
+```sh
+codesign --verify --strict --verbose=2 teumi teumi-app-tui
+codesign --verify --check-notarization -R='notarized' teumi teumi-app-tui && echo checked by Apple
+codesign --display --verbose=2 teumi
+```
 
 ## The key
 

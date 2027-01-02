@@ -15,7 +15,7 @@ on:
         required: false
         type: string
       practice:
-        description: "Practice run: build and check everything, on any branch. Signs, tags and publishes nothing."
+        description: "Practice run: build and check everything, on any branch. Tags and publishes nothing. On main it signs the macOS programs with the Apple certificate."
         type: boolean
         default: false
       mac_tests_by_hand:
@@ -66,7 +66,7 @@ jobs:
           fi
           if [ "$PRACTICE" = true ]; then
             if [ "$SIGN_ONLY" = true ]; then
-              echo "::error::a practice run signs nothing: pick one of the two"; exit 1
+              echo "::error::a practice run publishes nothing: pick one of the two"; exit 1
             fi
             exit 0
           fi
@@ -161,9 +161,64 @@ jobs:
           docker run --rm -v "$PWD:/teumi:ro" -w /teumi \
             python:3.8-slim-buster@sha256:8799b0564103a9f36cfb8a8e1c562e11a9a6f2e3bb214e2adc23982b36a04511 \
             scripts/start-release.sh "${RELEASE_TAG#v}" dist
+      # Only names that begin with `archives-` are ever published.
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: archives-${{ matrix.target }}
+          name: ${{ matrix.target == 'aarch64-apple-darwin' && 'unsigned' || 'archives' }}-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  # On main: signs the macOS programs with the Apple developer account's
+  # certificate and has Apple check them, also in a practice run. The only job
+  # that sees those secrets: they are in an environment that only main may use.
+  # On another branch the programs get the same signature without a certificate.
+  mac:
+    name: sign the macOS programs
+    needs: [request, build]
+    if: ${{ !cancelled() && needs.request.result == 'success' && (needs.build.result == 'success' || inputs.sign_only) }}
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref == 'refs/heads/main' && 'mac-release' || '' }}
+    timeout-minutes: 75
+    env:
+      TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Take this run's programs
+        if: ${{ !inputs.sign_only }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-aarch64-apple-darwin
+          path: unsigned
+      - name: Take the programs on the release
+        if: ${{ inputs.sign_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release download "$RELEASE_TAG" --pattern "teumi-$TARGET.tar.gz*" --dir unsigned
+      - name: Unpack
+        run: |
+          (cd unsigned && shasum -a 256 -c "teumi-$TARGET.tar.gz.sha256")
+          mkdir programs
+          tar -xzf "unsigned/teumi-$TARGET.tar.gz" -C programs
+      - name: Sign
+        env:
+          MODE: ${{ github.ref == 'refs/heads/main' && 'release' || 'practice' }}
+          MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          scripts/mac-on-linux/sign.sh "$MODE" "$RELEASE_TAG" programs
+          if [ "$MODE" = practice ]; then
+            echo "::notice::not on main: the macOS programs carry no Apple signature"
+          fi
+      - name: Package
+        run: scripts/package-release.sh "$TARGET" programs/teumi programs/teumi-app-tui dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: archives-aarch64-apple-darwin
           path: dist/*
           if-no-files-found: error
           retention-days: 14
@@ -172,8 +227,8 @@ jobs:
   # it fails: it starts over from the same archives.
   publish:
     name: sign, tag and publish
-    needs: [tests, build]
-    if: ${{ !cancelled() && !inputs.practice && needs.tests.result == 'success' && (needs.build.result == 'success' || inputs.sign_only) }}
+    needs: [tests, mac]
+    if: ${{ !cancelled() && !inputs.practice && needs.tests.result == 'success' && needs.mac.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -183,16 +238,25 @@ jobs:
       GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Take the archives on the release
+        if: ${{ inputs.sign_only }}
+        run: gh release download "$RELEASE_TAG" --pattern '*.tar.gz' --pattern '*.tar.gz.sha256' --dir assets
+      # With `sign_only` these are the signed macOS ones, in place of those above.
       - name: Take this run's archives
-        if: ${{ !inputs.sign_only }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: archives-*
           merge-multiple: true
           path: assets
-      - name: Take the archives on the release
-        if: ${{ inputs.sign_only }}
-        run: gh release download "$RELEASE_TAG" --pattern '*.tar.gz' --pattern '*.tar.gz.sha256' --dir assets
+      # Whatever happened before: no macOS program without Apple's signature.
+      - name: Check the macOS programs
+        run: |
+          for name in teumi modron; do
+            mkdir "$RUNNER_TEMP/$name"
+            tar -xzf "assets/$name-aarch64-apple-darwin.tar.gz" -C "$RUNNER_TEMP/$name"
+            python3 scripts/mac-on-linux/check.py --release \
+              "$RUNNER_TEMP/$name/$name" "$RUNNER_TEMP/$name/$name-app-tui"
+          done
       - name: Write and sign SHA256SUMS
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
