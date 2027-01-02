@@ -29,14 +29,14 @@ fn say(rig: &Rig, app: &RemoteClient, text: &str, turns: Vec<Value>) {
     });
 }
 
-/// Waits for `text` as the last line of the conversation or as a note.
-fn until_noted(app: &RemoteClient, text: &str) {
-    wait_for(text, || {
+/// `/move` to the folder beside it, until the app shows the chat there.
+fn move_to_new(app: &RemoteClient, session: uuid::Uuid) {
+    app.move_session(session, "../new".into()).unwrap();
+    wait_for("the move", || {
         let state = app.state();
-        assert_eq!(state.last_error, None, "{text}");
-        let last = state.history.last().map(|row| format!("{:?}", row.entry));
-        let said = [last, state.last_note];
-        said.iter().flatten().any(|line| line.contains(text))
+        assert_eq!(state.last_error, None);
+        let said = format!("{:?}", state.history.last());
+        state.folder.is_some_and(|f| f.ends_with("/new")) && said.contains("this chat works in")
     });
 }
 
@@ -67,9 +67,7 @@ fn the_work_goes_on_in_the_new_folder() {
     say(&old, &app, "begin", vec![file("one.txt")]);
     assert!(last_asked(&old).contains("Rules of the old one."));
 
-    app.move_session(session, "../new".into()).unwrap();
-    until_noted(&app, "this chat works in");
-    assert!(app.state().folder.unwrap().ends_with("/new"));
+    move_to_new(&app, session);
     say(&old, &app, "go on", vec![where_am_i(), file("two.txt")]);
     let new_path = new.path("").display().to_string();
     let new_path = new_path.trim_end_matches('/');
@@ -103,7 +101,9 @@ fn the_work_goes_on_in_the_new_folder() {
     wait_for("the points", || !app.state().rewinds.is_empty());
     let first = app.state().rewinds.last().unwrap().clone();
     app.rewind(first.at, true, true).unwrap();
-    until_noted(&app, "rewound");
+    wait_for("the rewind", || {
+        (app.state().last_note).is_some_and(|note| note.contains("rewound"))
+    });
     assert!(new.holds("two.txt").is_none() && new.holds("three.txt").is_none());
     assert!(old.holds("one.txt").is_some());
     let note = app.state().last_note.unwrap();
@@ -136,8 +136,7 @@ fn the_command_line_finds_it_there() {
     let session = app.state().session_id.unwrap();
     app.attach(session, 0).unwrap();
     say(&old, &app, "begin", vec![]);
-    app.move_session(session, "../new".into()).unwrap();
-    until_noted(&app, "this chat works in");
+    move_to_new(&app, session);
     app.fork_session(session).unwrap();
     let copy = || {
         app.state()
@@ -227,8 +226,7 @@ fn the_tool_servers_are_those_trusted_in_the_new_folder() {
     app.attach(session, 0).unwrap();
     say(&old, &app, "begin", vec![]);
     assert!(last_asked(&old).contains("firstborn"));
-    app.move_session(session, "../new".into()).unwrap();
-    until_noted(&app, "this chat works in");
+    move_to_new(&app, session);
     wait_for("the trusted one", || new.holds("theirs.ran").is_some());
     say(&old, &app, "go on", vec![]);
     assert!(new.holds("other.ran").is_none(), "it was never trusted");

@@ -173,7 +173,7 @@ pub async fn move_session(
     }
 
     // No run may start (and none may be active) until this is done.
-    let _fence = handle.fence_for_rewind().map_err(|_| {
+    let fence = handle.fence_for_rewind().map_err(|_| {
         "the agent is at work here; stop it or let it finish, then move".to_string()
     })?;
     handle.no_subtasks()?;
@@ -232,8 +232,10 @@ pub async fn move_session(
     if !leaves {
         teumi_core::first_read::moved(id, &opened.dir);
     }
-    crate::rewind::show_again(state, &handle).await?;
     handle.refresh_context().await;
+    // Who sees that it moved can go on.
+    drop(fence);
+    crate::rewind::show_again(state, &handle).await?;
     handle.refresh_workspace_detached();
 
     if let Err(error) = saved {
