@@ -589,6 +589,33 @@ switching branches, and restores the log. The cloud container accepts
 `HANDOFF_REF` and runs that import before `teumi serve`. See
 [docs/HANDOFF.md](docs/HANDOFF.md).
 
+## Moving a chat
+
+`/move <folder>` takes a chat to another folder on this machine, and it goes on
+there with its history, plan, goal and queue. It waits for the agent to be idle.
+The model is told once where it is, so paths from before the move are not taken
+for files of the new folder. The chat opens in that folder again, whichever
+window opens it, and `teumi --resume <id> "task"` runs there too.
+
+| | Another work tree of the same repository | Another project |
+|---|---|---|
+| Approvals, `/mode`, secrets | go along | back to how a new chat starts; what you had denied stays denied |
+| Agents, MCP servers | go along | those of the new folder; its own servers only if you trusted them there |
+| Loop or schedule | goes along | turn it off first |
+| Rules, skills, commands, output styles | of the new folder | of the new folder |
+| Memory | of the new folder | of the new folder |
+
+- Background commands go on in the folder they were started in, and the agent
+  knows which.
+- `/rewind` puts back files only in the folder the chat is in now. What was
+  changed in another one is left as it is, and named.
+- The next answer costs a full read of the conversation when the new folder has
+  other rules (`AGENTS.md`). With the same ones the prompt cache holds.
+- If the folder is gone, the chat goes on in the folder of the window, and the
+  model is told.
+- Over ACP the editor names the folder: loading a session with another `cwd` is
+  the move.
+
 ## Memory, caching, compaction
 
 - **Memory (two tiers):** the workspace's `AGENTS.md` is loaded into the system prompt,
@@ -743,6 +770,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/new-workflow <what it should do>` | have the agent write one |
   | `/cloud [task]` | work on it in your own cloud (see [Cloud runs](#cloud-runs)); `/cloud move` sends this session there, `/cloud back` brings it home, `/cloud schedule <when> <task>` starts one by itself; bare lists the runs |
   | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one; its loop or schedule goes along |
+  | `/move <folder>` | go on in another folder, with the whole conversation: a work tree of the same repository, or another project (see [Moving a chat](#moving-a-chat)). `/move -` goes back, bare says where the chat is and names the other checkouts (also `/cd`) |
   | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it on the `/tasks` page, `/loop off` stops it |
   | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | `/recap` | where the conversation stands, in one sentence |

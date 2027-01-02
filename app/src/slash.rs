@@ -256,8 +256,8 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "This chat",
         &[
-            "btw", "todo", "build", "pause", "retry", "recap", "handoff", "fork", "copy", "export",
-            "rename", "pin", "context", "clear",
+            "btw", "todo", "build", "pause", "retry", "recap", "handoff", "fork", "move", "copy",
+            "export", "rename", "pin", "context", "clear",
         ],
     ),
     (
@@ -622,6 +622,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "loop" => UiAction::Timer(true, args.to_string()),
         "schedule" => UiAction::Timer(false, args.to_string()),
         "recap" => UiAction::Recap,
+        "move" | "cd" => UiAction::Move(args.to_string()),
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
         // Skills the engine expands from the typed line.
@@ -1126,6 +1127,9 @@ mod tests {
         assert!(matches!(run("/subtask"), UiAction::Notice(_)));
         assert_eq!(run("/handoff"), UiAction::Handoff(None));
         assert_eq!(run("/handoff the UI"), UiAction::Handoff(Some("the UI".into())));
+        assert_eq!(run("/move ../my app"), UiAction::Move("../my app".into()));
+        assert_eq!(run("/cd -"), UiAction::Move("-".into()));
+        assert_eq!(run("/move"), UiAction::Move(String::new()));
         assert_eq!(run("/pause"), UiAction::Pause);
         assert_eq!(run("/remote-control ws://x"), UiAction::RemoteControl("ws://x".into()));
         assert_eq!(run("/automations"), UiAction::Nav(NavStep::Open(Screen::Tasks)));

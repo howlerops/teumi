@@ -142,6 +142,7 @@ fn session_meta_and_handed_off_carry_the_serde_shape() {
         pinned: false,
         agent_of: None,
         taken_over: false,
+        folder: None,
     };
     let v = serde_json::to_value(&meta).unwrap();
     assert_eq!(v["created_at"], json!("2026-11-18T04:00:05Z"));

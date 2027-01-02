@@ -18,7 +18,6 @@ use tokio::process::Command;
 use uuid::Uuid;
 
 use crate::dispatch::ServerState;
-use crate::hub::SessionHub;
 
 /// One task's identity: the session that drives it, the worktree it runs
 /// in, and the branch it commits to.
@@ -317,7 +316,6 @@ async fn resolve_base(cwd: &Path, base: Option<&str>) -> Result<String> {
 /// record plus the new session id.
 pub async fn create_task(
     state: &ServerState,
-    hub: &SessionHub,
     cwd: &Path,
     title: &str,
     base: Option<&str>,
@@ -352,7 +350,7 @@ pub async fn create_task(
     // session, seed the transcript with the task text, register a hub
     // handle whose engine runs there.
     let meta = state.store.create_session(title).await?;
-    hub.ensure_session_in(meta.id, Some(meta.id), Some(worktree.clone()));
+    crate::moving::task_session(state, meta.id, worktree.clone());
     state
         .store
         .append(

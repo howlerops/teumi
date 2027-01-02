@@ -133,7 +133,12 @@ pub fn stories(
     let mut resolved: HashMap<&str, Option<PathBuf>> = HashMap::new();
     let mut out: Vec<FileStory> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
+    let here = crate::moving::written_here(events, working_dir);
     for (at, event) in events.iter().enumerate() {
+        // A file of a folder the chat left is none of this one.
+        if here.as_ref().is_some_and(|here| !here[at]) {
+            continue;
+        }
         let SessionEvent::Checkpoint {
             path,
             prior_content_b64,

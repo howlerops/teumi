@@ -111,7 +111,7 @@ fn read(file: &Path) -> Result<Lists, String> {
 /// What a project's entries are filed under: its git repository's main work
 /// tree (so the worktrees of tasks and delegates share them), else the
 /// folder itself.
-fn project_key(dir: &Path) -> String {
+pub(crate) fn project_key(dir: &Path) -> String {
     let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let root = dir
         .ancestors()
