@@ -206,6 +206,9 @@ about 7 of 10. A real gap of 10% passes for closed in 7 of 100 runs, one of 17% 
 - These are small projects with a clear right answer. The kit says nothing about large ones, about taste, or about the terminal app, since both run
   without their windows.
 
+`failed.py` shows each failed step of a finished run with what it said and what came next, the waits with `sleep`, and every step of the chats
+that are named: `python3 evals/chats/failed.py ~/teumi-bench/NAME sometimes-fails`. It leaves the kept-apart chats out.
+
 ## The chats
 
 42 chats, 135 messages. The twelve with a * are the first pass: one or more of nearly every kind.
