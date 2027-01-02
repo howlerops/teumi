@@ -75,7 +75,7 @@ impl Default for KeepaliveConfig {
 
 /// Per-client connect settings. Defaults: loopback-only plain `ws://`,
 /// the 15 second connect deadline, and the 30s/90s keepalive.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectOptions {
     /// Allow plain `ws://` to a non-loopback host (trusted LAN only). The
     /// shell's explicit opt-in toggle; `wss://` never needs it.
@@ -83,6 +83,45 @@ pub struct ConnectOptions {
     /// Deadline for connect plus handshake.
     pub connect_timeout: Duration,
     pub keepalive: KeepaliveConfig,
+    /// The owner's sign-in at a portal, for a client that is not a page of it
+    /// (the phone app). A browser sends its own; the web transport ignores it.
+    pub portal: Option<PortalSession>,
+}
+
+/// An owner's session at a portal (docs/PORTAL.md): what a browser would send
+/// on the viewer's websocket by itself. Goes out only to the host of `origin`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PortalSession {
+    /// The portal's origin, such as `https://bridge.example`.
+    pub origin: String,
+    /// The cookie as the portal set it, `name=value`.
+    pub cookie: String,
+}
+
+impl std::fmt::Debug for PortalSession {
+    // The cookie is a credential: it never reaches a log or a panic message.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PortalSession")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PortalSession {
+    /// Whether `url` is a websocket of this portal: the same host and port,
+    /// and encrypted exactly when the portal is.
+    pub fn covers(&self, url: &str) -> bool {
+        let of = |text: &str, secure: &str, plain: &str| {
+            let (tls, rest) = match text.strip_prefix(secure) {
+                Some(rest) => (true, rest),
+                None => (false, text.strip_prefix(plain)?),
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            (!authority.is_empty()).then(|| (tls, authority.to_ascii_lowercase()))
+        };
+        let socket = of(url, "wss://", "ws://");
+        socket.is_some() && socket == of(&self.origin, "https://", "http://")
+    }
 }
 
 impl Default for ConnectOptions {
@@ -91,6 +130,7 @@ impl Default for ConnectOptions {
             allow_insecure: false,
             connect_timeout: HANDSHAKE_TIMEOUT,
             keepalive: KeepaliveConfig::default(),
+            portal: None,
         }
     }
 }
@@ -2149,7 +2189,8 @@ async fn establish(
     // server that accepts the socket but never welcomes fails here with a
     // clear error instead of hanging the connecting state.
     let deadline = shared.options.connect_timeout;
-    let attempt = transport::handshake(&url, token.as_deref());
+    let portal = shared.options.portal.as_ref();
+    let attempt = transport::handshake(&url, token.as_deref(), portal);
     let handshake = match with_timeout(deadline, attempt).await {
         Some(result) => result,
         None => Err(ClientError::Connect(format!(

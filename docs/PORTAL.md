@@ -113,9 +113,16 @@ Status (PUSH-1): the bridge side is built (cloud/bridge/README.md "Web
 push"): every Notify frame from a serve becomes a Web Push for the owner's
 subscribed devices, and for approver invites on their session. VAPID keys
 are Worker secrets; subscriptions live in the Directory. Approval pushes carry
-the tool name only. Not yet: the web app's subscribe control and the iOS
-Home Screen hint. Not yet: skipping the push while an owner socket is
-attached, which this design intends.
+the tool name only. Settings has the control ("notify this device").
+
+The phone app (app/README.md "Phone app") is a second client of this portal:
+it signs in with the same `POST /auth`, keeps the cookie in the Keychain, and
+subscribes with its address at Apple's push service. What reaches the phone is
+the kind of news and the chat's id, never a title, a tool or a command, since a
+locked phone shows it (cloud/bridge/README.md "Alerts on an iPhone").
+
+Not yet: skipping the push while an owner socket is attached, which this
+design intends.
 
 ## Order of work
 

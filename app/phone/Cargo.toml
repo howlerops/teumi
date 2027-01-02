@@ -1,0 +1,25 @@
+[package]
+name = "teumi-app-phone"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "Runs the phone's host (app/src/phone.rs) on a computer, headless, against a stand-in portal. Tests only: the app is the library `teumi-app`."
+
+[dependencies]
+teumi-protocol = { path = "../../crates/teumi-protocol" }
+teumi-types = { path = "../../crates/teumi-types" }
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }
+tokio-tungstenite = "0.28"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+teumi-app = { path = "..", features = ["phone"] }
+teumi-view = { path = "../../crates/teumi-view" }
+nsh-core = "=0.12.0"
+nsh-engine = { version = "=0.12.0", default-features = false }
+nsh-extra = { version = "=0.12.0", default-features = false, features = ["push"] }
+# The headless driver: presses, types and reads what NSH's engine lays out.
+nsh-testing = { version = "=0.12.0", default-features = false }

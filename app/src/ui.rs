@@ -26,13 +26,15 @@
 //! - [`separator`], [`badge`], [`alert`], [`skeleton`], [`caption`].
 //! - [`list_row`], [`status_dot`], [`empty_state`].
 
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
 use nsh_base::dialog;
-use nsh_core::element::AnyElement;
+use nsh_core::element::{input, AnyElement, Input};
 use nsh_core::prelude::*;
 use teumi_mobile_core::view::BACK_LABEL;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::chat::{token_ink, UiAction, WEB_CONTROLS};
+use crate::chat::{token_ink, UiAction, PHONE, WEB_CONTROLS};
 use crate::nav::{NavStep, NavView};
 
 /// Page gutter on phones; from [`WIDE_FROM`] points the wide gutter.
@@ -221,12 +223,61 @@ pub fn text_field(label: &'static str, description: &'static str, control: Input
     column
 }
 
-/// A display field for a typed filter: the value, or `placeholder` in muted
-/// words while it is empty. The keys are the page's (typing filters).
+/// The whole window, for a frame that fills it: clear of what the system
+/// covers, and of the phone's keyboard while that is up.
+pub fn page() -> (View, View) {
+    let inner = view().flex_col().pt_safe_area().pl_safe_area().pr_safe_area();
+    if !PHONE {
+        return (view(), inner.size_full().pb_safe_area());
+    }
+    // The keyboard covers the bottom inset too.
+    let bottom = || if keyboard_height() > px(0.0) { px(0.0) } else { safe_area().bottom };
+    (view().flex_col().size_full().pb_keyboard(), inner.flex_1().min_h(px(0.0)).w_full().pb(bottom))
+}
+
+/// A field whose text lives in the host (a filter, a form): it takes the
+/// host's words when those change, and not its own on their way back.
+fn hosted_input(value: impl Fn() -> String + 'static, edit: impl Fn(String) + 'static) -> Input {
+    let value = computed(value);
+    let typed = signal(value.get_untracked());
+    // What was typed and has not come back yet: fast typing is ahead of it.
+    let sent = Rc::new(RefCell::new(VecDeque::new()));
+    let back = sent.clone();
+    effect(move || {
+        let now = value.get();
+        let mut sent = back.borrow_mut();
+        match sent.iter().position(|text| *text == now) {
+            Some(at) => drop(sent.drain(..=at)),
+            None => {
+                sent.clear();
+                typed.set(now);
+            }
+        }
+    });
+    input()
+        .auto_capitalize(AutoCapitalize::None)
+        .auto_correct(false)
+        .value(move || typed.get())
+        .on_change(move |s: &str| {
+            typed.set(s.to_string());
+            sent.borrow_mut().push_back(s.to_string());
+            edit(s.to_string());
+        })
+}
+
+/// A typed filter: the value, or `placeholder` in muted words while it is
+/// empty. On the web it is a display, and the keys are the page's (typing
+/// filters); a phone has no keys without a field, which gives its text to
+/// `edit`.
 pub fn search_field(
     value: impl Fn() -> String + Clone + 'static,
     placeholder: &'static str,
+    edit: impl Fn(String) + 'static,
 ) -> View {
+    if PHONE {
+        return text_field("", "", hosted_input(value, edit).placeholder(placeholder));
+    }
+    let _ = edit;
     let shown = value.clone();
     let tint = value;
     view()
@@ -675,12 +726,22 @@ pub fn tab(
 }
 
 /// A labelled display field for an inline form: the label over a bordered
-/// box with the value (or nothing), ringed while it is the active field.
+/// box with the value (or nothing), ringed while it is the active field. On a
+/// phone it is a field of its own ([`search_field`]), and gives `edit` its text.
 pub fn field(
     label: impl IntoReactive<SharedString>,
     value: impl Fn() -> String + 'static,
     active: impl Fn() -> bool + 'static,
+    edit: impl Fn(String) + 'static,
 ) -> View {
+    if PHONE {
+        return view()
+            .flex_col()
+            .gap(px(8.0))
+            .child(caption(label).font_weight(FontWeight::MEDIUM))
+            .child(text_field("", "", hosted_input(value, edit)));
+    }
+    let _ = edit;
     view().flex_col().gap(px(8.0)).child(caption(label).font_weight(FontWeight::MEDIUM)).child(
         view()
             .flex_row()
@@ -811,7 +872,7 @@ impl Bar {
 
 /// The screen scaffold: on the web, a header (back, title, actions) with a
 /// border under it, then the body in a scroll view with the page gutter and
-/// the content width, inside the safe areas. On the terminal, `body` alone.
+/// the content width. The frame around it keeps clear of the safe areas. On the terminal, `body` alone.
 pub fn screen(bar: Bar, body: impl IntoElement) -> AnyElement {
     if !WEB_CONTROLS {
         return body.into_element();
@@ -827,13 +888,7 @@ pub fn screen(bar: Bar, body: impl IntoElement) -> AnyElement {
     };
     // A titled screen takes the height the header and the nav row leave (the
     // frame stacks them above it); a blank one fills the window.
-    let mut root = view()
-        .flex_col()
-        .bg(tok("background"))
-        .pt_safe_area()
-        .pl_safe_area()
-        .pr_safe_area()
-        .pb_safe_area();
+    let mut root = view().flex_col().bg(tok("background"));
     root = if bar.title.is_some() { root.flex_1().w_full() } else { root.size_full() };
     if let Some(title) = bar.title {
         let mut row = gutter(view().flex_row().items_center().gap(px(4.0)).w_full())

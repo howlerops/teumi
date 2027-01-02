@@ -9,10 +9,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 /// The longest side that is kept: enough for a preview of a whole window.
 const KEPT: usize = 800;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 /// The most dots a file may have (a hostile one names billions).
 const MAX_DOTS: usize = 64 * 1024 * 1024;
 
@@ -35,7 +35,7 @@ pub type Cell = (Option<(u8, u8, u8)>, Option<(u8, u8, u8)>);
 
 impl Picture {
     /// A picture of `width` by `height` dots, given as RGBA.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(terminal)]
     fn new(width: usize, height: usize, rgba: &[u8]) -> Option<Self> {
         use std::sync::atomic::AtomicU32;
         static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -116,7 +116,7 @@ fn mean(rgba: &[u8], width: usize, from: (usize, usize), to: (usize, usize)) -> 
 }
 
 /// Reads an image file's bytes; none for a kind that cannot be read here.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub fn read(mime: &str, bytes: &[u8]) -> Option<Arc<Picture>> {
     let picture = match mime {
         "image/png" => png(bytes),
@@ -125,12 +125,12 @@ pub fn read(mime: &str, bytes: &[u8]) -> Option<Arc<Picture>> {
     picture.map(Arc::new)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 pub fn read(_mime: &str, _bytes: &[u8]) -> Option<Arc<Picture>> {
     None
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 fn png(bytes: &[u8]) -> Option<Picture> {
     let mut decoder = png::Decoder::new(bytes);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -179,10 +179,10 @@ pub struct Line {
     pub at: u16,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub use native::*;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 mod native {
     use super::{AtomicBool, Line, Ordering, Picture};
     use std::fmt::Write;
@@ -425,14 +425,14 @@ mod native {
 }
 
 /// A picture of one colour above another, for tests.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, terminal))]
 pub(crate) fn two_colours(width: usize, height: usize) -> Arc<Picture> {
     let half = |y: usize| if y * 2 < height { [200, 0, 0, 255] } else { [0, 0, 200, 255] };
     let dots: Vec<u8> = (0..height).flat_map(|y| half(y).repeat(width)).collect();
     Arc::new(Picture::new(width, height, &dots).unwrap())
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, terminal))]
 mod tests {
     use super::*;
 

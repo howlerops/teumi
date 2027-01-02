@@ -5,5 +5,12 @@
   "build": 1,
   "rust": ".",
   "root": "App",
-  "theme": "theme/oculus.json"
+  "icon": { "ios": "assets/icon/mac_1024.png" },
+  "theme": "theme/oculus.json",
+  "capabilities": {
+    "clipboard": true,
+    "picker": true,
+    "notifications": true,
+    "openUrl": { "schemes": ["https", "http"] }
+  }
 }

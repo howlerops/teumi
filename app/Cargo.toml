@@ -5,8 +5,12 @@ edition = "2021"
 license = "MIT"
 publish = false
 
-# Own workspace root: independent of the teumi root workspace.
+# Own workspace root: independent of the teumi root workspace. `phone` holds
+# the tests of the phone's host alone, which need a feature of this crate.
 [workspace]
+members = ["phone"]
+default-members = ["."]
+resolver = "2"
 
 [lib]
 path = "src/lib.rs"
@@ -17,6 +21,10 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "teumi-app-tui"
 path = "src/bin/teumi-app-tui.rs"
+
+[features]
+# The phone's host on a computer, for its tests (build.rs).
+phone = ["dep:nsh-extra", "dep:ureq"]
 
 [dependencies]
 nsh-core = "=0.12.0"
@@ -39,8 +47,19 @@ serde_json = "1"
 unicode-width = "0.2"
 unicode-segmentation = "1"
 
-# Terminal host only (the web build must not link any of these).
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The feature `phone` only.
+nsh-extra = { version = "=0.12.0", default-features = false, features = ["push"], optional = true }
+ureq = { version = "3.5", default-features = false, features = ["rustls"], optional = true }
+
+# Phone host only: remote notifications, the portal's HTTP calls (the web
+# sockets' TLS and roots), and the Keychain for the sign-in.
+[target.'cfg(target_os = "ios")'.dependencies]
+nsh-extra = { version = "=0.12.0", default-features = false, features = ["push"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+security-framework = "3.7"
+
+# Terminal host only (the web and the phone build must not link any of these).
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 nsh-platform-tui = { version = "=0.12.0", default-features = false, features = ["run-app"] }
 # @file completion walks the workspace: .gitignore respect for free (the
 # same crate and version as the teumi root workspace).

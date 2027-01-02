@@ -1,10 +1,12 @@
 # Teumi app
 
 The unified client: one NSH chat screen (`src/chat.rs`) over the shared
-client core (`mobile/rust-core`), with two hosts.
+client core (`mobile/rust-core`), with three hosts.
 
 - Terminal host: `src/bin/teumi-app-tui.rs`, `src/session.rs`, `src/demo.rs`.
 - Web host: `src/web.rs` (wasm32 only), the same link, driven by the page timer.
+- Phone host: `src/phone.rs` (iOS, and the feature `phone` for its tests), the
+  same page (`src/page.rs`) in an app of its own.
 
 ## Terminal
 
@@ -452,6 +454,39 @@ calls are in `src/web.rs`. Nothing subscribes without a tap.
 
 The real server refuses browser Origins unless started with `--allow-origin`.
 
+## Phone app
+
+An iPhone app that signs in to a portal (docs/PORTAL.md) as a browser does:
+the list of chats, a chat with its questions, settings. It shows the web's
+screens; what differs is the table "The phone target" in AGENTS.md. On a Mac
+with Xcode, the NSH CLI and the two Rust targets:
+
+    rustup target add aarch64-apple-ios-sim aarch64-apple-ios
+    nsh package --target ios-simulator --id dev.howlerops.teumi -o "$TMPDIR/sim"
+    xcrun simctl install booted "$TMPDIR"/sim/Teumi.app
+    xcrun simctl launch booted dev.howlerops.teumi
+
+The id is that of the phone app alone: its alerts are addressed to it
+(`cloud/bridge/src/apns.ts`). What a phone may do beyond the screen is listed
+under `capabilities` in `nsh.json`; with that list there, nothing else is
+granted, so a new ability needs its line.
+
+Its tests run without a phone and without Apple:
+
+    cargo test -p teumi-app-phone                     # the app, headless, against a stand-in portal
+    cargo test --features phone --lib                 # the unit tests, as the phone builds them
+
+`.github/workflows/phone-app.yml` builds the app for a simulated iPhone and has
+a test use it there (`phone/ios/PhoneTests.swift`): sign in, answer a question,
+leave, and come back through an alert, which the simulator gets as Apple would
+send it. Its pictures are the run's `phone-app-screens`. To see the app in one
+state by hand, `simctl launch` takes these with `SIMCTL_CHILD_` in front, in the
+simulator only: `TEUMI_APP_PORTAL` with `TEUMI_APP_TOKEN` (signed in),
+`TEUMI_APP_URL` (one chat), `TEUMI_APP_DEMO=1`, `TEUMI_APP_ALERT=<session>`.
+
+`.github/workflows/phone-release.yml` signs the app and hands it to TestFlight.
+It is started by hand and has never run: what it needs first stands at its top.
+
 ## Tests
 
     cargo test                                        # headless NSH + scripted server
@@ -473,13 +508,16 @@ and page text after Enter.
 ## Layout
 
 - `src/chat.rs`: screen, model and key routing (target-neutral).
+- `src/page.rs`: what a page of the portal asks and does with the answers, for
+  the web's and the phone's host.
+- `src/phone.rs`: the phone's host; `phone/`: its stand-in portal and tests.
 - `src/push.rs`: web push row state, request bodies, base64url (target-neutral).
 - `src/term/`: everything the terminal draws: `mod.rs` (the frame), `talk.rs`
   (the conversation), `rich.rs` and `chart.rs` (answers), `dock.rs` (questions,
   menus, the message box, the bottom line), `editor.rs`, `side.rs`, `pages.rs`
   (lists, sign-in, settings, help), `row.rs`, `ink.rs` (colours), `words.rs`.
 - `src/session.rs`: the driver (`Driver::step`), target-neutral.
-- `nsh.json`: app id `dev.teumi.app`, theme `theme/oculus.json`.
+- `nsh.json`: app id `dev.teumi.app` (the phone's is given when it is packaged), theme `theme/oculus.json`.
 
 ## Status line, first screen and theme
 

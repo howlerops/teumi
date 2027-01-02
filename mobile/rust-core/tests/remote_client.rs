@@ -1484,6 +1484,7 @@ async fn stale_handshake_cannot_replace_the_newer_connection() {
 
 fn lj_options(connect_ms: u64, ping_ms: u64, idle_ms: u64) -> ConnectOptions {
     ConnectOptions {
+        portal: None,
         allow_insecure: false,
         connect_timeout: std::time::Duration::from_millis(connect_ms),
         keepalive: KeepaliveConfig {

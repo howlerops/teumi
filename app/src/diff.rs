@@ -392,6 +392,7 @@ diff --git a/b.rs b/b.rs
         assert_eq!(nav.view().diff.notes, 0);
     }
 
+    #[cfg(terminal)]
     #[test]
     fn a_page_wraps_scrolls_by_section_and_takes_no_notes() {
         let mut nav = Nav::default();

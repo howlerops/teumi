@@ -5,41 +5,45 @@
 //! host ([`web`], wasm32 only).
 
 pub mod chat;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod clipboard;
 pub mod clock;
 pub mod cloud;
 pub mod demo;
 pub mod diff;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod files;
 pub mod help;
 pub mod mascot;
 pub mod md;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod mouse;
 pub mod nav;
 pub mod outbox;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(terminal))]
+pub mod page;
+#[cfg(terminal)]
 pub mod painter;
+#[cfg(phone)]
+pub mod phone;
 pub mod picture;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod plain;
 pub mod portal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod prefs;
 pub mod push;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod report;
 pub mod screens;
 pub mod session;
 pub mod slash;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod startup;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod statusline;
 pub mod suggest;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod term;
 pub mod theme;
 pub mod ui;
@@ -47,23 +51,29 @@ pub mod ui_chat;
 pub mod ui_draw;
 pub mod ui_form;
 pub mod ui_screens;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod update;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 pub mod voice;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
 
+/// What only the device the app runs on can do: the browser's or the phone's.
+#[cfg(phone)]
+pub(crate) use phone as device;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web as device;
+
 use std::sync::Mutex;
 
 use chat::Client;
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 use chat::Model;
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 use nav::NavView;
 use nsh_core::element::{AdaptiveColor, Tokens};
 use nsh_core::prelude::*;
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 use tokio::sync::mpsc::unbounded_channel;
 
 /// The Oculus theme file (`theme/oculus.json`). The web build reads it from
@@ -108,19 +118,25 @@ pub static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
 /// describe step requires, with the root component registered.
 #[native_module("teumi-app/native")]
 fn native(registry: &mut Registry) {
+    // Before the app starts, so that the press which starts it is heard.
+    #[cfg(phone)]
+    phone::listen();
     registry.register::<App>();
 }
 
-/// The link for a view nobody set up: the web host starts its own driver and
-/// demo on the page. (The terminal host always sets [`CLIENT`] first.)
-#[cfg(target_arch = "wasm32")]
+/// The link for a view nobody set up: the web and the phone host start their
+/// own page. (The terminal host always sets [`CLIENT`] first.)
+#[cfg(not(terminal))]
 fn default_client() -> Option<Client> {
-    Some(web::start())
+    #[cfg(phone)]
+    return Some(phone::start());
+    #[cfg(target_arch = "wasm32")]
+    return Some(web::start());
 }
 
 /// The app on the terminal: one view that draws the scene the host keeps
 /// ([`term`]). Only the colour scheme is the engine's to change.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(terminal)]
 #[component]
 pub fn App() -> impl IntoElement {
     // The terminal has no packager to read `nsh.json`'s theme: the app
@@ -143,7 +159,7 @@ pub fn App() -> impl IntoElement {
     nsh_core::prelude::native(term::COMPONENT).size_full()
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(not(terminal))]
 #[component]
 pub fn App() -> impl IntoElement {
     let model = signal(Model::default());

@@ -400,6 +400,20 @@ fn key_entry(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl I
     ))
 }
 
+/// The filter above a list.
+pub(crate) fn filter_field(
+    nav: Signal<NavView>,
+    actions: UnboundedSender<UiAction>,
+) -> impl IntoElement {
+    ui::search_field(
+        move || nav.with(|n| n.filter.clone()),
+        FILTER_LABEL,
+        move |text| {
+            let _ = actions.send(UiAction::Nav(NavStep::SetFilter(text)));
+        },
+    )
+}
+
 /// The picker screen: the filter, the note, and the rows, the current value
 /// marked and an unavailable row dim. A tap applies the row and closes it.
 pub(crate) fn picker(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
@@ -418,7 +432,7 @@ pub(crate) fn picker(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -
     view()
         .flex_col()
         .gap(px(16.0))
-        .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
+        .child(filter_field(nav, actions.clone()))
         .child(when(
             move || nav.with(|n| !n.picker_note.is_empty()),
             move || ui::caption(move || nav.with(|n| n.picker_note.clone())),
@@ -468,7 +482,7 @@ pub(crate) fn models(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) -
         .flex_col()
         .gap(px(16.0))
         .child(setup_heading(nav))
-        .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
+        .child(filter_field(nav, actions.clone()))
         .child(when(
             move || nav.with(|n| n.save_default.is_some()),
             move || {
@@ -575,7 +589,7 @@ pub(crate) fn sessions(
     view()
         .flex_col()
         .gap(px(16.0))
-        .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
+        .child(filter_field(nav, actions.clone()))
         .child(when(
             move || nav.with(|n| n.total == 0),
             move || ui::empty_state(SESSIONS_EMPTY_LABEL, "", None),
@@ -665,7 +679,7 @@ pub(crate) fn tasks(nav: Signal<NavView>, actions: UnboundedSender<UiAction>) ->
     view()
         .flex_col()
         .gap(px(16.0))
-        .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
+        .child(filter_field(nav, actions.clone()))
         .child(when(
             move || nav.with(|n| n.tasks_total == 0),
             move || ui::empty_state(TASKS_EMPTY_LABEL, "", None),
@@ -845,9 +859,11 @@ pub(crate) fn form_card(
         move || {
             let mut fields = view().flex_col().gap(px(16.0));
             for i in 0..FORM_SLOTS {
+                let edit = actions.clone();
                 fields = fields.child(when(
                     move || nav.with(|n| n.form.as_ref().is_some_and(|f| f.labels.len() > i)),
                     move || {
+                        let edit = edit.clone();
                         ui::field(
                             move || {
                                 nav.with(|n| {
@@ -867,6 +883,9 @@ pub(crate) fn form_card(
                                 })
                             },
                             move || nav.with(|n| n.form.as_ref().is_some_and(|f| f.active == i)),
+                            move |text| {
+                                let _ = edit.send(UiAction::Nav(NavStep::FormSet(i, text)));
+                            },
                         )
                     },
                 ));
@@ -1213,7 +1232,7 @@ pub(crate) fn cloud_repos(
     view()
         .flex_col()
         .gap(px(16.0))
-        .child(ui::search_field(move || nav.with(|n| n.filter.clone()), FILTER_LABEL))
+        .child(filter_field(nav, actions.clone()))
         .child(when(
             move || nav.with(|n| n.cloud.repos.is_empty() && n.cloud.next_page.is_none()),
             move || ui::empty_state(CLOUD_REPOS_EMPTY_LABEL, "", None),

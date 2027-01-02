@@ -30,22 +30,23 @@ LEDGER.md; frozen cross-crate contracts live in crates/teumi-core/src/lib.rs.
    release. Docs for something unreleased in a pull request of their own need
    `NEEDS` in `site/launch.mjs` raised to the next version (site/README.md).
 
-## UI/UX parity contract (terminal target <-> web target)
+## UI/UX parity contract (terminal, web and phone targets)
 
 Status 2026-11-16 (Program U, PLAN.md section 10): the old terminal UI
 (crates/modron-tui) is deleted. There is ONE interactive client, the NSH app
-under `app/`, with two targets: a terminal binary (`teumi-app-tui`, started
-by `teumi tui`, by bare `teumi` on a terminal, or by `teumi app`) and a web
-bundle (`app/src/web.rs`). Shared logic lives in crates/teumi-view (grouped
+under `app/`, with three targets: a terminal binary (`teumi-app-tui`, started
+by `teumi tui`, by bare `teumi` on a terminal, or by `teumi app`), a web
+bundle (`app/src/web.rs`) and an iPhone app (`app/src/phone.rs`), which shows
+the web's screens. Shared logic lives in crates/teumi-view (grouped
 tool activity, transcript replay, microcopy), crates/teumi-protocol (wire
 vocabulary) and mobile/rust-core (client core: state, connection, attach).
 `mobile/app` (TSX) is frozen: no new features, shared logic only, and it is not
 a parity target. New protocol frames follow docs/PROTOCOL_V2.md.
 
-Where the two targets CAN match, they MUST match. Agents keep them in sync by
+Where the targets CAN match, they MUST match. Agents keep them in sync by
 rule, not by memory.
 
-### Shared invariants (identical in both targets)
+### Shared invariants (identical in every target)
 
 1. **Copy and microcopy.** Labels, hints and formatted strings come from
    teumi-view or mobile/rust-core: tool summary lines, per-event rows, swarm
@@ -119,6 +120,24 @@ rule, not by memory.
 | Quick model switch | Alt+P or F3 (a Mac's Option may type a letter instead) | The same keys |
 | Cloud runs and vault keys (owner, bridge-served) | None: no Cloud entry, `/cloud` not offered, key entry stays on the session socket | Cloud screen from the portal list and `/cloud`; key rows write to the vault over HTTPS |
 
+### The phone target
+
+The phone is the web column above: the same views, words and states, from the
+same page (`app/src/page.rs`: what the portal is asked and what an answer
+does). Only its host differs, and only in this:
+
+| Concern | Web target | Phone target (`app/src/phone.rs`) |
+|---|---|---|
+| Where the portal is | The page's own address | The sign-in asks for it too, and keeps it. https only, or http to the same device |
+| The sign-in | The browser keeps the portal's cookie | The app keeps it, in the Keychain of that phone, and sends it to that portal alone. The token is sent once and not kept |
+| What opens | The address says: a server, a portal or the demo | The sign-in, the list of chats, or the chat an alert names |
+| Alerts | Web push: the bridge's text, which names the tool | Apple's push service: the kind of news and nothing else, since a locked phone shows it. Asked for once, after the first sign-in |
+| An alert that comes late | The chat as it is | The same, and a line when the approval is answered already, or the chat is offline or gone |
+| Away from the app | The tab's own socket lives or drops | The connection ends after 5 s in the background, and a return starts a new one |
+| Approval answers | One row | Once and deny in a row, the two that last under them, in a narrow window of the web too |
+| Return key in the message box | Sends; Shift+Return is a new line | A new line; the send control sends. With text in the box it is there during a run too |
+| Files | Downloads; a file input | No download (`/copy` works); pictures of the phone's library |
+
 Divergence covers PRESENTATION and KEYS only. The words, the states, the
 ordering and the semantics do not diverge. A row not listed here must match.
 
@@ -126,20 +145,22 @@ ordering and the semantics do not diverge. A row not listed here must match.
 
 1. When you change user-visible copy, grouping or state mapping, change the
    shared source (teumi-view, mobile/rust-core, teumi-protocol), then grep
-   `app/` for the affected strings or behavior and update both targets in the
-   same commit, with tests for both.
+   `app/` for the affected strings or behavior and update every target in the
+   same commit, with tests for each.
 2. Never duplicate a format function or grouping rule locally; import it from
    teumi-view or mobile/rust-core. If it needs to change, change it there.
-3. A new interactive affordance lands in both targets in the same increment,
+3. A new interactive affordance lands in every target in the same increment,
    or gets an explicit row in the divergence table in the same commit. No
    silent one-sided features.
 4. New protocol events get a defined effect documented in teumi-protocol's doc
    comment before any target renders them.
 5. The terminal draws itself: `app/src/term` turns the state into rows with
    pure functions (`term::show` takes a `Scene`), as one native component of
-   NSH. The NSH views in `chat.rs`, `screens.rs` and `ui*.rs` are the web's.
+   NSH. The NSH views in `chat.rs`, `screens.rs` and `ui*.rs` are the web's and
+   the phone's.
 6. Regression tests guard the invariants: the app's Rust tests assert AppState
-   and terminal-view projections, and `app/web-test.js` checks the web target.
+   and terminal-view projections, `app/web-test.js` checks the web target and
+   `app/phone` the phone's.
    Add the equivalent wherever a new target lands.
 7. Do not add a third client. A new client is a new target of `app/`.
 8. Comments in app/ and mobile/rust-core that cite crates/modron-tui paths are

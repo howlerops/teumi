@@ -589,37 +589,48 @@ pub fn dock(
     composer: Input,
     hooks: Hooks,
 ) -> impl IntoElement {
-    let column = ui::gutter(
-        view().flex_col().w_full().gap(px(8.0)).py(px(8.0)).max_w(px(ui::LIST_WIDTH)).self_center(),
-    )
-    .child(status_strip(model))
-    .child(errors(model))
-    .child(notes(model))
-    .child(attachments(model, actions.clone()))
-    .child(queue_popover(model, actions.clone()))
-    .child(suggestions(draft, nav, actions.clone()))
-    .child(when(move || model.with(|m| m.approval.is_some()), {
-        let actions = actions.clone();
-        move || approval_sheet(model, actions.clone())
-    }))
-    .child(when(move || nav.with(|n| n.questions.is_some()), {
-        let actions = actions.clone();
-        move || crate::ui_form::sheet(nav, actions.clone())
-    }))
-    // The answers change the plan, so the questions come first.
-    .child(when(move || model.with(|m| m.plan.is_some()) && !crate::ui_form::open(nav), {
-        let actions = actions.clone();
-        move || plan_sheet(model, actions.clone())
-    }))
-    .child(ui::text_field("", "", composer))
-    .child(composer_actions(model, draft, actions, hooks));
-    view()
+    let column = || {
+        ui::gutter(view().flex_col().w_full().gap(px(8.0)).py(px(8.0)))
+            .max_w(px(ui::LIST_WIDTH))
+            .self_center()
+    };
+    let above = column()
+        .child(status_strip(model))
+        .child(errors(model))
+        .child(notes(model))
+        .child(attachments(model, actions.clone()))
+        .child(queue_popover(model, actions.clone()))
+        .child(suggestions(draft, nav, actions.clone()))
+        .child(when(move || model.with(|m| m.approval.is_some()), {
+            let actions = actions.clone();
+            move || approval_sheet(model, actions.clone())
+        }))
+        .child(when(move || nav.with(|n| n.questions.is_some()), {
+            let actions = actions.clone();
+            move || crate::ui_form::sheet(nav, actions.clone())
+        }))
+        // The answers change the plan, so the questions come first.
+        .child(when(move || model.with(|m| m.plan.is_some()) && !crate::ui_form::open(nav), {
+            let actions = actions.clone();
+            move || plan_sheet(model, actions.clone())
+        }));
+    let field = ui::text_field("", "", composer);
+    let controls = composer_actions(model, draft, actions, hooks);
+    let dock = view()
         .flex_col()
         .w_full()
         .bg(ui::tok("background"))
         .border_t_1()
-        .border_color(ui::tok("border"))
-        .child(column)
+        .border_color(ui::tok("border"));
+    if !chat::PHONE {
+        return dock.child(above.child(field).child(controls));
+    }
+    // With the keyboard up a phone has room for a part of it: the box stays,
+    // and what is above it scrolls.
+    dock.flex_shrink_1()
+        .min_h(px(0.0))
+        .child(scroll().flex_shrink_1().min_h(px(0.0)).child(above))
+        .child(column().pt(px(0.0)).flex_shrink_0().child(field).child(controls))
 }
 
 /// The status caption above a non-chat screen (web): the connection state
@@ -801,10 +812,17 @@ fn suggestions(
     })
 }
 
+/// Whether the window is too narrow for the four decisions of a question in a
+/// row (a phone's: their words would run into each other).
+fn narrow() -> bool {
+    window().width < px(ui::WIDE_FROM)
+}
+
 /// The approval sheet: the tool and its summary, then the four decisions in
 /// a row (allow once, allow all, allow the tool for the session, deny; the
-/// use of the screen has the first and the last), and
-/// under them the one that remembers the command, when the call offers it.
+/// use of the screen has the first and the last; on a narrow window these two
+/// share a row, and the two that last have one each), and under them the one
+/// that remembers the command, when the call offers it.
 /// The type-ahead guard applies, as to
 /// the keys: a press in the first 300 ms of a prompt decides nothing.
 fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> impl IntoElement {
@@ -840,7 +858,7 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
         )
         .flex_1()
     };
-    let (command, all, tool) = (option.clone(), option.clone(), option.clone());
+    let (command, wide, tight) = (option.clone(), option.clone(), option);
     ui::card_list(
         view()
             .flex_col()
@@ -863,27 +881,50 @@ fn approval_sheet(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
             .flex_col()
             .gap(px(8.0))
             .w_full()
-            .child(
+            .child(when(
+                || !narrow(),
+                move || {
+                    decisions()
+                        .child(wide(ApprovalSlot::Once))
+                        .child(lasting(model, ApprovalSlot::All, wide.clone()))
+                        .child(lasting(model, ApprovalSlot::Tool, wide.clone()))
+                        .child(wide(ApprovalSlot::Deny))
+                },
+            ))
+            .child(when(narrow, move || {
+                let two =
+                    decisions().child(tight(ApprovalSlot::Once)).child(tight(ApprovalSlot::Deny));
+                let row = |slot| {
+                    lasting(model, slot, {
+                        let tight = tight.clone();
+                        move |slot| decisions().child(tight(slot))
+                    })
+                };
                 view()
-                    .flex_row()
+                    .flex_col()
                     .gap(px(8.0))
-                    .w_full()
-                    .child(option(ApprovalSlot::Once))
-                    .child(when(
-                        move || chat::offers(model, ApprovalSlot::All),
-                        move || all(ApprovalSlot::All),
-                    ))
-                    .child(when(
-                        move || chat::offers(model, ApprovalSlot::Tool),
-                        move || tool(ApprovalSlot::Tool),
-                    ))
-                    .child(option(ApprovalSlot::Deny)),
-            )
+                    .child(two)
+                    .child(row(ApprovalSlot::All))
+                    .child(row(ApprovalSlot::Tool))
+            }))
             .child(when(
                 move || chat::offers_command(model),
                 move || command(ApprovalSlot::Command),
             )),
     ))
+}
+
+/// A decision for more than this call, where the question offers it.
+fn lasting<V: IntoElement + 'static>(
+    model: Signal<Model>,
+    slot: ApprovalSlot,
+    button: impl Fn(ApprovalSlot) -> V + 'static,
+) -> impl IntoElement {
+    when(move || chat::offers(model, slot), move || button(slot))
+}
+
+fn decisions() -> View {
+    view().flex_row().gap(px(8.0)).w_full()
 }
 
 /// The plan sheet: the proposed plan's lines, then the answers with the
@@ -965,7 +1006,11 @@ fn composer_actions(
         }))
         .child(view().flex_1())
         .child(when(
-            move || !model.with(|m| m.is_running),
+            // A phone's return key writes a line, so this also steers a run.
+            move || {
+                !model.with(|m| m.is_running)
+                    || (chat::PHONE && draft.with(|d| !d.trim().is_empty()))
+            },
             move || {
                 let submit = submit.clone();
                 ui::button(SEND_LABEL, Variant::Default, Size::Default, move || {
@@ -1068,7 +1113,7 @@ pub fn transcript_px(
         reserve += popovers as f32 * POPOVER_ROW_H + 8.0;
     }
     if approval {
-        reserve += APPROVAL_H;
+        reserve += APPROVAL_H + if narrow() { 2.0 * (ui::TOUCH_H + 8.0) } else { 0.0 };
     }
     reserve += crate::ui_form::form_px(nav);
     let plan = plan_lines > 0 || model.with(|m| m.plan.is_some());

@@ -495,7 +495,7 @@ viewer invite):
 
 | Route | Result |
 |---|---|
-| `GET /api/push/key[?invite=<id>.<sig>]` | 200 `{ "key": <VAPID_PUBLIC_KEY> }`; 503 when VAPID is unset |
+| `GET /api/push/key[?invite=<id>.<sig>]` | 200 `{ "key": <VAPID_PUBLIC_KEY>, "apns": <bool> }`; `key` is null without VAPID, `apns` says whether the phone app can have alerts; 503 when neither is set |
 | `POST /api/push/subscribe` `{ endpoint, keys: { p256dh, auth }, invite? }` | 204; stored by a SHA-256 of the endpoint. An owner subscription gets every session; an approver invite gets its own session only |
 | `DELETE /api/push/subscribe` `{ endpoint, invite? }` | 204, idempotent |
 | `GET /app/sw.js` | the push receiver (show the push, a tap focuses or opens the session). Served by the Worker, so the bundle needs no extra file. No caching, no fetch handler |
@@ -510,13 +510,42 @@ tests, so the push service is a local fake):
 
 ```sh
 node --experimental-strip-types --no-warnings test/push-unit.mjs  # RFC 8291 section 5 and appendix A, RFC 8292 example, allow-list, notify parsing
-node test/push.mjs   # wrangler dev x2: routes and their refusals, delivery and decryption, rate limit, 410 removal, 503 without VAPID
+node --experimental-strip-types --no-warnings test/apns-unit.mjs  # the phone app's alerts: addresses, words by kind, the signed sign-in
+node test/push.mjs   # wrangler dev x3: routes and their refusals, delivery and decryption, rate limit, 410 removal, 503 without secrets, a phone's alerts
 ```
 
-Not done: the web app's control (subscribe and unsubscribe from the
-settings screen), the iOS Home Screen hint, and the rule in docs/PORTAL.md
-that skips the owner's push while an owner socket is attached. The bridge
-sends for every Notify it sees, rate limited as above.
+Not done: the rule in docs/PORTAL.md that skips the owner's push while an
+owner socket is attached. The bridge sends for every Notify it sees, rate
+limited as above.
+
+### Alerts on an iPhone
+
+The phone app (app/README.md "Phone app") gets the same news through Apple's
+push service. It subscribes with its address there and no keys:
+`POST /api/push/subscribe` `{ "endpoint": "apns://production/<token>" }`, or
+`apns://sandbox/...` for a build that did not come through Apple. Only the
+owner's sign-in may (an invite gets 403), and without the secrets below the
+answer is 503.
+
+- What is sent says which kind of news it is, in words of `src/apns.ts`, and
+  the session's id, by which a tap opens the chat. Never the title, the tool or
+  the Notify's own text: a locked phone shows the alert to anyone.
+- A newer alert of the same chat and kind takes the place of the one before.
+- Apple keeps an alert for an hour for a phone that is off. A phone that it no
+  longer knows (410, or a token that is not one) is removed from the list.
+- One sign-in at Apple serves all alerts for 40 minutes, kept in the Directory.
+
+Secrets, all three or none (the key is made once in the Apple developer
+account, under Keys, with the Apple Push Notifications service; one key serves
+every app of the team, so one that exists will do):
+
+```sh
+npx wrangler secret put APNS_KEY < AuthKey_XXXXXXXXXX.p8   # the file as it is
+npx wrangler secret put APNS_KEY_ID                        # the ten letters in its name
+npx wrangler secret put APNS_TEAM_ID                       # the developer team's id
+```
+
+No alert has reached Apple yet: the tests send to a stand-in.
 
 ## Protocol notes
 

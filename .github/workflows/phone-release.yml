@@ -1,0 +1,95 @@
+name: phone-release
+
+# The iPhone app on TestFlight: signed with the Apple developer account and handed to App Store Connect, for
+# the testers named there. Started by hand only, and it has never run. It never submits the app to the App
+# Store, and what Apple asks about a build (encryption, testing notes) is answered there by the account's holder.
+#
+# What the account's holder makes first, once:
+#   - the App ID dev.howlerops.teumi with Push Notifications, and its App Store provisioning profile
+#   - the app's record in App Store Connect
+#   - the environment `phone-release` in this repository (Settings, Environments), which only main may use, with
+#       IOS_CERTIFICATE           the Apple Distribution certificate with its key (.p12, base64)
+#       IOS_CERTIFICATE_PASSWORD  its password
+#       IOS_PROFILE               the profile (base64)
+#       APPLE_API_KEY             the App Store Connect API key (.p8, as it is)
+#       APPLE_API_KEY_ID, APPLE_API_ISSUER
+#       APPLE_APP_ID              the app's number in App Store Connect
+# Its alerts also need the bridge's three secrets (cloud/bridge/README.md "Alerts on an iPhone").
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version people see, such as 1.0.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: phone-release
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    environment: phone-release
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ inputs.version }}
+      BUILD: ${{ github.run_number }}
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: The version is one
+        run: '[[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "not a version: $VERSION"; exit 1; }'
+      - uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+        with:
+          toolchain: 1.99.1
+          targets: aarch64-apple-ios
+      - name: Install NSH CLI (nsh.dev installer)
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | NSH_VERSION=v0.12.0 sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+      - name: Check NSH CLI version (0.12.0)
+        run: nsh --version | grep -q '0\.12\.0'
+      - name: The certificate, in a keychain of this run
+        env:
+          CERTIFICATE: ${{ secrets.IOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+        run: |
+          chain="$RUNNER_TEMP/release.keychain-db"; word=$(uuidgen)
+          base64 -d <<< "$CERTIFICATE" > "$RUNNER_TEMP/c.p12"
+          security create-keychain -p "$word" "$chain"
+          security set-keychain-settings -lut 7200 "$chain"
+          security unlock-keychain -p "$word" "$chain"
+          security import "$RUNNER_TEMP/c.p12" -k "$chain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/c.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$word" "$chain" > /dev/null
+          security list-keychains -d user -s "$chain" login.keychain-db
+          id=$(security find-identity -v -p codesigning "$chain" | sed -n 's/.*"\(Apple Distribution: .*\)"/\1/p' | head -1)
+          [[ -n $id ]] || { echo "no Apple Distribution certificate"; exit 1; }
+          echo "SIGN=$id" >> "$GITHUB_ENV"
+      - name: The app
+        env:
+          PROFILE: ${{ secrets.IOS_PROFILE }}
+        run: |
+          base64 -d <<< "$PROFILE" > "$RUNNER_TEMP/Teumi.mobileprovision"
+          nsh package --target ios --id dev.howlerops.teumi --app-version "$VERSION" --build "$BUILD" \
+            --sign "$SIGN" --profile "$RUNNER_TEMP/Teumi.mobileprovision" -o "$RUNNER_TEMP/phone" < /dev/null
+      - name: To TestFlight
+        env:
+          KEY: ${{ secrets.APPLE_API_KEY }}
+          NSH_APP_STORE_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          NSH_APP_STORE_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER }}
+          NSH_APP_STORE_APP_ID: ${{ secrets.APPLE_APP_ID }}
+        run: |
+          key="$RUNNER_TEMP/key.p8"; (umask 077; printf '%s\n' "$KEY" > "$key")
+          nsh publish ios "$(find "$RUNNER_TEMP/phone" -name '*.ipa' | head -1)" --private-key "$key" --testflight-only
+      - name: The certificate leaves with the run
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/key.p8" "$RUNNER_TEMP/Teumi.mobileprovision"
+          security delete-keychain "$RUNNER_TEMP/release.keychain-db" || true
