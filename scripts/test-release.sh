@@ -145,6 +145,7 @@ expect "a wrong password" fail "does not open" sign release "${SECRETS[@]}" MAC_
 expect "no certificate" fail "is not base64" sign release "${SECRETS[@]}" MAC_CERTIFICATE=-----
 expect "nothing went to Apple" pass "" test ! -e "$APPLE/sent"
 expect "signed and accepted" pass "with a ticket for each" sign release "${SECRETS[@]}"
+expect "a certificate near its end" pass "ends soon" sign release "${SECRETS[@]}"
 expect "its programs are for a release" pass "signed pages" check --release
 expect "and not for a practice run" fail "this is not a release" check --practice
 printf x | dd of="$PROGRAMS/teumi" bs=1 seek=5000 conv=notrunc 2> /dev/null

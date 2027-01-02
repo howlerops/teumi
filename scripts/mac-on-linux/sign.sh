@@ -76,6 +76,8 @@ openssl x509 -in "$WORK/certificate.pem" -noout -subject 2> /dev/null | grep -q 
     fail "MAC_CERTIFICATE holds no Developer ID Application certificate"
 openssl x509 -in "$WORK/certificate.pem" -noout -checkend 0 > /dev/null ||
     fail "the certificate in MAC_CERTIFICATE has expired: make a new one (docs/RELEASING.md)"
+openssl x509 -in "$WORK/certificate.pem" -noout -checkend $((45 * 86400)) > /dev/null ||
+    echo "::warning::the certificate in MAC_CERTIFICATE ends soon ($(openssl x509 -in "$WORK/certificate.pem" -noout -enddate | cut -d= -f2)): make a new one (docs/RELEASING.md)"
 printf '%s\n' "$APPLE_API_KEY" > "$WORK/key.p8"
 "$RCODESIGN" encode-app-store-connect-api-key -C /dev/null -o "$WORK/key.json" \
     "$APPLE_API_ISSUER" "$APPLE_API_KEY_ID" "$WORK/key.p8" > /dev/null ||

@@ -227,8 +227,11 @@ Certificates, Identifiers & Profiles, the key in App Store Connect under Users
 and Access > Integrations, as a team key with the role Developer. The name on the
 account and its team ID are in every signed program, for anyone to read.
 
-A certificate lasts five years; what it signed stays good. For a new one, replace
-the first two secrets. One that leaked is revoked at Apple, and then a Mac
+A certificate lasts a year; what it signed stays good. In its last 45 days every
+run that signs warns, and after that it fails. For a new one the account holder
+chooses Developer ID Application and, when asked, the intermediary **G2 Sub-CA**,
+then replaces the first two secrets. The old one goes on working meanwhile. The
+certificate of Jan 2027 is from the intermediary before, so it ends on Feb 1, 2027. One that leaked is revoked at Apple, and then a Mac
 refuses everything signed with it: publish a release with the new one first.
 
 ### When it fails
