@@ -102,6 +102,9 @@ pub fn frame(
     view()
         .flex_col()
         .size_full()
+        // A click on a row or a button leaves the message box its focus, so
+        // typing goes on. (Since NSH 0.12 a browser's click ends the editing.)
+        .when(cfg!(target_arch = "wasm32"), |v| v.focusable(false))
         .bg(move || token_ink("background"))
         .child(when(move || nav.with(|n| n.is_portal()), {
             let actions = actions.clone();

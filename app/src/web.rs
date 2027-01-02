@@ -99,6 +99,8 @@ struct Web {
     reply_tx: UnboundedSender<Reply>,
     push: PushState,
     cloud: CloudState,
+    /// A masked field holds the focus and some text ([`forget_measured`]).
+    secret: bool,
 }
 
 fn now() -> f64 {
@@ -108,6 +110,11 @@ fn now() -> f64 {
 impl Web {
     fn tick(&mut self) {
         self.host.tick_now();
+        let secret = typing_secret();
+        if self.secret && !secret {
+            forget_measured();
+        }
+        self.secret = secret;
         if let Some(h) =
             web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|v| v.as_f64())
         {
@@ -983,6 +990,7 @@ pub fn start() -> Client {
         reply_tx,
         push,
         cloud: CloudState::default(),
+        secret: false,
     }));
     listen_keys(web.clone());
     listen_scroll(web.clone());
@@ -1063,6 +1071,29 @@ fn listen_scroll(web: Rc<RefCell<Web>>) {
 }
 
 /// The first touch point's vertical position, if any.
+/// Whether a masked field has the focus, with something in it.
+fn typing_secret() -> bool {
+    let field = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element());
+    field
+        .and_then(|f| f.dyn_into::<web_sys::HtmlInputElement>().ok())
+        .is_some_and(|f| f.type_() == "password" && !f.value().is_empty())
+}
+
+/// NSH 0.12 measures text in a hidden element of the page, a masked field's
+/// too, and leaves the last one there. Once a secret is sent or its field is
+/// left, that text goes from the page with it.
+fn forget_measured() {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Ok(spans) = document.query_selector_all("body > div[aria-hidden=true] > span") else {
+        return;
+    };
+    for at in 0..spans.length() {
+        if let Some(text) = spans.get(at).and_then(|span| span.first_child()) {
+            text.set_node_value(Some(""));
+        }
+    }
+}
+
 fn touch_y(event: &web_sys::TouchEvent) -> Option<f64> {
     event.touches().get(0).map(|touch| f64::from(touch.client_y()))
 }

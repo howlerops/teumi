@@ -1404,24 +1404,25 @@ async function testChipDequeue(browser, base) {
 // the rows in view are in the DOM: the oldest row must not be visible first.
 async function testWheelScrollsTranscript(browser, base) {
   const after = [];
-  for (let i = 0; i < 60; i++) {
-    after.push({ session: SESSION, seq: 100 + i, type: 'event', event: { type: 'task', text: `wheel row ${i}` } });
+  // More than a list keeps ready above what shows (NSH: a window's height).
+  for (let i = 0; i < 200; i++) {
+    after.push({ session: SESSION, seq: 100 + i, type: 'event', event: { type: 'task', text: `wheel row ${i}.` } });
   }
   const ws = await startWsServer({ after });
   try {
     const { page, errors } = await openLive(browser, base, ws);
-    await page.waitForFunction(() => document.body.innerText.includes('wheel row 59'), null, { timeout: TIMEOUT });
-    if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0')) {
+    await page.waitForFunction(() => document.body.innerText.includes('wheel row 199.'), null, { timeout: TIMEOUT });
+    if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0.')) {
       throw new Error('precondition: the oldest row is already in view, the history is too short');
     }
-    for (let i = 0; i < 80; i++) {
-      if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0')) break;
+    for (let i = 0; i < 250; i++) {
+      if ((await page.evaluate(() => document.body.innerText)).includes('wheel row 0.')) break;
       await page.mouse.move(500, 300);
       await page.mouse.wheel(0, -240);
-      await page.waitForTimeout(100);
+      await page.waitForTimeout(50);
     }
     const text = await page.evaluate(() => document.body.innerText);
-    if (!text.includes('wheel row 0')) throw new Error('the wheel did not reach the oldest row');
+    if (!text.includes('wheel row 0.')) throw new Error('the wheel did not reach the oldest row');
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
     await page.close();
   } finally {
