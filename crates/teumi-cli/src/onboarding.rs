@@ -58,10 +58,7 @@ pub fn has_any_key() -> bool {
         .ok()
         .flatten()
         .is_some()
-        || teumi_core::auth::oauth::chatgpt::load()
-            .ok()
-            .flatten()
-            .is_some()
+        || teumi_core::accounts::Store::open().is_ok_and(|store| !store.sign_ins().is_empty())
 }
 
 /// Source the saved env file into the process environment (idempotent).

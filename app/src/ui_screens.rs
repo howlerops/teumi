@@ -29,6 +29,8 @@ use teumi_mobile_core::{
 use teumi_view::agents::{AGENTS_AT_WORK, AGENTS_NONE, AGENTS_NONE_HINT, AGENTS_OVER};
 use tokio::sync::mpsc::UnboundedSender;
 
+use teumi_protocol::AccountKind;
+
 use crate::chat::UiAction;
 use crate::help::{shown_tabs, HELP_VISIBLE};
 use crate::nav::{choice, FormKind, HelperRow, NavStep, NavView, Screen};
@@ -321,6 +323,7 @@ fn credential_row(
     let sign_in = actions.clone();
     let key = actions.clone();
     let reuse = actions.clone();
+    let several = actions.clone();
     let shown = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in()));
     let remove = when(shown, move || {
         let remove = actions.clone();
@@ -364,7 +367,27 @@ fn credential_row(
             },
         ))
     });
-    view().flex_col().child(row).child(reuse_button).child(buttons)
+    // One more account for a provider that has one, and the order of several.
+    let offered = move || {
+        nav.with(|n| {
+            n.auth.get(i).is_some_and(|r| {
+                let kinds = [AccountKind::SignIn, AccountKind::Key];
+                kinds.into_iter().any(|kind| r.offers_backup(kind))
+                    || r.account.as_ref().is_some_and(|a| a.number > 1)
+            })
+        })
+    };
+    let accounts = when(offered, move || {
+        let several = several.clone();
+        let button = move |label, step: NavStep| {
+            let several = several.clone();
+            ui::button(label, Variant::Outline, Size::Sm, move || {
+                let _ = several.send(UiAction::Nav(step.clone()));
+            })
+        };
+        view().px(px(ui::GUTTER)).py(px(8.0)).child(crate::screens::account_buttons(nav, i, button))
+    });
+    view().flex_col().child(row).child(reuse_button).child(buttons).child(accounts)
 }
 
 /// The masked key entry for the open provider. The field is a view signal that

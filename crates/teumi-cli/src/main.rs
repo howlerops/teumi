@@ -615,7 +615,12 @@ enum AuthAction {
     /// Sign in to a subscription: the Claude subscription by default
     /// (browser, PKCE + localhost callback), or ChatGPT with
     /// `--provider chatgpt` (device code in the browser). EXPERIMENTAL.
-    Login,
+    Login {
+        /// Keep the ChatGPT sign-in that is there and add this one after it:
+        /// Teumi goes on with it when the first cannot be used.
+        #[arg(long)]
+        backup: bool,
+    },
     /// Store an API key without the wizard: `auth set <provider> [key]`.
     /// Omit the key (or pass `-`) to read it from stdin — piped secrets
     /// never touch shell history or `ps` output.
@@ -624,14 +629,29 @@ enum AuthAction {
     Set {
         provider_id: String,
         key: Option<String>,
+        /// Keep the provider's keys that are there and add this one after
+        /// them: Teumi goes on with it when the first cannot be used.
+        #[arg(long)]
+        backup: bool,
     },
-    /// Show every provider's configured key (masked) and OAuth state.
+    /// Show every provider's configured key (masked) and OAuth state, and the
+    /// order of a provider that has several.
     Status,
+    /// Use one of several sign-ins or keys before the others:
+    /// `auth first chatgpt 2`.
+    First {
+        /// `chatgpt`, or a provider with several keys.
+        provider_id: String,
+        /// Its number in `auth status`.
+        number: usize,
+    },
     /// Delete stored credentials. Bare `logout` clears Claude OAuth
     /// tokens; `logout <provider>` removes that provider's saved key.
     Logout {
         /// Provider id (zai, anthropic, groq, …); omit for Claude OAuth.
         provider_id: Option<String>,
+        /// Which one, of several: its number in `auth status`, or `all`.
+        which: Option<String>,
     },
 }
 
@@ -2815,7 +2835,7 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
             return Ok(teumi_providers::accounts::with_keys(
                 pid,
                 Arc::new(provider),
-                |name| teumi_core::brand::env_var(name),
+                teumi_core::brand::env_var,
             ));
         }
     }

@@ -1230,6 +1230,7 @@ async fn auth_remove_sends_the_provider_and_folds_the_refreshed_rows() {
                         label: "Anthropic (Claude)".into(),
                         status: "not configured".into(),
                         oauth_capable: true,
+                        accounts: Vec::new(),
                     }],
                     setup: None,
                 },

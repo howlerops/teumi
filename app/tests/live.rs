@@ -1016,6 +1016,7 @@ fn d_on_a_signed_in_provider_asks_then_y_sends_auth_remove() {
             label: "Anthropic".into(),
             status: "configured".into(),
             oauth_capable: true,
+            accounts: Vec::new(),
         }],
         ..Script::default()
     };

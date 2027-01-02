@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use teumi_protocol::{
-    ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, LiveState, ModelWire,
-    PendingApproval, PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat,
+    AccountKind, AccountWire, ApprovalModeWire, ConfigPatch, ContextGaugeWire, Decision, LiveState,
+    ModelWire, PendingApproval, PersonaWire, PlanDecision, RuleWire, SessionMetaWire, TaskFileStat,
     WireRunSummary,
 };
 use teumi_types::{Effort, Phase, PlanItem, Role, SessionEvent, ToolActivity, ToolCall, Usage};
@@ -914,6 +914,40 @@ pub const AUTH_KEY_KEY: &str = "k";
 /// the browser, or paste an API key. A key-only row has the key action alone.
 pub const AUTH_ROW_SIGN_IN_LABEL: &str = "sign in";
 pub const AUTH_ROW_KEY_LABEL: &str = "api key";
+
+/// Several accounts at one provider: the first is used, the others are its
+/// backups. The terminal's key that adds one on a credentials row, and the
+/// web's buttons for it and for the order.
+pub const AUTH_BACKUP_KEY: &str = "b";
+pub const AUTH_ROW_BACKUP_SIGN_IN_LABEL: &str = "add a backup sign-in";
+pub const AUTH_ROW_BACKUP_KEY_LABEL: &str = "add a backup key";
+pub const AUTH_ROW_FIRST_LABEL: &str = "use first";
+pub const AUTH_BACKUP_KEY_HINT: &str = "paste one more API key, used when the first can't be";
+
+/// What a credentials row can do with one account of several.
+pub fn account_row_hint(account: &AccountWire) -> String {
+    let enter = match (account.expired, account.number) {
+        (true, _) if account.kind == AccountKind::SignIn => "enter sign in again \u{00b7} ",
+        (_, 1) => "",
+        _ => "enter use it first \u{00b7} ",
+    };
+    format!("{enter}d remove \u{00b7} {AUTH_BACKUP_KEY} add a backup")
+}
+
+/// The confirmation before one account of several is signed out of.
+pub fn account_remove_confirm_text(account: &AccountWire) -> String {
+    let what = match account.kind {
+        AccountKind::SignIn => "sign out of",
+        AccountKind::Key => "remove key",
+    };
+    let label = &account.label;
+    format!("{what} {label}? {CONFIRM_YES_LABEL} / {CONFIRM_NO_LABEL}")
+}
+
+/// The same before all of them go.
+pub fn credentials_remove_confirm_text(label: &str, count: usize) -> String {
+    format!("remove all {count} {label} credentials? {CONFIRM_YES_LABEL} / {CONFIRM_NO_LABEL}")
+}
 
 /// The core's provider status for a stored subscription sign-in and for a
 /// key in the environment (crates/teumi-protocol AuthProviderWire.status).

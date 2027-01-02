@@ -631,6 +631,16 @@ pub fn bindings() -> Vec<Binding> {
             expect: || Routed::Nav(NavStep::ReuseRow(0)),
         },
         Binding {
+            label: "b (credentials)",
+            what: "adds a backup for the selected provider: one more sign-in or key, used when the first can't be",
+            key: Key::Char('b'),
+            chord: false,
+            alt: false,
+            facts: || with(|f| f.screen = Screen::Auth),
+            draft: "",
+            expect: || Routed::Nav(NavStep::BackupRow(0, None)),
+        },
+        Binding {
             label: "d (credentials)",
             what: "removes a signed-in provider's saved credentials (y confirms, n cancels); a row not signed in has no remove",
             key: Key::Char('d'),

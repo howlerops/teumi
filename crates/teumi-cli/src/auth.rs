@@ -13,6 +13,7 @@
 
 use crate::AuthAction;
 use anyhow::anyhow;
+use teumi_core::accounts;
 
 // OAuth (PKCE, localhost callback, token storage) lives in
 // `teumi_core::auth::oauth` — shared with the TUI's interactive flow.
@@ -22,20 +23,37 @@ use anyhow::anyhow;
 /// `teumi auth` family: token/OAuth management for every provider.
 pub(super) async fn run_auth(action: AuthAction, provider: Option<&str>) -> anyhow::Result<()> {
     match action {
-        AuthAction::Login => match login_route(provider)? {
+        AuthAction::Login { backup } => match login_route(provider)? {
+            LoginRoute::Claude if backup => Err(anyhow!(
+                "Teumi keeps one Claude sign-in; `--backup` is for `--provider chatgpt`"
+            )),
             LoginRoute::Claude => claude_login().await,
-            LoginRoute::ChatGpt => chatgpt_login().await,
+            LoginRoute::ChatGpt => chatgpt_sign_in(backup).await,
         },
         AuthAction::Add => add_provider_wizard().await,
-        AuthAction::Set { provider_id, key } => {
+        AuthAction::Set {
+            provider_id,
+            key,
+            backup,
+        } => {
             let key = read_key_arg(key)?;
-            set_key(&provider_id, &key)
+            match backup {
+                true => add_key(&provider_id, &key),
+                false => set_key(&provider_id, &key),
+            }
         }
+        AuthAction::First {
+            provider_id,
+            number,
+        } => make_first(&provider_id, number),
         AuthAction::Status => {
             print_status()?;
             Ok(())
         }
-        AuthAction::Logout { provider_id } => logout(provider_id.as_deref()),
+        AuthAction::Logout { provider_id, which } => match (provider_id, which) {
+            (Some(provider), which) => logout_of(&provider, which.as_deref()),
+            (None, _) => logout(None),
+        },
     }
 }
 
@@ -66,6 +84,15 @@ fn chatgpt_status(
         Ok(Some(auth)) => format!("{} (OAuth)", teumi_core::auth::mask_key(&auth.access_token)),
         Ok(None) => "— (run `teumi auth login --provider chatgpt`)".to_string(),
         Err(e) => format!("unreadable ({e}) — run `teumi auth login --provider chatgpt`"),
+    }
+}
+
+/// The ChatGPT sign-in that goes first; with none that can be read, what is
+/// wrong with the one in the usual place.
+fn first_sign_in() -> anyhow::Result<Option<teumi_core::auth::oauth::chatgpt::ChatGptAuth>> {
+    match accounts::Store::open()?.sign_ins().into_iter().next() {
+        Some(first) => Ok(Some(first.auth)),
+        None => teumi_core::auth::oauth::chatgpt::load(),
     }
 }
 
@@ -187,6 +214,101 @@ fn set_key(provider: &str, key: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A provider that has keys, by its id.
+fn with_keys(provider: &str) -> anyhow::Result<teumi_core::auth::ProviderInfo> {
+    crate::onboarding::option_for_provider(provider).ok_or_else(|| {
+        anyhow!("unknown provider `{provider}`: `teumi auth status` shows the ones there are")
+    })
+}
+
+/// `auth set <provider> --backup`: a key after the ones that are there.
+fn add_key(provider: &str, key: &str) -> anyhow::Result<()> {
+    if search_key_env(provider).is_some() {
+        anyhow::bail!("`{provider}` is for web search, which has one key");
+    }
+    let opt = with_keys(provider)?;
+    let path = crate::onboarding::env_file()?;
+    let saved = accounts::add_key(&path, opt.env_var, key.trim())?;
+    let what = if saved.renewed {
+        "is there already"
+    } else {
+        "saved"
+    };
+    println!(
+        "\u{2713} {} key {} {what} ({}), {} in all",
+        opt.name,
+        saved.number,
+        crate::secret::mask(key),
+        saved.total
+    );
+    Ok(())
+}
+
+/// `auth first <provider> <number>`.
+fn make_first(provider: &str, number: usize) -> anyhow::Result<()> {
+    if provider == accounts::CHATGPT {
+        let chosen = accounts::Store::open()?.make_first(number)?;
+        println!("\u{2713} {} goes first", chosen.label);
+        return Ok(());
+    }
+    let opt = with_keys(provider)?;
+    let path = crate::onboarding::env_file()?;
+    accounts::make_key_first(&path, opt.env_var, number, opt.name)?;
+    println!("\u{2713} {} key {number} goes first", opt.name);
+    Ok(())
+}
+
+/// `auth logout <provider> [number | all]`. With several, which one is the
+/// user's to say.
+fn logout_of(provider: &str, which: Option<&str>) -> anyhow::Result<()> {
+    let rows = match provider {
+        accounts::CHATGPT => accounts::rows(provider),
+        other => accounts::rows(with_keys(other)?.provider_id),
+    };
+    let number = match which {
+        Some("all") => None,
+        Some(number) => Some(number.parse::<usize>().map_err(|_| {
+            anyhow!("`{number}` is not a number of `teumi auth status`, nor `all`")
+        })?),
+        None if rows.len() > 1 => {
+            let list: Vec<String> = rows.iter().map(account_line).collect();
+            anyhow::bail!(
+                "there are {}:\n{}\nsay which one: `teumi auth logout {provider} <number>`, or `all`",
+                rows.len(),
+                list.join("\n")
+            );
+        }
+        None => None,
+    };
+    let Some(number) = number else {
+        return logout(Some(provider));
+    };
+    if provider == accounts::CHATGPT {
+        let gone = accounts::Store::open()?.remove(number)?;
+        println!("\u{2713} signed out of {}", gone.label);
+        return Ok(());
+    }
+    let opt = with_keys(provider)?;
+    let path = crate::onboarding::env_file()?;
+    accounts::remove_key(&path, opt.env_var, number, opt.name)?;
+    println!("\u{2713} {} key {number} removed", opt.name);
+    Ok(())
+}
+
+/// One of several, as `auth status` lists it.
+fn account_line(row: &accounts::Row) -> String {
+    format!("  {}. {} - {}", row.number, row.label, row.state)
+}
+
+/// The list under a provider that has several.
+fn print_accounts(provider: &str) {
+    let rows = accounts::rows(provider);
+    if rows.len() > 1 {
+        rows.iter()
+            .for_each(|row| println!("{}", account_line(row)));
+    }
+}
+
 fn print_status() -> anyhow::Result<()> {
     println!("provider          key");
     for opt in crate::onboarding::provider_options() {
@@ -201,6 +323,7 @@ fn print_status() -> anyhow::Result<()> {
             teumi_core::auth::KeySource::None => "—".to_string(),
         };
         println!("{:<17} {}", format!("{} ", opt.name), shown);
+        print_accounts(opt.provider_id);
     }
     match teumi_core::auth::oauth::load_tokens()? {
         Some(tokens) => println!(
@@ -213,8 +336,9 @@ fn print_status() -> anyhow::Result<()> {
     println!(
         "{:<17} {}",
         "ChatGPT sign-in ",
-        chatgpt_status(teumi_core::auth::oauth::chatgpt::load())
+        chatgpt_status(first_sign_in())
     );
+    print_accounts(accounts::CHATGPT);
     Ok(())
 }
 
@@ -238,8 +362,7 @@ fn logout(provider: Option<&str>) -> anyhow::Result<()> {
         // The ChatGPT sign-in is OAuth tokens, not a saved key: clear the
         // token file and leave OPENAI_API_KEY alone.
         Some("chatgpt") => {
-            use teumi_core::auth::oauth::chatgpt;
-            if chatgpt::clear()? {
+            if accounts::Store::open()?.remove_all()? {
                 println!("✓ ChatGPT sign-in removed");
             } else {
                 println!("no ChatGPT sign-in stored");
@@ -251,7 +374,8 @@ fn logout(provider: Option<&str>) -> anyhow::Result<()> {
                 anyhow!("unknown provider `{provider}` — run `teumi auth add` to pick one")
             })?;
             let path = crate::onboarding::env_file()?;
-            if teumi_core::auth::remove_key_from_env_file(&path, opt.env_var)? {
+            let further = accounts::remove_further_keys(&path, opt.env_var)?;
+            if teumi_core::auth::remove_key_from_env_file(&path, opt.env_var)? || further {
                 std::env::remove_var(opt.env_var);
                 println!("✓ {} key removed", opt.name);
             } else {
@@ -295,6 +419,11 @@ async fn zai_login() -> anyhow::Result<()> {
 /// Tokens land in `~/.teumi/auth/openai.json`, the same store the Codex
 /// import writes and the provider refreshes.
 pub(crate) async fn chatgpt_login() -> anyhow::Result<()> {
+    chatgpt_sign_in(false).await
+}
+
+/// [`chatgpt_login`], in place of the sign-in that is there or after it.
+async fn chatgpt_sign_in(backup: bool) -> anyhow::Result<()> {
     use teumi_core::auth::oauth::chatgpt;
     println!(
         "EXPERIMENTAL: ChatGPT subscription sign-in (ToS-gray; OpenAI API keys remain first-class)."
@@ -309,11 +438,30 @@ pub(crate) async fn chatgpt_login() -> anyhow::Result<()> {
     println!("   (if nothing opened: {})", device.verification_uri);
     println!("2. Waiting for the sign-in…");
     let (tokens, account) = chatgpt::finish(&device).await?;
-    chatgpt::save(&chatgpt::ChatGptAuth {
+    let auth = chatgpt::ChatGptAuth {
         access_token: tokens.access_token.clone(),
         refresh_token: tokens.refresh_token.clone(),
         account_id: account,
-    })?;
+    };
+    let store = accounts::Store::open()?;
+    let id_token = tokens.id_token.as_deref();
+    let saved = match backup {
+        true => store.add(&auth, id_token)?,
+        false => store.sign_in(&auth, id_token)?,
+    };
+    if saved.total > 1 {
+        let again = if saved.renewed {
+            " again, as before"
+        } else {
+            ""
+        };
+        println!(
+            "\u{2713} signed in{again}: number {} of {}",
+            saved.number, saved.total
+        );
+        print_accounts(accounts::CHATGPT);
+        return Ok(());
+    }
     println!(
         "✓ chatgpt signed in ({}) — use `--provider chatgpt` (models gpt-6.3-astra, gpt-6.2-sol)",
         teumi_core::auth::mask_key(&tokens.access_token)

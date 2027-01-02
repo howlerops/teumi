@@ -673,6 +673,17 @@ pub enum Payload {
     /// own store and reloads its providers. Answered by a correlated `note`
     /// and followed by a fresh `auth_providers` frame, like `auth_set_key`.
     AuthReuse { session_id: Uuid, provider: String },
+    /// Change which accounts a provider has, where it may have several, and
+    /// their order ([`AccountChange`]). Local connections only, like
+    /// `auth_set_key`. A sign-in streams its `oauth_progress` like that of
+    /// `auth_start`; every change is answered by a correlated `note` (or an
+    /// `error`) and followed by a fresh `auth_providers` frame. Clients offer
+    /// it only for a row with `accounts`: an older server does not know it.
+    AuthAccount {
+        session_id: Uuid,
+        provider: String,
+        change: AccountChange,
+    },
     /// The router's default-model picture: what is signed in, the
     /// derived recommendation, and the active fallback chains. The
     /// settings page prefills its defaults card from this.
@@ -1646,6 +1657,58 @@ pub struct ReusableSigninWire {
     pub source: String,
 }
 
+/// What `auth_account` does. Its `Debug` does not show a key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum AccountChange {
+    /// Sign in to one more account, used after those that are there.
+    AddSignIn,
+    /// Save one more API key, used after those that are there.
+    AddKey { key: String },
+    /// Use this one before all others of its kind.
+    First { kind: AccountKind, number: u32 },
+    /// Sign out of this one alone.
+    Remove { kind: AccountKind, number: u32 },
+}
+
+impl std::fmt::Debug for AccountChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let one = |f: &mut std::fmt::Formatter<'_>, name, kind, number: &u32| {
+            f.debug_tuple(name).field(kind).field(number).finish()
+        };
+        match self {
+            Self::AddSignIn => f.write_str("AddSignIn"),
+            Self::AddKey { .. } => f.write_str("AddKey(<redacted>)"),
+            Self::First { kind, number } => one(f, "First", kind, number),
+            Self::Remove { kind, number } => one(f, "Remove", kind, number),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    SignIn,
+    Key,
+}
+
+/// One of a provider's sign-ins or keys. UI effect: with two or more of a kind,
+/// a row of its own under the provider's, in this order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountWire {
+    pub kind: AccountKind,
+    /// Its place among those of its kind, from 1.
+    pub number: u32,
+    /// How the user knows it, masked: `ja...18@example.com (plus)`, `sk-...wxyz`.
+    pub label: String,
+    /// `in use`, `ready`, `is used up until 14:05`.
+    pub state: String,
+    pub in_use: bool,
+    /// It was refused, and only a new sign-in or key helps.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
+}
+
 /// One provider row for the onboarding/settings surfaces.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthProviderWire {
@@ -1654,6 +1717,10 @@ pub struct AuthProviderWire {
     /// "api key" | "subscription (oauth)" | "not configured"
     pub status: String,
     pub oauth_capable: bool,
+    /// Its sign-ins and keys, in the order they are used in (additive; empty
+    /// from older servers, which keep one of each).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountWire>,
 }
 
 /// The session's context occupancy on the wire (H9b): the estimated size of

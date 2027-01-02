@@ -10,6 +10,13 @@ use std::time::Duration;
 use teumi_mobile_core::client::TASK_STATUS_REFRESH_BATCH;
 use teumi_mobile_core::view::setup_reuse_line;
 use teumi_mobile_core::view::{
+    account_remove_confirm_text, cloud_account_remove_text, credential_remove_confirm_text,
+    credentials_remove_confirm_text, find_model, model_matches, FeedbackView, ModelMatch,
+    PersonaRowView, RewindRowView, SkillRowView, SyncRowView, AUTH_STATUS_SUBSCRIPTION,
+    REWIND_BOTH_LABEL, REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE,
+    SKILLS_TITLE, STYLE_TITLE, SYNC_TITLE,
+};
+use teumi_mobile_core::view::{
     auth_is_signed_in, auth_row_line, auth_state, delete_confirm_text, kill_confirm_text,
     remembered_label, remove_confirm_text, sandbox_label, setup_step_line, AgentRowView, AuthState,
     OAuthProgressView, MODEL_AUTO_NAME, MODEL_ROLE_CHEAP, MODEL_ROLE_CURRENT, MODEL_ROLE_FALLBACK,
@@ -23,19 +30,13 @@ use teumi_mobile_core::view::{
     AUTOMATION_NAME_LABEL, AUTOMATION_PROMPT_LABEL, DELETE_LABEL, JOB_STOP_LABEL, TASK_MERGE_LABEL,
     TASK_TITLE_LABEL, TASK_TITLE_NEEDED,
 };
-use teumi_mobile_core::view::{
-    cloud_account_remove_text, credential_remove_confirm_text, find_model, model_matches,
-    FeedbackView, ModelMatch, PersonaRowView, RewindRowView, SkillRowView, SyncRowView,
-    REWIND_BOTH_LABEL, REWIND_FILES_LABEL, REWIND_TALK_LABEL, REWIND_TITLE, REWIND_WHAT_TITLE,
-    SKILLS_TITLE, STYLE_TITLE, SYNC_TITLE,
-};
 use teumi_mobile_core::{
     phase_next, ApprovalModeWire, Effort, SandboxPolicy, ViewModelSnapshot, EFFORT_UNSET_LABEL,
     RULES_NONE_LABEL, SETTING_APPROVAL_LABEL, SETTING_COMPACT_LABEL, SETTING_CONTEXT_LABEL,
     SETTING_EFFORT_LABEL, SETTING_MODEL_LABEL, SETTING_PHASE_LABEL, SETTING_PROVIDER_LABEL,
     SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
-use teumi_protocol::{HouseRule, PageKind};
+use teumi_protocol::{AccountChange, AccountKind, AccountWire, HouseRule, PageKind};
 
 use crate::clock::Instant;
 
@@ -43,7 +44,7 @@ use crate::clock::Instant;
 const TASK_REFRESH_EVERY: Duration = Duration::from_secs(5);
 use uuid::Uuid;
 
-use crate::chat::UiAction;
+use crate::chat::{SecretKey, UiAction};
 use crate::cloud::{self, AccountRow, CloudView, RepoRow, RunRow};
 use crate::help::{self, HelpTab, HELP_VISIBLE};
 use crate::portal::{self, PortalLine, PortalRow};
@@ -185,6 +186,12 @@ pub enum NavStep {
     /// it and reuse the sign-in another tool holds for that provider. A row
     /// with nothing to reuse ignores it.
     ReuseRow(usize),
+    /// `b` on a credentials row (terminal), or its backup buttons (web): one
+    /// more sign-in or key for that provider, of the kind named or the row's
+    /// own. A row that can't have several ignores it.
+    BackupRow(usize, Option<AccountKind>),
+    /// The button of one account of several (web): use it before the others.
+    FirstRow(usize),
     /// Esc during the key entry: close it, the typed text is dropped.
     AuthCancelKey,
     /// The failed browser sign-in once more (terminal).
@@ -811,19 +818,64 @@ pub struct AuthRow {
     /// The terminal lists a provider's API key apart from its subscription:
     /// this row is the key.
     pub by_key: bool,
+    /// The sign-ins and keys it has, where it may have several.
+    pub accounts: Vec<AccountWire>,
+    /// Set on a row that is one of them, under its provider's.
+    pub account: Option<AccountWire>,
 }
 
 impl AuthRow {
+    /// The rows under this one: its accounts, where it has several of a kind.
+    fn several(&self) -> impl Iterator<Item = AuthRow> + '_ {
+        let of = |kind| self.accounts.iter().filter(move |a| a.kind == kind).count();
+        self.accounts.iter().filter(move |a| of(a.kind) > 1).map(|a| AuthRow {
+            id: self.id.clone(),
+            label: format!("{}. {}", a.number, a.label),
+            status: a.state.clone(),
+            oauth_capable: false,
+            reuse: None,
+            by_key: a.kind == AccountKind::Key,
+            accounts: Vec::new(),
+            account: Some(a.clone()),
+        })
+    }
+
+    /// The kind of account that can be added here: the one asked for, or the
+    /// row's own.
+    fn backup(&self, asked: Option<AccountKind>) -> Option<AccountKind> {
+        let mut has = self.accounts.iter().chain(&self.account).map(|a| a.kind);
+        has.find(|kind| asked.is_none_or(|asked| asked == *kind))
+    }
+
+    /// Whether the web offers one more of `kind` on this row: on its
+    /// provider's, and no key beside a subscription, which never uses one.
+    pub fn offers_backup(&self, kind: AccountKind) -> bool {
+        let used = kind == AccountKind::SignIn || self.status != AUTH_STATUS_SUBSCRIPTION;
+        used && self.accounts.iter().any(|a| a.kind == kind)
+    }
+
     /// The row's state: the core's status, overridden by a browser sign-in
     /// running (or just ended) for this provider.
     pub fn state(&self, progress: Option<&OAuthProgressView>) -> AuthState {
+        if let Some(account) = &self.account {
+            return match (account.expired, account.in_use) {
+                (true, _) => AuthState::Failed,
+                (_, true) => AuthState::Other,
+                _ => AuthState::NotSetUp,
+            };
+        }
         auth_state(&self.id, &self.status, progress)
     }
 
     /// The row as the screen shows it after its mark: the provider's name
     /// and its state in plain words.
     pub fn line(&self, progress: Option<&OAuthProgressView>) -> String {
-        auth_row_line(&self.label, self.state(progress), &self.status)
+        // One account of several says how it is in the server's words.
+        let state = match self.account {
+            Some(_) => AuthState::Other,
+            None => self.state(progress),
+        };
+        auth_row_line(&self.label, state, &self.status)
     }
 
     /// Whether the core counts this row as signed in (not "not configured").
@@ -866,6 +918,21 @@ impl SettingRow {
     }
 }
 
+impl NavView {
+    /// What a typed secret is sent as: the value of the secret asked for, or
+    /// the key of the provider whose entry is open.
+    pub fn entered(&self, value: String) -> Option<UiAction> {
+        if let Some(name) = self.secret_key.clone() {
+            return Some(UiAction::SetSecret(SecretKey { provider: name, key: value }));
+        }
+        let provider = self.auth_key.clone()?;
+        Some(match self.auth_key_backup {
+            true => UiAction::AuthAccount(provider, AccountChange::AddKey { key: value }),
+            false => UiAction::SetKey(SecretKey { provider, key: value }),
+        })
+    }
+}
+
 /// The credentials rows from the snapshot's provider list, in the core's
 /// order. A row is OAuth-capable when the core says so.
 pub fn auth_rows(s: &ViewModelSnapshot) -> Vec<AuthRow> {
@@ -883,6 +950,8 @@ pub fn auth_rows(s: &ViewModelSnapshot) -> Vec<AuthRow> {
                 .find(|r| r.provider == p.id)
                 .map(|r| r.source.clone()),
             by_key: false,
+            accounts: p.accounts.clone(),
+            account: None,
         })
         .collect()
 }
@@ -898,7 +967,22 @@ fn auth_ways(rows: Vec<AuthRow>) -> Vec<AuthRow> {
         .map(|row| AuthRow { by_key: true, oauth_capable: false, reuse: None, ..row.clone() })
         .collect();
     keys.sort_by_key(|row| COMMON_KEYS.iter().position(|id| *id == row.id).unwrap_or(9));
-    rows.into_iter().filter(|row| row.oauth_capable).chain(keys).collect()
+    let mut all: Vec<AuthRow> =
+        rows.into_iter().filter(|row| row.oauth_capable).chain(keys).collect();
+    for row in &mut all {
+        let by_key = row.by_key;
+        row.accounts.retain(|a| (a.kind == AccountKind::Key) == by_key);
+    }
+    all
+}
+
+/// Each provider's accounts under its row, where it has several.
+fn with_accounts(rows: Vec<AuthRow>) -> Vec<AuthRow> {
+    let under = |row: AuthRow| {
+        let accounts: Vec<AuthRow> = row.several().collect();
+        std::iter::once(row).chain(accounts)
+    };
+    rows.into_iter().flat_map(under).collect()
 }
 
 /// The terminal's model list: the ones you can use first, each provider's
@@ -1012,6 +1096,8 @@ pub struct NavView {
     pub auth: Vec<AuthRow>,
     /// The provider whose key entry is open (masked input), if any.
     pub auth_key: Option<String>,
+    /// The key being typed is one more, used after those that are there.
+    pub auth_key_backup: bool,
     /// The secret whose value entry is open (masked input), if any.
     pub secret_key: Option<String>,
     /// The latest browser sign-in progress from the snapshot.
@@ -1214,6 +1300,9 @@ pub struct Nav {
     auth_progress: Option<OAuthProgressView>,
     /// The provider whose masked key entry is open.
     auth_key: Option<String>,
+    auth_key_backup: bool,
+    /// The last browser sign-in started is for one more account.
+    auth_backup: bool,
     /// The secret whose masked value entry is open, on Settings.
     secret_key: Option<String>,
     /// The provider `/auth <provider>` named, until its row is on screen.
@@ -1340,10 +1429,30 @@ impl Nav {
         self.auth_progress.as_ref().filter(|_| self.auth_waiting())
     }
 
-    fn start_sign_in(&mut self, provider: String) -> Vec<UiAction> {
+    fn start_sign_in(&mut self, provider: String, backup: bool) -> Vec<UiAction> {
         self.auth_open = true;
         self.auth_stale = self.auth_progress.clone();
-        vec![UiAction::AuthStart(provider)]
+        self.auth_backup = backup;
+        vec![match backup {
+            true => UiAction::AuthAccount(provider, AccountChange::AddSignIn),
+            false => UiAction::AuthStart(provider),
+        }]
+    }
+
+    /// Closes the masked entry for a key.
+    fn close_key(&mut self) {
+        self.auth_key = None;
+        self.auth_key_backup = false;
+    }
+
+    /// Uses one account of several before the others; the cursor goes with it.
+    fn use_first(&mut self, row: &AuthRow) -> Vec<UiAction> {
+        let Some(account) = row.account.as_ref().filter(|a| a.number > 1) else {
+            return Vec::new();
+        };
+        let (kind, number) = (account.kind, account.number);
+        self.selected = self.selected.saturating_sub(number as usize - 1);
+        vec![UiAction::AuthAccount(row.id.clone(), AccountChange::First { kind, number })]
     }
 
     /// The provider Enter would sign in to: the row of one whose models need
@@ -1409,7 +1518,13 @@ impl Nav {
     /// Subscription rows keep the core's state.
     fn apply_vault(&mut self) {
         let Some(rows) = &self.vault else { return };
-        for row in self.auth.iter_mut().filter(|r| !r.oauth_capable) {
+        // The vault keeps one key for each provider.
+        self.auth.retain(|row| row.account.as_ref().is_none_or(|a| a.kind == AccountKind::SignIn));
+        for row in &mut self.auth {
+            row.accounts.retain(|a| a.kind == AccountKind::SignIn);
+        }
+        let plain = |row: &&mut AuthRow| !row.oauth_capable && row.account.is_none();
+        for row in self.auth.iter_mut().filter(plain) {
             if let Some((_, set)) = rows.iter().find(|(id, _)| *id == row.id) {
                 row.status = if *set {
                     teumi_mobile_core::view::VAULT_SAVED_LABEL.to_string()
@@ -1582,6 +1697,8 @@ impl Nav {
             NavStep::KeyRow(i) => NavStep::KeyRow(i + first),
             NavStep::SignInRow(i) => NavStep::SignInRow(i + first),
             NavStep::ReuseRow(i) => NavStep::ReuseRow(i + first),
+            NavStep::BackupRow(i, kind) => NavStep::BackupRow(i + first, kind),
+            NavStep::FirstRow(i) => NavStep::FirstRow(i + first),
             NavStep::PickRow(i) => NavStep::PickRow(i + first),
             NavStep::PickRepo(i) => NavStep::PickRepo(i + first),
             NavStep::OpenPortal(i) => NavStep::OpenPortal(i + first),
@@ -1633,6 +1750,7 @@ impl Nav {
         if self.whole {
             self.auth = auth_ways(std::mem::take(&mut self.auth));
         }
+        self.auth = with_accounts(std::mem::take(&mut self.auth));
         self.apply_vault();
         self.auth_progress = snapshot.oauth.clone();
         self.models = model_rows(snapshot);
@@ -1809,7 +1927,7 @@ impl Nav {
         // The credentials screen (and its key entry) closes; the picker
         // opens on top of the chat.
         self.stack.clear();
-        self.auth_key = None;
+        self.close_key();
         self.secret_key = None;
         self.apply(NavStep::Open(Screen::Models))
     }
@@ -2187,7 +2305,7 @@ impl Nav {
         self.pending = None;
         self.agent_id = None;
         self.agent_row = None;
-        self.auth_key = None;
+        self.close_key();
         self.secret_key = None;
         self.form = None;
         self.form_error = None;
@@ -2446,7 +2564,7 @@ impl Nav {
                     self.agent_row = None;
                     self.helper_read = None;
                 }
-                self.auth_key = None;
+                self.close_key();
                 self.auth_open = false;
                 self.secret_key = None;
                 self.form = None;
@@ -2687,23 +2805,47 @@ impl Nav {
             NavStep::AskAuthRemove(index) if self.top() == Screen::Auth => {
                 if let Some(row) = self.auth.get(index).filter(|r| r.signed_in()).cloned() {
                     self.selected = index;
-                    self.pending = Some(Pending {
-                        text: credential_remove_confirm_text(&row.label),
-                        actions: vec![UiAction::AuthRemove(row.id)],
+                    self.pending = Some(match &row.account {
+                        Some(account) => {
+                            let (kind, number) = (account.kind, account.number);
+                            let change = AccountChange::Remove { kind, number };
+                            Pending {
+                                text: account_remove_confirm_text(account),
+                                actions: vec![UiAction::AuthAccount(row.id, change)],
+                            }
+                        }
+                        None => {
+                            // It takes the sign-ins and the keys alike.
+                            let of = || self.auth.iter().filter(|r| r.id == row.id);
+                            let count: usize = of().map(|r| r.accounts.len()).sum();
+                            Pending {
+                                text: match of().any(|r| r.account.is_some()) {
+                                    true => credentials_remove_confirm_text(&row.label, count),
+                                    false => credential_remove_confirm_text(&row.label),
+                                },
+                                actions: vec![UiAction::AuthRemove(row.id)],
+                            }
+                        }
                     });
                 }
             }
             NavStep::Activate if self.top() == Screen::Auth && self.auth_key.is_none() => {
                 if let Some(row) = self.auth.get(self.selected).cloned() {
+                    if let Some(account) = &row.account {
+                        if account.expired && account.kind == AccountKind::SignIn {
+                            return self.start_sign_in(row.id, true);
+                        }
+                        return self.use_first(&row);
+                    }
                     if row.oauth_capable {
-                        return self.start_sign_in(row.id);
+                        return self.start_sign_in(row.id, false);
                     }
                     self.auth_key = Some(row.id);
                 }
             }
             NavStep::AuthAgain if self.top() == Screen::Auth => {
                 if let Some(progress) = self.auth_progress.clone() {
-                    return self.start_sign_in(progress.provider);
+                    return self.start_sign_in(progress.provider, self.auth_backup);
                 }
             }
             NavStep::AuthByKey(provider) if self.top() == Screen::Auth => {
@@ -2763,6 +2905,32 @@ impl Nav {
                     return vec![UiAction::AuthStart(row.id.clone())];
                 }
             }
+            NavStep::FirstRow(index) if self.top() == Screen::Auth && self.auth_key.is_none() => {
+                self.selected = index.min(self.auth.len().saturating_sub(1));
+                if let Some(row) = self.auth.get(self.selected).cloned() {
+                    return self.use_first(&row);
+                }
+            }
+            NavStep::BackupRow(index, asked)
+                if self.top() == Screen::Auth && self.auth_key.is_none() =>
+            {
+                let index = index.min(self.auth.len().saturating_sub(1));
+                let Some(row) = self.auth.get(index).cloned() else {
+                    return Vec::new();
+                };
+                match row.backup(asked) {
+                    Some(AccountKind::SignIn) => {
+                        self.selected = index;
+                        return self.start_sign_in(row.id, true);
+                    }
+                    Some(AccountKind::Key) => {
+                        self.selected = index;
+                        self.auth_key = Some(row.id);
+                        self.auth_key_backup = true;
+                    }
+                    None => {}
+                }
+            }
             NavStep::ReuseRow(index) if self.top() == Screen::Auth && self.auth_key.is_none() => {
                 self.selected = index.min(self.auth.len().saturating_sub(1));
                 if let Some(row) = self.auth.get(self.selected).filter(|r| r.reuse.is_some()) {
@@ -2770,7 +2938,7 @@ impl Nav {
                 }
             }
             NavStep::AuthCancelKey | NavStep::AuthKeyDone => {
-                self.auth_key = None;
+                self.close_key();
                 self.secret_key = None;
             }
             NavStep::OpenPicker(kind) => {
@@ -3077,6 +3245,7 @@ impl Nav {
             setup_lines: self.setup_lines(),
             auth: cut(self.auth.clone(), top == Screen::Auth, first, slots),
             auth_key: self.auth_key.clone(),
+            auth_key_backup: self.auth_key_backup,
             secret_key: self.secret_key.clone(),
             auth_progress: self.auth_progress.clone(),
             auth_shown: self.auth_shown(),
@@ -3596,6 +3765,7 @@ mod auth_tests {
             label: label.into(),
             status: status.into(),
             oauth_capable: oauth,
+            accounts: Vec::new(),
         }
     }
 
@@ -3635,6 +3805,100 @@ mod auth_tests {
         let settings = settings_rows(&snap);
         let auth_row = settings.iter().find(|r| r.label == "auth").expect("auth row");
         assert_eq!(auth_row.action, Some(UiAction::Nav(NavStep::Open(Screen::Auth))));
+    }
+
+    fn account(kind: AccountKind, number: u32, state: &str) -> AccountWire {
+        AccountWire {
+            kind,
+            number,
+            label: format!("ac...{number}"),
+            state: state.into(),
+            in_use: state == "in use",
+            expired: state == "needs a new sign-in",
+        }
+    }
+
+    /// ChatGPT with two sign-ins and one key, Groq with one key, Claude with
+    /// its one sign-in.
+    fn several(second: &str) -> ViewModelSnapshot {
+        use AccountKind::{Key, SignIn};
+        let mut openai = provider("openai-compat", "OpenAI", "subscription (oauth)", true);
+        openai.accounts = vec![
+            account(SignIn, 1, "in use"),
+            account(SignIn, 2, second),
+            account(Key, 1, "not used while signed in"),
+        ];
+        let mut groq = provider("groq", "Groq", "api key", false);
+        groq.accounts = vec![account(Key, 1, "in use")];
+        let claude = provider("anthropic", "Anthropic", "subscription (oauth)", true);
+        snapshot(vec![claude, openai, groq])
+    }
+
+    #[test]
+    fn several_accounts_have_rows_of_their_own_to_order_and_remove() {
+        use AccountKind::{Key, SignIn};
+        let change = |change| vec![UiAction::AuthAccount("openai-compat".into(), change)];
+        let mut nav = auth_nav(&several("ready"));
+        let labels = |nav: &Nav| nav.auth.iter().map(|r| r.line(None)).collect::<Vec<_>>();
+        let shown = labels(&nav);
+        assert_eq!(shown.len(), 5, "three providers and two sign-ins: {shown:?}");
+        assert_eq!(shown[2..4], ["1. ac...1  in use", "2. ac...2  ready"]);
+
+        assert!(nav.apply(NavStep::ActivateRow(2)).is_empty(), "the first is first already");
+        let first = change(AccountChange::First { kind: SignIn, number: 2 });
+        assert_eq!(nav.apply(NavStep::ActivateRow(3)), first);
+        assert_eq!(nav.selected, 2, "the cursor goes with it to the first place");
+        assert_eq!(nav.apply(NavStep::FirstRow(3)), first, "the web's button");
+
+        nav.apply(NavStep::AskAuthRemove(3));
+        assert_eq!(nav.view().confirm.as_deref(), Some("sign out of ac...2? y / n"));
+        let gone = change(AccountChange::Remove { kind: SignIn, number: 2 });
+        assert_eq!(nav.apply(NavStep::Confirm), gone);
+        nav.apply(NavStep::AskAuthRemove(1));
+        assert_eq!(nav.view().confirm.as_deref(), Some("remove all 3 OpenAI credentials? y / n"));
+        nav.apply(NavStep::Cancel);
+
+        // One whose sign-in no longer works: Enter signs in again.
+        let mut nav = auth_nav(&several("needs a new sign-in"));
+        assert_eq!(nav.apply(NavStep::ActivateRow(3)), change(AccountChange::AddSignIn));
+
+        // The web offers one more sign-in, no key beside a subscription, and
+        // nothing for the one Claude sign-in.
+        let offers = |i: usize, kind| nav.auth[i].offers_backup(kind);
+        assert!(offers(1, SignIn) && !offers(1, Key) && offers(4, Key));
+        assert!(!offers(0, SignIn) && !offers(0, Key) && !offers(3, SignIn));
+    }
+
+    #[test]
+    fn b_adds_one_more_sign_in_or_key() {
+        let mut nav = auth_nav(&several("ready"));
+        let sign_in = vec![UiAction::AuthAccount("openai-compat".into(), AccountChange::AddSignIn)];
+        for row in [1, 3] {
+            assert_eq!(nav.apply(NavStep::BackupRow(row, None)), sign_in);
+        }
+        assert!(nav.apply(NavStep::BackupRow(0, None)).is_empty(), "one Claude sign-in");
+        assert_eq!(nav.view().auth_key, None);
+
+        assert!(nav.apply(NavStep::BackupRow(4, None)).is_empty());
+        let view = nav.view();
+        assert!(view.auth_key_backup);
+        let add = AccountChange::AddKey { key: "gsk_more".into() };
+        let sent = view.entered("gsk_more".into()).unwrap();
+        assert!(!format!("{sent:?}").contains("gsk_more"));
+        assert_eq!(sent, UiAction::AuthAccount("groq".into(), add));
+        // The next key typed the usual way replaces again.
+        nav.apply(NavStep::AuthKeyDone);
+        nav.apply(NavStep::KeyRow(4));
+        let sent = nav.view().entered("gsk_new".into()).unwrap();
+        assert!(matches!(sent, UiAction::SetKey(_)), "{sent:?}");
+    }
+
+    #[test]
+    fn a_server_that_lists_no_accounts_is_offered_nothing_new() {
+        let mut nav = auth_nav(&snapshot(vec![provider("groq", "Groq", "api key", false)]));
+        assert!(nav.apply(NavStep::BackupRow(0, None)).is_empty());
+        assert_eq!(nav.view().auth_key, None);
+        assert_eq!(nav.auth.len(), 1);
     }
 
     #[test]
@@ -5011,6 +5275,7 @@ mod persona_task_auth_tests {
             label: "Anthropic".into(),
             status: status.into(),
             oauth_capable: true,
+            accounts: Vec::new(),
         }];
         s
     }
@@ -5272,6 +5537,8 @@ mod cloud_nav_tests {
                 oauth_capable: false,
                 reuse: None,
                 by_key: false,
+                accounts: Vec::new(),
+                account: None,
             },
             AuthRow {
                 id: "anthropic".into(),
@@ -5280,6 +5547,8 @@ mod cloud_nav_tests {
                 oauth_capable: true,
                 reuse: None,
                 by_key: false,
+                accounts: Vec::new(),
+                account: None,
             },
         ];
         let mut nav = Nav { auth: rows, ..Nav::default() };

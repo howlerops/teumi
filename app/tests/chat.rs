@@ -1322,12 +1322,14 @@ fn no_provider_snapshot() -> ViewModelSnapshot {
                 label: "Anthropic (Claude)".into(),
                 status: "not configured".into(),
                 oauth_capable: true,
+                accounts: Vec::new(),
             },
             teumi_protocol::AuthProviderWire {
                 id: "groq".into(),
                 label: "Groq".into(),
                 status: "not configured".into(),
                 oauth_capable: false,
+                accounts: Vec::new(),
             },
         ],
         provider_setup: Some(teumi_protocol::ProviderSetupWire {
@@ -1351,6 +1353,46 @@ fn a_server_with_no_provider_asks_for_an_account() {
     assert!(screen.contains("esc skips for now"), "{screen}");
     assert!(!screen.contains("Opus"), "no model is named before there is one: {screen}");
     assert!(!screen.contains("could not reach") && !screen.contains("log"), "{screen}");
+}
+
+/// Two ChatGPT sign-ins: each has its line, with how it is, and the keys say
+/// what can be done with the chosen one. A provider with one looks as before.
+#[test]
+fn several_accounts_are_listed_in_order_under_their_provider() {
+    use teumi_protocol::{AccountKind, AccountWire};
+    let mut snapshot = no_provider_snapshot();
+    snapshot.provider_setup = None;
+    let account = |number: u32, state: &str| AccountWire {
+        kind: AccountKind::SignIn,
+        number,
+        label: format!("ja\u{2026}1{number}@example.com (plus)"),
+        state: state.into(),
+        in_use: state == "in use",
+        expired: false,
+    };
+    let mut openai = snapshot.providers[0].clone();
+    openai.id = "openai-compat".into();
+    openai.status = "subscription (oauth)".into();
+    openai.accounts = vec![account(1, "is used up until 14:05"), account(2, "in use")];
+    snapshot.providers[0] = openai;
+    let mut h = Harness::new();
+    h.push(&snapshot);
+    h.wait_for("the chat", |s| !s.trim().is_empty());
+    h.type_text("/auth");
+    h.settle();
+    h.send(key("Enter"));
+    assert!(h.action().is_some(), "the page asks for its rows");
+    h.wait_for("the page", |s| s.contains("2 sign-ins") && s.contains("b adds a backup"));
+    let screen = h.screen();
+    let line = |needle: &str| {
+        let found = screen.lines().find(|l| l.contains(needle));
+        found.unwrap_or_else(|| panic!("{needle}\n{screen}")).to_string()
+    };
+    assert!(line("1. ja").contains("(plus)") && line("1. ja").contains("used up until 14:05"));
+    assert!(line("2. ja").contains("\u{2713} in use"), "{screen}");
+    h.send(key("ArrowDown"));
+    h.send(key("ArrowDown"));
+    h.wait_for("the second one's keys", |s| s.contains("enter uses it first"));
 }
 
 #[test]
