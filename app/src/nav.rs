@@ -1450,9 +1450,9 @@ impl Nav {
         let Some(account) = row.account.as_ref().filter(|a| a.number > 1) else {
             return Vec::new();
         };
-        let (kind, number) = (account.kind, account.number);
+        let (kind, number, label) = (account.kind, account.number, account.label.clone());
         self.selected = self.selected.saturating_sub(number as usize - 1);
-        vec![UiAction::AuthAccount(row.id.clone(), AccountChange::First { kind, number })]
+        vec![UiAction::AuthAccount(row.id.clone(), AccountChange::First { kind, number, label })]
     }
 
     /// The provider Enter would sign in to: the row of one whose models need
@@ -2808,7 +2808,8 @@ impl Nav {
                     self.pending = Some(match &row.account {
                         Some(account) => {
                             let (kind, number) = (account.kind, account.number);
-                            let change = AccountChange::Remove { kind, number };
+                            let label = account.label.clone();
+                            let change = AccountChange::Remove { kind, number, label };
                             Pending {
                                 text: account_remove_confirm_text(account),
                                 actions: vec![UiAction::AuthAccount(row.id, change)],
@@ -3845,14 +3846,15 @@ mod auth_tests {
         assert_eq!(shown[2..4], ["1. ac...1  in use", "2. ac...2  ready"]);
 
         assert!(nav.apply(NavStep::ActivateRow(2)).is_empty(), "the first is first already");
-        let first = change(AccountChange::First { kind: SignIn, number: 2 });
+        let label = || "ac...2".to_string();
+        let first = change(AccountChange::First { kind: SignIn, number: 2, label: label() });
         assert_eq!(nav.apply(NavStep::ActivateRow(3)), first);
         assert_eq!(nav.selected, 2, "the cursor goes with it to the first place");
         assert_eq!(nav.apply(NavStep::FirstRow(3)), first, "the web's button");
 
         nav.apply(NavStep::AskAuthRemove(3));
         assert_eq!(nav.view().confirm.as_deref(), Some("sign out of ac...2? y / n"));
-        let gone = change(AccountChange::Remove { kind: SignIn, number: 2 });
+        let gone = change(AccountChange::Remove { kind: SignIn, number: 2, label: label() });
         assert_eq!(nav.apply(NavStep::Confirm), gone);
         nav.apply(NavStep::AskAuthRemove(1));
         assert_eq!(nav.view().confirm.as_deref(), Some("remove all 3 OpenAI credentials? y / n"));

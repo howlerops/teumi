@@ -78,6 +78,7 @@ pub fn source_env_file() {
             }
         }
     }
+    teumi_core::accounts::settle_keys();
 }
 
 /// Run the interactive onboarding. Returns the provider id to use.

@@ -2773,12 +2773,25 @@ fn change_account(
     change: AccountChange,
 ) -> std::io::Result<String> {
     use teumi_protocol::AccountKind::{Key, SignIn};
-    let sign_ins = |kind| match kind {
-        SignIn if info.provider_id != CHATGPT_ROW => Err(std::io::Error::other(
-            "its sign-in is the only one it can have",
-        )),
-        SignIn => accounts::Store::open().map(Some),
-        Key => Ok(None),
+    let sign_ins = |kind, number: u32, label: &str| {
+        if kind == SignIn && info.provider_id != CHATGPT_ROW {
+            let why = "its sign-in is the only one it can have";
+            return Err(std::io::Error::other(why));
+        }
+        let rows = accounts::rows(match kind {
+            SignIn => accounts::CHATGPT,
+            Key => info.provider_id,
+        });
+        // Another window can have changed the order since the client's list.
+        let row = rows.iter().find(|row| row.number == number as usize);
+        if row.is_some_and(|row| row.label != label) {
+            let why = "the accounts have changed since; look at the list again";
+            return Err(std::io::Error::other(why));
+        }
+        match kind {
+            SignIn => accounts::Store::open().map(Some),
+            Key => Ok(None),
+        }
     };
     let env = teumi_core::auth::env_file;
     Ok(match change {
@@ -2791,7 +2804,11 @@ fn change_account(
                 false => format!("key {} of {} saved", saved.number, saved.total),
             }
         }
-        AccountChange::First { kind, number } => match sign_ins(kind)? {
+        AccountChange::First {
+            kind,
+            number,
+            label,
+        } => match sign_ins(kind, number, &label)? {
             Some(store) => format!("{} goes first", store.make_first(number as usize)?.label),
             None => {
                 let number = number as usize;
@@ -2799,7 +2816,11 @@ fn change_account(
                 format!("key {number} goes first")
             }
         },
-        AccountChange::Remove { kind, number } => match sign_ins(kind)? {
+        AccountChange::Remove {
+            kind,
+            number,
+            label,
+        } => match sign_ins(kind, number, &label)? {
             Some(store) => format!("signed out of {}", store.remove(number as usize)?.label),
             None => {
                 let number = number as usize;
@@ -2898,6 +2919,7 @@ async fn handle_auth_set_key(
     match teumi_core::auth::set_key_in_env_file(&path, info.env_var, &key) {
         Ok(()) => {
             std::env::set_var(info.env_var, &key);
+            accounts::forget_key(info.env_var, &key);
             let _ = session_id;
             reload_after_credential(&state.hub);
             send(
@@ -5203,11 +5225,15 @@ mod tests {
         let sign_in = |user: &str| teumi_core::auth::oauth::chatgpt::ChatGptAuth {
             access_token: format!("tok_{user}_fixture"),
             refresh_token: Some(format!("r_{user}_fixture")),
-            account_id: format!("acct_{user}_0123456789"),
+            account_id: format!("acct_0123456789_{user}"),
         };
         let store = accounts::Store::open().unwrap();
         store.sign_in(&sign_in("one"), None).unwrap();
         store.add(&sign_in("two"), None).unwrap();
+
+        let sign_ins = store.sign_ins();
+        let (first, second) = (sign_ins[0].label.clone(), sign_ins[1].label.clone());
+        let label = teumi_core::auth::mask_key;
 
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut local = ConnCtx::new(tx);
@@ -5233,6 +5259,7 @@ mod tests {
                 AccountChange::First {
                     kind: AccountKind::Key,
                     number: 2,
+                    label: label("gsk_second_fixture"),
                 },
             ),
             (
@@ -5240,6 +5267,7 @@ mod tests {
                 AccountChange::First {
                     kind: sign_in_kind,
                     number: 2,
+                    label: second.clone(),
                 },
             ),
             (
@@ -5247,6 +5275,7 @@ mod tests {
                 AccountChange::Remove {
                     kind: sign_in_kind,
                     number: 2,
+                    label: first.clone(),
                 },
             ),
             (
@@ -5254,6 +5283,16 @@ mod tests {
                 AccountChange::Remove {
                     kind: sign_in_kind,
                     number: 7,
+                    label: first.clone(),
+                },
+            ),
+            (
+                "openai-compat",
+                // What a window shows that missed the change of order.
+                AccountChange::Remove {
+                    kind: sign_in_kind,
+                    number: 1,
+                    label: first.clone(),
                 },
             ),
             ("groq", AccountChange::AddSignIn),
@@ -5318,8 +5357,9 @@ mod tests {
             said[5].contains("there is no ChatGPT sign-in 7"),
             "{said:?}"
         );
+        assert!(said[6].contains("look at the list again"), "{said:?}");
         assert!(
-            said[6].starts_with("error: ") && said[6].contains("one sign-in only"),
+            said[7].starts_with("error: ") && said[7].contains("one sign-in only"),
             "{said:?}"
         );
     }

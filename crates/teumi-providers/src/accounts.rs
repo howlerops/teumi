@@ -18,6 +18,7 @@
 //! in `teumi_core::accounts`.
 
 use crate::factory::{provider_from_config, provider_from_env_with};
+use crate::openai_responses::NOT_RENEWED;
 use crate::retry::{
     http_status, retry_after, retry_after_tag, retry_reason, tokio_sleep, DelayFn, RetryingProvider,
 };
@@ -166,14 +167,28 @@ fn refusal(err: &Error) -> Option<Refusal> {
         "insufficient_quota",
     ]);
     let used_up = no_money || says(&["usage limit", "usage_limit", "quota"]);
-    let no_model = low.contains("model")
-        && says(&[
-            "not supported",
-            "not exist",
-            "not have access",
-            "not available",
-            "not found",
-        ]);
+    // `The model X is not supported`, and not `X is not supported with this
+    // model`, which is about the request.
+    let no_model = low.contains("model_not_found")
+        || low.match_indices("model").any(|(at, _)| {
+            let after: String = low[at..].chars().take(80).collect();
+            [
+                "is not supported",
+                "is not available",
+                "not exist",
+                "not have access",
+                "not found",
+            ]
+            .iter()
+            .any(|words| after.contains(words))
+        });
+    if message.starts_with(NOT_RENEWED) {
+        return Some(Refusal {
+            why: Why::NotRenewed,
+            secs: None,
+            at_once: true,
+        });
+    }
     let why = match http_status(message) {
         Some(401) => Why::SignIn,
         Some(402 | 429) => Why::UsedUp,
@@ -235,7 +250,9 @@ fn move_on(err: &Error) -> bool {
 /// The same with no other account: a limit that ends soon is still waited for.
 fn give_up(err: &Error) -> bool {
     let long = |secs| secs > LAST_WAITS_SECS;
-    refusal(err).is_some_and(|refused| refused.at_once && refused.secs.is_none_or(long))
+    refusal(err).is_some_and(|refused| {
+        refused.at_once && refused.secs.is_none_or(long) && refused.why != Why::NotRenewed
+    })
 }
 
 /// What tells one conversation from another.
@@ -287,7 +304,8 @@ impl AccountsProvider {
             Source::SignIns(built) => built,
         };
         let there = self.store.sign_ins();
-        if there.len() > 1 {
+        // The one that is left can be another than the one it was built for.
+        if there.len() > 1 || there.first().is_some_and(|s| s.id != self.first.id) {
             self.several.store(true, Ordering::Relaxed);
         } else if !self.several.load(Ordering::Relaxed) {
             return Vec::new();
@@ -442,7 +460,7 @@ impl AccountsProvider {
             Some((err, refused)) if refused.why == Why::UsedUp => {
                 Err(self.with_soonest_end(err, &slots, &req.model))
             }
-            Some((err, _)) => Err(err),
+            Some((err, _)) => Err(self.one_comes_back(&slots, &req.model).unwrap_or(err)),
             // `next` names one as long as none was asked.
             None => Err(Error::Other(anyhow::anyhow!("no account to ask"))),
         }
@@ -465,6 +483,28 @@ impl AccountsProvider {
             }
             (err, _) => err,
         }
+    }
+
+    /// Every account that was asked was refused for good, but one that is used up
+    /// comes back: the error that says so, and when.
+    fn one_comes_back(&self, slots: &[Slot], model: &str) -> Option<Error> {
+        let now = accounts::now_unix();
+        let marks = self.store.marks(now);
+        let out = |slot| self.left_out(&marks, slot, model);
+        let soonest = slots.iter().filter_map(|slot| out(slot)?.until).min()?;
+        let kind = self.kind.word();
+        let each = slots.iter().enumerate();
+        let each =
+            each.filter_map(|(at, s)| Some(format!("{kind} {} {}", at + 1, out(s)?.words_now())));
+        let message = format!(
+            "HTTP 429 Too Many Requests: usage limit: {}{}",
+            each.collect::<Vec<_>>().join(", "),
+            retry_after_tag(soonest.saturating_sub(now))
+        );
+        Some(Error::Provider {
+            provider: self.first.provider.id().to_string(),
+            message,
+        })
     }
 
     fn patient(&self, slot: &Slot, leaves: Option<fn(&Error) -> bool>) -> RetryingProvider {

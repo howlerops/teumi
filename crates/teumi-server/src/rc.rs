@@ -74,6 +74,28 @@ pub fn tunnel_urls(bridge_base: &str, key: &str) -> (String, String) {
     )
 }
 
+/// A frame as the viewers of a tunnel may see it. The bridge passes each one on
+/// to the guests of a share link, whom the names of the owner's accounts do not
+/// concern, and nobody can change accounts from there.
+fn without_accounts(mut frame: teumi_protocol::Frame) -> teumi_protocol::Frame {
+    if let teumi_protocol::Payload::AuthProviders { rows, .. } = &mut frame.payload {
+        rows.iter_mut().for_each(|row| row.accounts.clear());
+    }
+    frame
+}
+
+/// The same for a broadcast, which is JSON already.
+fn live_without_accounts(json: &str) -> String {
+    if json.contains("\"accounts\"") && json.contains("\"auth_providers\"") {
+        if let Ok(frame) = serde_json::from_str(json) {
+            if let Ok(json) = serde_json::to_string(&without_accounts(frame)) {
+                return json;
+            }
+        }
+    }
+    json.to_string()
+}
+
 /// Is `host` (no scheme, port or userinfo; IPv6 without brackets) a loopback
 /// name: `localhost`, `127.0.0.0/8`, or `::1`?
 fn is_loopback_host(host: &str) -> bool {
@@ -1021,10 +1043,10 @@ async fn dial_once(
     let writer = tokio::spawn(async move {
         while let Some(outbound) = out_rx.recv().await {
             let text = match outbound {
-                Outbound::Reply(frame) => serde_json::to_string(&frame),
+                Outbound::Reply(frame) => serde_json::to_string(&without_accounts(*frame)),
                 // Broadcasts arrive pre-serialized (one JSON build shared
                 // by every viewer).
-                Outbound::Live(live) => Ok(live.json.to_string()),
+                Outbound::Live(live) => Ok(live_without_accounts(&live.json)),
             };
             let Ok(text) = text else { break };
             let sent = sink.send(WsMessage::Text(text.into())).await.is_ok();
@@ -1486,6 +1508,46 @@ mod run_tests {
         assert!(check_run_id("Has Upper").is_err());
         assert!(check_run_id("a/b").is_err());
         assert!(check_run_id(&"a".repeat(65)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use teumi_protocol::{AccountKind, AccountWire, AuthProviderWire, Frame, Payload};
+
+    /// What a tunnel sends reaches guests: no name of an account is in it.
+    #[test]
+    fn a_tunnel_gets_no_accounts() {
+        let account = AccountWire {
+            kind: AccountKind::SignIn,
+            number: 1,
+            label: "ja...18@example.com".into(),
+            state: "in use".into(),
+            in_use: true,
+            expired: false,
+        };
+        let row = AuthProviderWire {
+            id: "openai-compat".into(),
+            label: "OpenAI / ChatGPT".into(),
+            status: "subscription (oauth)".into(),
+            oauth_capable: true,
+            accounts: vec![account],
+        };
+        let rows = Payload::AuthProviders {
+            rows: vec![row],
+            setup: None,
+        };
+        let frame = Frame::request(1, rows);
+        let live = serde_json::to_string(&frame).unwrap();
+        assert!(live.contains("example.com"));
+        let reply = serde_json::to_string(&without_accounts(frame)).unwrap();
+        for sent in [live_without_accounts(&live), reply] {
+            assert!(sent.contains("OpenAI / ChatGPT"), "{sent}");
+            assert!(!sent.contains("example.com"), "{sent}");
+        }
+        let other = r#"{"type":"note","text":"accounts"}"#;
+        assert_eq!(live_without_accounts(other), other);
     }
 }
 

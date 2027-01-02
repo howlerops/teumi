@@ -204,6 +204,7 @@ fn set_key(provider: &str, key: &str) -> anyhow::Result<()> {
     teumi_core::auth::set_key_in_env_file(&path, opt.env_var, key)?;
     // The current process picks it up too (matches onboarding behavior).
     std::env::set_var(opt.env_var, key);
+    accounts::forget_key(opt.env_var, key);
     println!(
         "✓ saved {} - {} key stored in {} (0600) — provider `{}` is ready",
         crate::secret::mask(key),

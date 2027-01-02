@@ -277,7 +277,29 @@ impl OpenAiResponsesProvider {
     /// refresh-and-retry via the shared [`with_401_retry`] (anthropic
     /// shipped the same twin; 2026-11-12 audit DRY fix).
     async fn post(&self, url: &str, body: &Value) -> Result<reqwest::Response> {
-        with_401_retry(|| self.send(url, body), || self.refresh_if_possible()).await
+        let response = with_401_retry(|| self.send(url, body), || self.refresh_if_possible());
+        if self.token_file.is_none() {
+            return response.await;
+        }
+        // One of several: whether the account is to blame decides what happens
+        // to it.
+        let failed = std::sync::Mutex::new(None);
+        let refresh = || async {
+            let done = self.refresh_if_possible().await;
+            if let Err(err) = &done {
+                *failed.lock().unwrap_or_else(|broken| broken.into_inner()) = not_renewed(err);
+            }
+            done
+        };
+        let response = with_401_retry(|| self.send(url, body), refresh).await?;
+        let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+        match failed {
+            Some(message) if response.status().as_u16() == 401 => Err(Error::Provider {
+                provider: self.provider_id.into(),
+                message,
+            }),
+            _ => Ok(response),
+        }
     }
 
     async fn send(&self, url: &str, body: &Value) -> Result<reqwest::Response> {
@@ -370,6 +392,21 @@ impl OpenAiResponsesProvider {
     }
 }
 
+const SIGNED_OUT: &str = "not signed in";
+
+/// What starts the error of a sign-in that may be fine, but ran out and could not
+/// be renewed: no answer, a fault of the server, a file that cannot be written.
+pub(crate) const NOT_RENEWED: &str = "the sign-in could not be renewed just now";
+
+/// That error for a failed refresh; `None` when the refresh token was refused or
+/// the user signed out.
+fn not_renewed(err: &Error) -> Option<String> {
+    let text = err.to_string();
+    let refused = text.contains("token refresh failed: HTTP 4")
+        && !["HTTP 408", "HTTP 429"].iter().any(|s| text.contains(s));
+    (!refused && !text.contains(SIGNED_OUT)).then(|| format!("{NOT_RENEWED}: {text}"))
+}
+
 /// What the token file says before this process spends its refresh token:
 /// `Some` holds the tokens another Teumi already rotated, `None` means they
 /// are still the ones in use. No file means the user signed out: a refresh
@@ -382,7 +419,7 @@ fn adopt_from_disk(
     let Some(disk) = disk else {
         return Err(Error::Provider {
             provider: PROVIDER_ID.into(),
-            message: "not signed in: the stored ChatGPT sign-in was removed".into(),
+            message: format!("{SIGNED_OUT}: the stored ChatGPT sign-in was removed"),
         });
     };
     let rotated = disk.access_token != stale_access

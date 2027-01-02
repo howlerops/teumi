@@ -2081,7 +2081,7 @@ async function testSeveralAccounts(browser, base) {
     const change = (what) => waitFrame(ws, 'auth_account', (f) => f.change.do === what);
     await tapLabel(page, 'use first');
     const first = await change('first');
-    if (first.provider !== 'openai-compat' || first.change.kind !== 'sign_in' || first.change.number !== 2) throw new Error('use first sent ' + JSON.stringify(first));
+    if (first.provider !== 'openai-compat' || first.change.kind !== 'sign_in' || first.change.number !== 2 || first.change.label !== 'bo@example.com') throw new Error('use first sent ' + JSON.stringify(first));
     // The remove controls: the provider's, then one for each account.
     await page.getByText('remove', { exact: true }).nth(2).click();
     await page.waitForFunction((s) => document.body.innerText.includes(s), 'sign out of bo@example.com?', { timeout: TIMEOUT });

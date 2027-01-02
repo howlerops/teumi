@@ -26,6 +26,8 @@ struct OpenAi {
     /// The account header and the body of each request for an answer.
     asked: Vec<(String, Value)>,
     refreshed: Vec<String>,
+    /// No token is renewed: a fault of the server.
+    down: bool,
 }
 
 type Shared = Arc<Mutex<OpenAi>>;
@@ -67,6 +69,7 @@ fn answer(mut socket: std::net::TcpStream, shared: &Shared) {
         let grant = openai.grants.remove(&spent);
         openai.refreshed.push(spent.clone());
         match grant {
+            _ if openai.down => (503, "text/plain", "try later".into()),
             Some(access) => {
                 openai.tokens.insert(access.clone(), State::Good);
                 let body = json!({"access_token": access, "refresh_token": format!("{spent}x")});
@@ -288,4 +291,24 @@ async fn sign_ins_take_turns_in_their_order() {
     accounts_asked();
     assert_eq!(chat.says("eight").await.unwrap(), "from acc-ann");
     assert_eq!(accounts_asked(), ["acc-ann"]);
+
+    // A window that knew one sign-in alone, which was replaced elsewhere.
+    let mut idle = Chat {
+        provider: build().unwrap().unwrap(),
+        messages: Vec::new(),
+    };
+    store.add(&sign_in("cat"), None).unwrap();
+    set("cat", 1, State::Good);
+    store.remove(1).unwrap();
+    assert_eq!(idle.says("hello").await.unwrap(), "from acc-cat");
+
+    // OpenAI cannot renew a token just now: the other one goes on, and the
+    // sign-in counts as good.
+    store.add(&sign_in("dan"), None).unwrap();
+    set("dan", 1, State::Good);
+    set("cat", 1, State::Expired);
+    shared.lock().unwrap().down = true;
+    assert_eq!(idle.says("again").await.unwrap(), "from acc-dan");
+    let row = accounts::rows(CHATGPT).remove(0);
+    assert_eq!(row.out, Some(Why::NotRenewed), "{row:?}");
 }

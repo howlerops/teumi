@@ -1665,10 +1665,19 @@ pub enum AccountChange {
     AddSignIn,
     /// Save one more API key, used after those that are there.
     AddKey { key: String },
-    /// Use this one before all others of its kind.
-    First { kind: AccountKind, number: u32 },
+    /// Use this one before all others of its kind. `label` is the one of its
+    /// row: when the list has changed since, nothing is done.
+    First {
+        kind: AccountKind,
+        number: u32,
+        label: String,
+    },
     /// Sign out of this one alone.
-    Remove { kind: AccountKind, number: u32 },
+    Remove {
+        kind: AccountKind,
+        number: u32,
+        label: String,
+    },
 }
 
 impl std::fmt::Debug for AccountChange {
@@ -1679,8 +1688,8 @@ impl std::fmt::Debug for AccountChange {
         match self {
             Self::AddSignIn => f.write_str("AddSignIn"),
             Self::AddKey { .. } => f.write_str("AddKey(<redacted>)"),
-            Self::First { kind, number } => one(f, "First", kind, number),
-            Self::Remove { kind, number } => one(f, "Remove", kind, number),
+            Self::First { kind, number, .. } => one(f, "First", kind, number),
+            Self::Remove { kind, number, .. } => one(f, "Remove", kind, number),
         }
     }
 }

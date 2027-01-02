@@ -1378,8 +1378,9 @@ in order. With one account nothing below applies.
   used up (a limit that lasts over a minute, no quota or balance left), its
   sign-in or key is refused (401, 403) after a refresh was tried, or it does not
   have the model. A shorter limit is waited out first, as with one account. A
-  server error or a lost connection never changes the account: it is not the
-  account's fault.
+  server error or a lost connection does not change the account: it is not the
+  account's fault. Only a sign-in that ran out and cannot be renewed just then is
+  passed over, for two minutes.
 - **When the first one comes back.** With your next message once its limit is
   over, or after a compaction, and never in the middle of a run: the prompt
   cache belongs to one account, and a change reads the whole chat again at full
@@ -1407,8 +1408,9 @@ The first sign-in is where it always was, and the others are beside it, in
 `~/.teumi/auth/chatgpt/`; `accounts.json` has the order and the masked names,
 `limits.json` who is used up. Further keys are `OPENAI_2_API_KEY`,
 `OPENAI_3_API_KEY` and so on (`GROQ_2_API_KEY`, ...), in the env file or exported.
-A Teumi that is too old for this uses the first sign-in it finds and the first
-key. `teumi handoff` takes no sign-ins along: the other machine uses its own.
+A key that your shell exports under the first name goes first. A Teumi that is too
+old for this uses `openai.json` and the first key; if you signed out of the
+sign-in in that file, it finds none until you sign in again. `teumi handoff` takes no sign-ins along: the other machine uses its own.
 
 #### The ChatGPT sign-in
 

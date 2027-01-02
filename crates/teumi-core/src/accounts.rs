@@ -37,6 +37,8 @@ const MAIN: &str = "main";
 
 /// The most sign-ins, or keys, one provider may have.
 pub const MOST: usize = 9;
+/// A sign-in that could not be renewed is tried again after this long.
+const NOT_RENEWED_SECS: u64 = 120;
 
 /// How long an account that was refused stays out at the most before it is
 /// asked again. Its limit may end early (credits bought, a limit reset), and a
@@ -140,6 +142,8 @@ pub enum Why {
     UsedUp,
     /// Its sign-in or key is not accepted any more.
     SignIn,
+    /// Its sign-in ran out, and could not be renewed just now.
+    NotRenewed,
     /// It may not use this model.
     NotAllowed,
 }
@@ -172,12 +176,13 @@ impl Mark {
     ) -> Self {
         let out = match why {
             Why::UsedUp => secs.unwrap_or(NO_END_SECS).clamp(1, ASK_AGAIN_SECS),
+            Why::NotRenewed => NOT_RENEWED_SECS,
             Why::SignIn | Why::NotAllowed => ASK_AGAIN_SECS,
         };
         Self {
             provider: provider.into(),
             account: account.into(),
-            model: (why != Why::SignIn).then(|| model.to_string()),
+            model: (!matches!(why, Why::SignIn | Why::NotRenewed)).then(|| model.to_string()),
             why,
             until: secs.filter(|_| why == Why::UsedUp).map(|s| now + s),
             ask_again: now + out,
@@ -199,13 +204,18 @@ impl Mark {
 
     /// Why it is left out, in words that follow its name: `is used up until
     /// 14:05`.
-    pub fn words(&self, now: &jiff::Zoned) -> String {
+    pub fn words_now(&self) -> String {
+        self.words(&jiff::Zoned::now())
+    }
+
+    fn words(&self, now: &jiff::Zoned) -> String {
         match (self.why, self.until) {
             (Why::UsedUp, Some(until)) => {
                 format!("is used up until {}", teumi_types::shown_time(until, now))
             }
             (Why::UsedUp, None) => "is used up".into(),
             (Why::SignIn, _) => "was not accepted (/auth to renew it)".into(),
+            (Why::NotRenewed, _) => "could not be renewed just now".into(),
             (Why::NotAllowed, _) => match &self.model {
                 Some(model) => format!("cannot use {model}"),
                 None => "cannot be used".into(),
@@ -332,6 +342,14 @@ impl Store {
                 slot,
             });
         }
+        // One person in two workspaces: the workspace tells them apart.
+        let labels: Vec<String> = found.iter().map(|s| s.label.clone()).collect();
+        for sign_in in &mut found {
+            if labels.iter().filter(|l| **l == sign_in.label).count() > 1 {
+                let workspace = auth::mask_key(&sign_in.auth.account_id);
+                sign_in.label = format!("{}, {workspace}", sign_in.label);
+            }
+        }
         found
     }
 
@@ -352,9 +370,13 @@ impl Store {
     pub fn sign_in(&self, auth: &ChatGptAuth, id_token: Option<&str>) -> Result<Saved> {
         let one = self.sign_ins();
         let slots = self.slots(&self.lists());
-        // Nothing is written but the one file that older versions write too.
-        if slots.is_empty() || slots == [MAIN] {
+        // It goes where older versions look, and nothing else is written, but
+        // what signing out of one of several has left.
+        if slots.len() < 2 {
             save(&self.slot_file(MAIN), auth)?;
+            if let Some(other) = slots.first().filter(|slot| *slot != MAIN) {
+                std::fs::remove_file(self.slot_file(other))?;
+            }
             let renewed = one.iter().any(|s| s.id == chatgpt_id(auth));
             self.forget_marks(CHATGPT, &chatgpt_id(auth));
             return Ok(Saved {
@@ -573,16 +595,58 @@ pub fn keys(env_var: &str, env: impl Fn(&str) -> Option<String>) -> Vec<String> 
 }
 
 /// The keys of a provider as this process would use them: what the shell set
-/// wins over the saved file.
+/// wins over the saved file. A saved key that it hides comes after the others.
 pub fn keys_now(env_var: &str) -> Vec<String> {
-    let saved = auth::env_file().map_or_else(|_| Vec::new(), |path| saved_keys(&path, env_var));
-    keys(env_var, |name| {
+    keys_with(&auth::env_file().unwrap_or_default(), env_var)
+}
+
+/// The same with the env file at `path`.
+fn keys_with(path: &Path, env_var: &str) -> Vec<String> {
+    let saved = saved_keys(path, env_var);
+    let mut now = keys(env_var, |name| {
         let set = std::env::var(name).ok().filter(|v| !v.is_empty());
-        set.or_else(|| {
-            let of_file = |(var, _): &&(String, String)| var == name;
-            saved.iter().find(of_file).map(|(_, key)| key.clone())
-        })
-    })
+        set.or_else(|| of_var(&saved, name))
+    });
+    for key in keys(env_var, |name| of_var(&saved, name)) {
+        if !now.contains(&key) {
+            now.push(key);
+        }
+    }
+    now
+}
+
+/// Gives this process all the keys there are, each in a variable of its own,
+/// once the env file was read.
+pub fn settle_keys() {
+    for info in auth::provider_registry() {
+        let keys = keys_now(info.env_var);
+        if keys.len() > 1 {
+            for (at, key) in keys.iter().take(MOST).enumerate() {
+                std::env::set_var(key_var(info.env_var, at + 1), key);
+            }
+        }
+    }
+}
+
+fn of_var(saved: &[(String, String)], name: &str) -> Option<String> {
+    let found = saved.iter().find(|(var, _)| var == name);
+    found.map(|(_, key)| key.clone())
+}
+
+/// Keeps other windows from changing the env file at the same time.
+pub(crate) fn hold_env_file(path: &Path) -> Option<lockfile::LockFile> {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    hold(Path::new(&lock))
+}
+
+/// The user has seen to `key`: nothing that was wrong with it counts any more.
+pub fn forget_key(env_var: &str, key: &str) {
+    let mut registry = auth::provider_registry().into_iter();
+    let info = registry.find(|info| info.env_var == env_var);
+    if let (Some(info), Ok(store)) = (info, Store::open()) {
+        store.forget_marks(info.provider_id, &key_id(key));
+    }
 }
 
 /// The lines of the env file that hold a key of this provider.
@@ -613,40 +677,62 @@ fn write_keys(path: &Path, env_var: &str, keys: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The keys in use, if all of them are saved ones that Teumi may change.
-fn own_keys(path: &Path, env_var: &str, what: &str) -> Result<Vec<String>> {
-    let now = keys_now(env_var);
-    let saved = saved_keys(path, env_var);
-    if now.iter().all(|key| saved.iter().any(|(_, s)| s == key)) {
-        return Ok(now);
+/// Takes key `number` of the list out of the saved ones, for `change` to put it
+/// where it belongs, and saves them. Every saved key is kept, also one that this
+/// process does not know of yet.
+fn change_keys(
+    path: &Path,
+    env_var: &str,
+    number: usize,
+    what: &str,
+    change: impl FnOnce(&mut Vec<String>, &str),
+) -> Result<()> {
+    let _held = hold_env_file(path);
+    let now = keys_with(path, env_var);
+    let chosen = &now[at(number, now.len(), &format!("{what} key"))?];
+    let lines = saved_keys(path, env_var);
+    let mut saved = keys(env_var, |name| of_var(&lines, name));
+    if now.iter().any(|key| !saved.contains(key)) {
+        return Err(Error::other(format!(
+            "a {what} key ({env_var}) is not a saved one: it is set in your shell, or was removed \
+             in another window. Change it in the shell, or start Teumi again"
+        )));
     }
-    Err(Error::other(format!(
-        "a {what} key is set in your shell ({env_var}), which Teumi does not change: change it there"
-    )))
+    saved.retain(|key| key != chosen);
+    change(&mut saved, chosen);
+    write_keys(path, env_var, &saved)?;
+    forget_key(env_var, chosen);
+    Ok(())
 }
 
 /// Saves `key` after the provider's other keys.
 pub fn add_key(path: &Path, env_var: &str, key: &str) -> Result<Saved> {
-    let there = keys_now(env_var);
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "the key is empty"));
+    }
+    let _held = hold_env_file(path);
+    let there = keys_with(path, env_var);
     if let Some(known) = there.iter().position(|k| k == key) {
+        forget_key(env_var, key);
         return Ok(Saved {
             number: known + 1,
             total: there.len(),
             renewed: true,
         });
     }
+    let saved = saved_keys(path, env_var);
     let free = (1..=MOST)
         .map(|number| key_var(env_var, number))
         .find(|var| {
             let set = std::env::var(var).is_ok_and(|v| !v.is_empty());
-            !set && !saved_keys(path, env_var)
-                .iter()
-                .any(|(name, _)| name == var)
+            !set && of_var(&saved, var).is_none()
         })
+        .filter(|_| there.len() < MOST)
         .ok_or_else(|| Error::other(format!("there are {MOST} keys already; remove one first")))?;
-    auth::set_key_in_env_file(path, &free, key)?;
+    auth::replace_keys_in_env_file(path, std::slice::from_ref(&free), &[(&free, key)])?;
     std::env::set_var(&free, key);
-    let now = keys_now(env_var);
+    let now = keys_with(path, env_var);
     Ok(Saved {
         number: now.iter().position(|k| k == key).unwrap_or(0) + 1,
         total: now.len(),
@@ -656,21 +742,19 @@ pub fn add_key(path: &Path, env_var: &str, key: &str) -> Result<Saved> {
 
 /// Uses key `number` before all others.
 pub fn make_key_first(path: &Path, env_var: &str, number: usize, what: &str) -> Result<()> {
-    let mut keys = own_keys(path, env_var, what)?;
-    let chosen = keys.remove(at(number, keys.len(), &format!("{what} key"))?);
-    keys.insert(0, chosen);
-    write_keys(path, env_var, &keys)
+    change_keys(path, env_var, number, what, |keys, chosen| {
+        keys.insert(0, chosen.to_string())
+    })
 }
 
 /// Removes key `number` alone; the ones after it move up.
 pub fn remove_key(path: &Path, env_var: &str, number: usize, what: &str) -> Result<()> {
-    let mut keys = own_keys(path, env_var, what)?;
-    keys.remove(at(number, keys.len(), &format!("{what} key"))?);
-    write_keys(path, env_var, &keys)
+    change_keys(path, env_var, number, what, |_, _| {})
 }
 
 /// Removes all saved keys but the first, whose line the caller sees to.
 pub fn remove_further_keys(path: &Path, env_var: &str) -> Result<bool> {
+    let _held = hold_env_file(path);
     let more: Vec<String> = (2..=MOST).map(|n| key_var(env_var, n)).collect();
     if !saved_keys(path, env_var)
         .iter()
@@ -815,7 +899,7 @@ pub fn moved_line(
     match before {
         Some((first, mark)) => format!(
             "{name}: {kind} {first} {}, going on with {kind} {number}",
-            mark.words(&jiff::Zoned::now())
+            mark.words_now()
         ),
         None => format!("{name}: going on with {kind} {number}"),
     }

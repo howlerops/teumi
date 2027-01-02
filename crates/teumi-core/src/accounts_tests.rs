@@ -80,6 +80,22 @@ fn signing_in_to_a_known_account_renews_it_in_its_place() {
 }
 
 #[test]
+fn one_person_in_two_workspaces_can_tell_them_apart() {
+    let (_dir, store) = store();
+    store
+        .sign_in(&sign_in("ws-0123456789-aaaa", "ann", 1), None)
+        .unwrap();
+    store
+        .add(&sign_in("ws-0123456789-bbbb", "ann", 1), None)
+        .unwrap();
+    let labels = labels(&store);
+    assert!(
+        labels[0].ends_with("aaaa") && labels[1].ends_with("bbbb"),
+        "{labels:?}"
+    );
+}
+
+#[test]
 fn two_members_of_one_workspace_are_two_accounts() {
     let (_dir, store) = store();
     store.sign_in(&sign_in("team", "ann", 1), None).unwrap();
@@ -265,8 +281,10 @@ fn keys_are_added_put_in_order_and_removed() {
     assert_eq!((add("k-two").number, add("k-three").total), (2, 3));
     let again = add("k-two");
     assert_eq!((again.number, again.total, again.renewed), (2, 3, true));
-    // `own_keys` reads the env file of the process, so it is looked at by hand.
-    write_keys(&path, var, &["k-three".into(), "k-one".into()]).unwrap();
+    assert!(add_key(&path, var, "  ").is_err(), "an empty key");
+    make_key_first(&path, var, 3, "Test").unwrap();
+    assert_eq!(now(), ["k-three", "k-one", "k-two"]);
+    remove_key(&path, var, 3, "Test").unwrap();
     assert_eq!(now(), ["k-three", "k-one"]);
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.starts_with("# mine\nexport OTHER=\"x\"\n"), "{text}");
@@ -276,6 +294,39 @@ fn keys_are_added_put_in_order_and_removed() {
     assert!(!remove_further_keys(&path, var).unwrap());
     assert_eq!(now(), ["k-three"]);
     std::env::remove_var(var);
+}
+
+/// Another window added a key and put it first, which this one has not read.
+#[test]
+fn a_window_that_missed_a_change_loses_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("env");
+    let var = "STALETEST_API_KEY";
+    let file = "export STALETEST_API_KEY=\"k-two\"\nexport STALETEST_2_API_KEY=\"k-one\"\n";
+    std::fs::write(&path, file).unwrap();
+    std::env::set_var(var, "k-one");
+    assert_eq!(keys_with(&path, var), ["k-one", "k-two"]);
+    let added = add_key(&path, var, "k-three").unwrap();
+    assert_eq!(added.total, 3);
+    make_key_first(&path, var, added.number, "Test").unwrap();
+    let saved = saved_keys(&path, var).into_iter().map(|(_, key)| key);
+    assert_eq!(saved.collect::<Vec<_>>().len(), 3);
+    assert_eq!(keys_with(&path, var)[0], "k-three");
+    (1..=3).for_each(|n| std::env::remove_var(key_var(var, n)));
+    assert!(!dir.path().join("env.lock").exists());
+}
+
+#[test]
+fn with_one_left_a_plain_sign_in_takes_its_place() {
+    let (_dir, store) = store();
+    store.sign_in(&sign_in("a", "first", 1), None).unwrap();
+    store.add(&sign_in("b", "second", 1), None).unwrap();
+    store.remove(1).unwrap();
+    assert!(!store.dir.join("openai.json").exists());
+    let saved = store.sign_in(&sign_in("c", "third", 1), None).unwrap();
+    assert_eq!((saved.number, saved.total), (1, 1));
+    assert!(store.dir.join("openai.json").exists());
+    assert_eq!(labels(&store), ["th\u{2026}d@example.com (plus)"]);
 }
 
 #[test]

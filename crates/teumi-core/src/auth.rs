@@ -260,6 +260,7 @@ pub fn set_key_in_env_file(
     env_var: &str,
     key: &str,
 ) -> std::io::Result<()> {
+    let _held = crate::accounts::hold_env_file(path);
     replace_keys_in_env_file(path, &[env_var.to_string()], &[(env_var, key)])
 }
 
@@ -297,6 +298,7 @@ pub(crate) fn replace_keys_in_env_file(
 
 /// Remove one provider's key line. Ok(false) = nothing was stored.
 pub fn remove_key_from_env_file(path: &std::path::Path, env_var: &str) -> std::io::Result<bool> {
+    let _held = crate::accounts::hold_env_file(path);
     let existing = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(_) => return Ok(false),

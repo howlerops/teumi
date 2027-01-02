@@ -271,10 +271,8 @@ fn accounts_in_use() -> String {
         out.push_str(&format!("\n# {}\n", provider_name(provider)));
         for row in rows {
             let (kind, number) = (row.kind.word(), row.number);
-            out.push_str(&format!(
-                "- {kind} {number}, {}: {}\n",
-                row.label, row.state
-            ));
+            // By number only: guests of a share link can read the page too.
+            out.push_str(&format!("- {kind} {number}: {}\n", row.state));
         }
     }
     out

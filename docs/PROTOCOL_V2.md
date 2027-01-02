@@ -437,8 +437,8 @@ client -> server  { "type": "auth_account", "session_id": <uuid>,
                     "provider": "<id>", "change": <change> }
   change: { "do": "add_sign_in" }
         | { "do": "add_key", "key": "..." }
-        | { "do": "first",  "kind": "sign_in" | "key", "number": 2 }
-        | { "do": "remove", "kind": "sign_in" | "key", "number": 2 }
+        | { "do": "first",  "kind": "sign_in" | "key", "number": 2, "label": "..." }
+        | { "do": "remove", "kind": "sign_in" | "key", "number": 2, "label": "..." }
 server -> client  note, or error (correlated to the request)
 server -> client  auth_providers { rows }  (uncorrelated, to the same connection)
 ```
@@ -452,13 +452,16 @@ server -> client  auth_providers { rows }  (uncorrelated, to the same connection
   but the way to add one.
 - A client sends `auth_account` only for a row that came with `accounts`. An
   older server does not list them and does not know the message.
+- `first` and `remove` carry the `label` of the row. When another window has
+  changed the order since, it does not fit any more, and nothing is done.
 - `add_sign_in` streams `oauth_progress` like `auth_start`. Only `openai-compat`
   (ChatGPT) can have several sign-ins; any other provider gets an `error`.
 - While a run goes on, a change of account is a `note` event of the session
   (`ChatGPT: sign-in 1 is used up until 14:05, going on with sign-in 2`). It names
   accounts by number only, since guests of a share link read it too.
 - Local connections only, like `auth_set_key`: a relayed tunnel refuses it for
-  every role. No answer holds a key, a token or a whole address.
+  every role. No answer holds a key, a token or a whole address, and a tunnel
+  gets its `auth_providers` without `accounts`, because guests see what it sends.
 
 ## 7d. First-run setup (no usable provider)
 

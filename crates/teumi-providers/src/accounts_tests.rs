@@ -189,6 +189,17 @@ fn what_is_about_the_account_is_told_from_the_rest() {
     ] {
         assert_eq!(of(message), expected, "{message}");
     }
+    // About the request, and not about what the account may use.
+    for request in [
+        "HTTP 400 Bad Request: 'temperature' is not supported with this model.",
+        "HTTP 400 Bad Request: Unsupported value: 'xhigh' is not supported with the 'm' model",
+    ] {
+        assert!(of(request).is_none(), "{request}");
+    }
+    let plan = "HTTP 400 Bad Request: The 'm' model is not supported when using Codex";
+    assert_eq!(of(plan), Some((Why::NotAllowed, None, true)));
+    let renewal = format!("{NOT_RENEWED}: HTTP 503");
+    assert_eq!(of(&renewal), Some((Why::NotRenewed, None, true)));
     assert!(refusal(&Error::Config("a".into(), "b".into())).is_none());
 }
 
@@ -247,7 +258,10 @@ async fn a_refused_key_goes_to_the_next_and_all_refused_say_why() {
     lab.accounts[2].fails("HTTP 401 Unauthorized: bad key too");
     let (answer, asked) = lab.ask(request("t", 1)).await;
     assert_eq!(asked, [0, 0, 1]);
-    assert!(answer.unwrap_err().to_string().contains("HTTP 401"));
+    let text = answer.unwrap_err().to_string();
+    assert!(text.contains("key 2 is used up until"), "{text}");
+    assert!(text.contains("key 3 was not accepted"), "{text}");
+    assert!(teumi_core::retry_after_seconds(&text).is_some(), "{text}");
     lab.accounts[1].fails(USED_UP);
     let (answer, asked) = lab.ask(request("t", 1)).await;
     assert_eq!(asked, [0, 1, 0], "the one that ends first");
