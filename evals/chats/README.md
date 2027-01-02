@@ -34,6 +34,7 @@ chat with the conversation as text (`chat.md`), the full exchange (`acp.jsonl`),
 | `--rounds 3` | every chat three times |
 | `--teumi-bin target/release/teumi` | a build of your own |
 | `--sealed FILE` | adds chats that nobody tunes on (see below) |
+| `--pick picker` | Teumi chooses between `--cheap-model` and `--model` by itself; `one` is `--model` alone. Without it `--model` has a cheaper partner, as installed. See [the model picker](../router/README.md) |
 | `--jobs 4` | four at a time, to be done sooner; the minutes then mean less |
 
 ## Charts, tables and forms
