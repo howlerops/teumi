@@ -9,7 +9,10 @@
 //! The owner portal's calls are same-origin `fetch`es, answered on the page's
 //! timer through a channel; the token is sent once and never stored.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use teumi_mobile_core::view::{
     invite_row, token_refused_line, CLOUD_FAILED_LABEL, CLOUD_NOT_CONFIGURED_LABEL, COPIED_LABEL,
@@ -101,6 +104,11 @@ struct Web {
     cloud: CloudState,
 }
 
+thread_local! {
+    /// Something was typed in a masked field ([`forget_measured`]).
+    static SECRET: Cell<bool> = const { Cell::new(false) };
+}
+
 fn now() -> f64 {
     js_sys::Date::now()
 }
@@ -108,6 +116,10 @@ fn now() -> f64 {
 impl Web {
     fn tick(&mut self) {
         self.host.tick_now();
+        if SECRET.get() && !holds_secret() {
+            SECRET.set(false);
+            forget_measured();
+        }
         if let Some(h) =
             web_sys::window().and_then(|w| w.inner_height().ok()).and_then(|v| v.as_f64())
         {
@@ -986,6 +998,7 @@ pub fn start() -> Client {
     }));
     listen_keys(web.clone());
     listen_scroll(web.clone());
+    listen_secrets();
     if let Some(window) = web_sys::window() {
         let web = web.clone();
         let tick = Closure::<dyn FnMut()>::new(move || web.borrow_mut().tick());
@@ -1060,6 +1073,50 @@ fn listen_scroll(web: Rc<RefCell<Web>>) {
     on_touch_start.forget();
     on_touch_move.forget();
     on_touch_end.forget();
+}
+
+fn masked(field: &web_sys::HtmlInputElement) -> bool {
+    field.type_() == "password"
+}
+
+/// Whether a masked field has the focus, with something in it.
+fn holds_secret() -> bool {
+    let field = web_sys::window().and_then(|w| w.document()).and_then(|d| d.active_element());
+    field
+        .and_then(|f| f.dyn_into::<web_sys::HtmlInputElement>().ok())
+        .is_some_and(|f| masked(&f) && !f.value().is_empty())
+}
+
+/// Notes that a masked field was typed in, however soon it is sent.
+fn listen_secrets() {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let typed = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
+        let field = event.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok());
+        if field.is_some_and(|f| masked(&f)) {
+            SECRET.set(true);
+        }
+    });
+    let _ = document.add_event_listener_with_callback_and_bool(
+        "input",
+        typed.as_ref().unchecked_ref(),
+        true,
+    );
+    typed.forget();
+}
+
+/// NSH 0.12 measures text in a hidden element of the page, a masked field's
+/// too, and leaves the last one there. Once a secret is sent or its field is
+/// left, that text goes from the page with it.
+fn forget_measured() {
+    let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
+    let Ok(spans) = document.query_selector_all("body > div[aria-hidden=true] > span") else {
+        return;
+    };
+    for at in 0..spans.length() {
+        if let Some(text) = spans.get(at).and_then(|span| span.first_child()) {
+            text.set_node_value(Some(""));
+        }
+    }
 }
 
 /// The first touch point's vertical position, if any.

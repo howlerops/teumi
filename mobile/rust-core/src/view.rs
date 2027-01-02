@@ -443,6 +443,9 @@ pub fn context_label(gauge: Option<ContextGaugeWire>) -> String {
 /// The status line's word while autocompaction is off.
 pub const AUTO_COMPACT_OFF_LABEL: &str = "auto-compact off";
 
+/// The status-line part while the agent has the user's screen.
+pub const SCREEN_LABEL: &str = "using your screen";
+
 /// The status-line part while `bash` output trimming is off (`/trim off`).
 pub const TRIM_OFF_LABEL: &str = "output trim off";
 
@@ -2179,6 +2182,18 @@ fn change_rows(
             rows
         }
         "write" => mark("+ ", field("content")),
+        teumi_view::USE_SCREEN => {
+            let first = format!("{} {}", field("first"), args["arguments"]);
+            vec![
+                "It sees what is on the screen, and can click and type there as you.".into(),
+                "Rewind does not take that back.".into(),
+                format!(
+                    "Through {}, until this run ends. Esc stops it.",
+                    field("with")
+                ),
+                format!("First: {}", teumi_view::sanitize_display(&first)),
+            ]
+        }
         // The whole command, when the summary would cut it.
         "bash" => {
             let command = field("command");
@@ -2576,12 +2591,19 @@ impl PendingApprovalView {
             arguments_text: teumi_view::sanitize_display(&full),
             options: DECISION_LABELS
                 .iter()
+                // A yes to the screen is for the run, and for nothing else.
+                .filter(|(d, _)| {
+                    call.name != teumi_view::USE_SCREEN
+                        || matches!(d, Decision::AllowOnce | Decision::Deny)
+                })
                 .map(|(d, label)| DecisionOption {
                     decision: *d,
-                    label: if *d == Decision::AllowTool {
-                        allow_tool_label(&call.name)
-                    } else {
-                        (*label).to_string()
+                    label: match d {
+                        Decision::AllowTool => allow_tool_label(&call.name),
+                        Decision::AllowOnce if call.name == teumi_view::USE_SCREEN => {
+                            "allow for this run".into()
+                        }
+                        _ => (*label).to_string(),
                     },
                 })
                 .collect(),
@@ -3048,6 +3070,15 @@ pub struct SessionViewModel {
     /// local notice (see `teumi_protocol::Payload::Welcome`).
     #[serde(default)]
     pub project_commands: Vec<teumi_protocol::CommandWire>,
+    /// Those of the server's folder. A session that was moved to another one
+    /// has its own in `project_commands` (`LiveState.commands`).
+    #[serde(default)]
+    pub server_commands: Vec<teumi_protocol::CommandWire>,
+    #[serde(default)]
+    pub own_commands: bool,
+    /// Where the session works (`LiveState.folder`).
+    #[serde(default)]
+    pub folder: Option<String>,
     /// The output styles (they arrive with the personas), in server order.
     #[serde(default)]
     pub styles: Vec<teumi_protocol::StyleWire>,
@@ -3082,6 +3113,9 @@ pub struct SessionViewModel {
     /// The sub-agents of turns that ended, oldest first.
     #[serde(default)]
     pub past_agents: Vec<SwarmRow>,
+    /// The MCP server that the run uses the user's screen through.
+    #[serde(default)]
+    pub screen: Option<String>,
     /// See [`ViewModelSnapshot::diff`].
     #[serde(skip)]
     pub diff: Option<std::sync::Arc<teumi_view::diff::DiffView>>,
@@ -3311,6 +3345,9 @@ pub struct ViewModelSnapshot {
     pub connection: ConnectionState,
     pub connection_label: String,
     pub session_id: Option<Uuid>,
+    /// The folder the session works in, on the server's machine.
+    #[serde(default)]
+    pub folder: Option<String>,
     pub server_version: String,
     /// The project command names the server listed in its welcome. The
     /// slash popup lists them after the built-ins, and a `/name` line is
@@ -3618,6 +3655,10 @@ impl ViewModelSnapshot {
                 context,
             );
         }
+        // First among the warnings: the agent moves the user's own pointer.
+        if vm.screen.is_some() {
+            part(StatusKind::Warning, SCREEN_LABEL.to_string());
+        }
         // With autocompaction off nothing rescues a full context, so the
         // status line says so (on is the quiet default).
         if vm.auto_compact == Some(false) {
@@ -3796,6 +3837,7 @@ impl ViewModelSnapshot {
             model,
             provider,
             goal: vm.goal.clone(),
+            folder: vm.folder.clone(),
             sessions: vm.sessions.clone(),
             automations: vm.automations.clone(),
             providers: vm.providers.clone(),
@@ -4087,7 +4129,9 @@ impl FoldState {
                 }
                 past => past.iter().map(SwarmRow::from).collect(),
             },
+            screen: live.screen.clone(),
         };
+        vm.screen = self.tracker.screen.clone();
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
         vm.past_agents = self.tracker.past.clone();
@@ -4108,6 +4152,7 @@ impl FoldState {
         vm.turn_tools = self.tracker.turn_tools.clone();
         vm.subagents = self.tracker.subagents.clone();
         vm.past_agents = self.tracker.past.clone();
+        vm.screen = self.tracker.screen.clone();
     }
 
     /// Fold what a running command printed last.
@@ -4156,6 +4201,16 @@ pub(crate) fn commit(vm: &mut SessionViewModel, mut entry: TranscriptEntry) {
     vm.history_dropped += cap_rows(&mut vm.history);
     vm.new_entries.push(entry);
     cap_rows(&mut vm.new_entries);
+}
+
+impl SessionViewModel {
+    /// The commands and skills of the server's folder are `rows` now.
+    pub(crate) fn set_server_commands(&mut self, rows: Vec<teumi_protocol::CommandWire>) {
+        self.server_commands = rows;
+        if !self.own_commands {
+            self.project_commands = self.server_commands.clone();
+        }
+    }
 }
 
 /// Fold a snapshot: `replay(events)` replaces the committed history in
@@ -4279,6 +4334,16 @@ pub(crate) fn fold_snapshot(
     vm.model = live.model.clone();
     vm.provider = live.provider.clone();
     vm.model_auto = live.model_auto;
+    vm.own_commands = live.commands.is_some();
+    vm.project_commands = match &live.commands {
+        Some(own) => own.clone(),
+        None => vm.server_commands.clone(),
+    };
+    vm.folder = live.folder.clone();
+    let listed = vm.sessions.iter_mut().find(|row| row.id == session_id);
+    if let (Some(row), Some(folder)) = (listed, &live.folder) {
+        row.working_dir = Some(folder.clone());
+    }
     vm.goal = live.goal.clone();
     vm.persona = live.persona.clone();
     vm.style = live.style.clone();
@@ -4574,6 +4639,47 @@ pub(crate) fn fold_turn_unfinished(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_screen_is_asked_for_with_what_it_means_and_warned_of() {
+        use super::*;
+        let call = ToolCall {
+            id: "c".into(),
+            name: teumi_view::USE_SCREEN.into(),
+            arguments: serde_json::json!({
+                "with": "deskdive", "first": "mcp__deskdive__desktop_act",
+                "arguments": {"click": "Send\u{202e}"},
+            }),
+        };
+        let asked = PendingApprovalView::new("r".into(), &call);
+        let options: Vec<_> = asked.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(options, ["allow for this run", "deny"]);
+        assert_eq!(
+            asked.args_summary,
+            "through deskdive, first mcp__deskdive__desktop_act {\"click\":\"Send?\"}"
+        );
+        let rows = approval_preview(&call.name, &call.arguments, 6);
+        assert!(
+            rows[0].contains("can click and type there as you"),
+            "{rows:?}"
+        );
+        assert!(rows[3].contains("Send?"), "{rows:?}");
+
+        let mut vm = SessionViewModel::default();
+        let warns = |vm: &SessionViewModel| {
+            let state = ViewModelSnapshot::from_vm(vm);
+            let label = |p: &StatusPart| p.kind == StatusKind::Warning && p.text == SCREEN_LABEL;
+            state.status_parts.iter().any(label)
+        };
+        let mut fold = FoldState::default();
+        let screen = |server: Option<&str>| ToolActivity::Screen {
+            server: server.map(str::to_string),
+        };
+        fold.fold_tool(&mut vm, &screen(Some("deskdive")));
+        assert!(warns(&vm));
+        fold.fold_tool(&mut vm, &screen(None));
+        assert!(!warns(&vm));
+    }
+
     #[test]
     fn goal_label_hides_an_empty_goal_and_cuts_a_long_one() {
         use super::{goal_label, GOAL_MAX_CHARS};
@@ -6196,6 +6302,37 @@ mod copy_tests {
             pinned: false,
             subagent: false,
         }
+    }
+
+    /// A chat that was moved has the commands and the folder it works in; the
+    /// next chat on the screen has the server's.
+    #[test]
+    fn a_moved_session_has_its_folders_commands() {
+        let row = |name: &str| teumi_protocol::CommandWire {
+            name: name.into(),
+            ..Default::default()
+        };
+        let id = Uuid::from_u128(7);
+        let mut vm = SessionViewModel {
+            sessions: vec![meta(&id.to_string(), "moved", 1, None)],
+            ..SessionViewModel::default()
+        };
+        vm.set_server_commands(vec![row("home")]);
+        let mut fold = FoldState::default();
+        let live = LiveState {
+            folder: Some("/else".into()),
+            commands: Some(vec![row("there")]),
+            ..LiveState::default()
+        };
+        fold_snapshot(&mut vm, &mut fold, id, 1, &[], &live);
+        assert_eq!(vm.sessions[0].working_dir.as_deref(), Some("/else"));
+        assert_eq!(vm.folder.as_deref(), Some("/else"));
+        // The server's own list does not take its place.
+        vm.set_server_commands(vec![row("newer")]);
+        assert_eq!(vm.project_commands, [row("there")]);
+        let next = Uuid::from_u128(8);
+        fold_snapshot(&mut vm, &mut fold, next, 1, &[], &LiveState::default());
+        assert_eq!(vm.project_commands, [row("newer")]);
     }
 
     const ID_A: &str = "abcdef01-2345-6789-abcd-ef0123456789";

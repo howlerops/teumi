@@ -196,7 +196,7 @@ Chat components: `ui::button_text` (a reactive label, for the core's option
 words; `ui::button` wraps it), and in `ui_chat`: `bar`, `banner`, `cell`,
 `dock`, `summary_row`, `transcript_px`, `blocks` (the fence parser, tested).
 
-Layout limits found on NSH 0.5.1 (see the code comments; not re-measured on 0.6.0):
+Layout limits found on NSH 0.5.1 (see the code comments; not re-measured on 0.12.0):
 
 - `LineHeight` is not publicly re-exported, so leading is a point value
   computed from the font size.

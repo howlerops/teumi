@@ -1110,11 +1110,28 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 },
             ),
         };
-        return run_rewind(session, what, &sessions_dir, &working_dir).await;
+        let typed = cli.working_dir_typed.then_some(working_dir.as_path());
+        return run_rewind(session, what, &sessions_dir, typed).await;
     }
     // `teumi sessions` — the store is inspectable (no silent state).
     if let Some(Command::Handoff { action }) = &cli.command {
-        return run_handoff(action.clone(), &sessions_dir, &working_dir, &cfg).await;
+        // A chat that was moved hands off the folder it works in.
+        let mut dir = working_dir;
+        if let HandoffAction::Export { session, .. } = action {
+            let newest = || async {
+                let all = JsonlSessionStore::new(&sessions_dir).list().await;
+                teumi_types::newest_chat(all.ok()?).map(|meta| meta.id)
+            };
+            let id = match session {
+                Some(id) => Some(*id),
+                None => newest().await,
+            };
+            let moved = id.and_then(|id| moved_folder(&sessions_dir, id));
+            if let Some(moved) = moved.filter(|_| !cli.working_dir_typed) {
+                dir = moved;
+            }
+        }
+        return run_handoff(action.clone(), &sessions_dir, &dir, &cfg).await;
     }
     if let Some(Command::Sessions { action }) = &cli.command {
         match action {
@@ -1342,6 +1359,7 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 provider_setup,
                 provider_reloader: Some(provider_reloader),
                 workspace_reloader: Some(workspace_reloader),
+                folder_opener: Some(serve_folder_opener()),
                 mcp_control: Some(mcp_admin::control(working_dir.clone())),
                 sync_control: Some(sync::control(working_dir.clone())),
                 handoff_control: Some(handoff_control(sessions_dir.clone())),
@@ -1554,6 +1572,34 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     };
 
+    // Resolve --resume: explicit id wins; bare --resume picks the latest.
+    let resume_session_id: Option<SessionId> = match &cli.resume {
+        Some(Some(id)) => Some(*id),
+        Some(None) => {
+            let sessions = JsonlSessionStore::new(&sessions_dir)
+                .list()
+                .await
+                .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
+            match teumi_types::newest_chat(sessions) {
+                Some(meta) => {
+                    eprintln!("resuming: {} ({})", meta.id, meta.title);
+                    Some(meta.id)
+                }
+                None => anyhow::bail!("no sessions found — run a task first, then --resume"),
+            }
+        }
+        None => None,
+    };
+    // A chat that was moved goes on in the folder it was moved to, unless
+    // this run names another.
+    if let Some(id) = resume_session_id.filter(|_| !cli.working_dir_typed) {
+        if let Some(moved) = moved_folder(&sessions_dir, id) {
+            eprintln!("in the folder this chat was moved to: {}", moved.display());
+            cli.working_dir = moved;
+        }
+    }
+    let working_dir = cli.working_dir.clone();
+
     let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
     let mcp = spawn_mcp_servers(&cfg, &working_dir).await;
     let mut agent = build_agent_with(
@@ -1574,25 +1620,6 @@ async fn run(mut cli: Cli) -> anyhow::Result<()> {
     // usage table and compaction lines to THIS run (a resumed session already
     // carries past usage/compactions). Doubles as an early, actionable check
     // that a --resume id exists.
-    // Resolve --resume: explicit id wins; bare --resume picks the latest.
-    let resume_session_id: Option<SessionId> = match &cli.resume {
-        Some(Some(id)) => Some(*id),
-        Some(None) => {
-            let sessions = agent
-                .store
-                .list()
-                .await
-                .map_err(|e| anyhow::anyhow!("cannot list sessions: {e}"))?;
-            match teumi_types::newest_chat(sessions) {
-                Some(meta) => {
-                    eprintln!("resuming: {} ({})", meta.id, meta.title);
-                    Some(meta.id)
-                }
-                None => anyhow::bail!("no sessions found — run a task first, then --resume"),
-            }
-        }
-        None => None,
-    };
     // Held until the run ends.
     let _lease = match resume_session_id {
         Some(id) => claim_for_run(&sessions_dir, id, &working_dir)?,
@@ -1931,6 +1958,10 @@ fn build_agent_opt(
                 .router
                 .as_ref()
                 .and_then(|r| r.cheap_model.clone())
+                .or_else(|| {
+                    teumi_router::derive_tiers(std::slice::from_ref(&judge_provider_id))
+                        .map(|(cheap, _)| cheap)
+                })
                 .or_else(|| default_model_for_provider(&judge_provider_id))
                 .unwrap_or_else(|| "claude-haiku-5-5".to_string());
             let model = judge.model.clone().unwrap_or(cheap_default);
@@ -2337,34 +2368,7 @@ fn build_agent_opt(
     // `[agents.*]`, merged by `teumi_core::agents::resolve_agents`. Providers
     // are catalog-resolved here so delegates can force (model, provider)
     // pairs without a catalog dependency in core.
-    let mut configured = std::collections::BTreeMap::new();
-    for (name, p) in cfg.agents.clone().unwrap_or_default() {
-        configured.insert(
-            name,
-            teumi_core::PersonaSpec {
-                description: p.description,
-                system: p.system,
-                model: p.model,
-                provider: p.provider,
-                allow: p.allow.unwrap_or_default(),
-                deny: p.deny.unwrap_or_default(),
-                tools: p.tools,
-                budget_tokens: p.budget_tokens,
-                spawns: p.spawns.unwrap_or_default(),
-                max_turns: p.max_turns,
-                full_context: p.full_context,
-                persistent: p.persistent,
-                ..Default::default()
-            },
-        );
-    }
-    let user_agents_dir =
-        config::config_path().and_then(|path| path.parent().map(|dir| dir.join("agents")));
-    let mut personas =
-        teumi_core::agents::resolve_agents(&working_dir, user_agents_dir.as_deref(), configured);
-    for (name, spec) in personas.iter_mut() {
-        model_names::resolve_agent_model(name, spec);
-    }
+    let mut personas = agents_in(cfg, &working_dir);
     // The provider that serves the chosen model. When the chosen provider
     // could not start and nothing else serves the model, nobody can run it:
     // routing takes over instead of sending its name somewhere else.
@@ -2620,6 +2624,86 @@ const BUILDABLE_PROVIDER_IDS: [&str; 11] = [
     "openrouter",
 ];
 
+/// The agents there are in `dir`: built-ins, agent files and `[agents.*]`.
+fn agents_in(
+    cfg: &config::Config,
+    dir: &Path,
+) -> std::collections::BTreeMap<String, teumi_core::PersonaSpec> {
+    let mut configured = std::collections::BTreeMap::new();
+    for (name, p) in cfg.agents.clone().unwrap_or_default() {
+        configured.insert(
+            name,
+            teumi_core::PersonaSpec {
+                description: p.description,
+                system: p.system,
+                model: p.model,
+                provider: p.provider,
+                allow: p.allow.unwrap_or_default(),
+                deny: p.deny.unwrap_or_default(),
+                tools: p.tools,
+                budget_tokens: p.budget_tokens,
+                spawns: p.spawns.unwrap_or_default(),
+                max_turns: p.max_turns,
+                full_context: p.full_context,
+                persistent: p.persistent,
+                ..Default::default()
+            },
+        );
+    }
+    let user_agents_dir =
+        config::config_path().and_then(|path| path.parent().map(|dir| dir.join("agents")));
+    let mut personas =
+        teumi_core::agents::resolve_agents(dir, user_agents_dir.as_deref(), configured);
+    for (name, spec) in personas.iter_mut() {
+        model_names::resolve_agent_model(name, spec);
+    }
+    personas
+}
+
+/// The folder a chat was moved to (`/move`), if it is still there.
+fn moved_folder(sessions_dir: &Path, id: SessionId) -> Option<PathBuf> {
+    let saved = JsonlSessionStore::new(sessions_dir).saved_folder(id)?;
+    let folder = PathBuf::from(saved.path);
+    (saved.moved && folder.is_dir()).then_some(folder)
+}
+
+/// The files of an import are in `dir`, so the chat goes on there, wherever it
+/// was moved to before.
+fn imported_into(sessions_dir: &Path, id: SessionId, dir: &Path) -> anyhow::Result<()> {
+    let store = JsonlSessionStore::new(sessions_dir);
+    if store.saved_folder(id).is_some_and(|saved| saved.moved) {
+        let path = std::fs::canonicalize(dir)?.display().to_string();
+        let moved = false;
+        store.save_folder(id, teumi_core::folder::SessionFolder { path, moved })?;
+    }
+    Ok(())
+}
+
+/// What a chat that is moved to another project gets there (`/move`): the
+/// agents of that folder, and its MCP servers that the user trusts.
+fn serve_folder_opener() -> teumi_server::FolderOpener {
+    teumi_server::FolderOpener(Arc::new(|base: &Engine, dir: &Path| {
+        if let Some(problem) = config::problem() {
+            anyhow::bail!("{problem}");
+        }
+        let cfg = config::load();
+        let mut engine = base.clone();
+        let mut tools = teumi_core::ToolRegistry::clone(&base.tools);
+        tools.set_mcp(begin_mcp_servers_elsewhere(&cfg, dir, base.tools.mcp()));
+        engine.tools = Arc::new(tools);
+        let mut agents = agents_in(&cfg, dir);
+        let partner = teumi_router::pair::PARTNER_AGENT;
+        if let Some(pair) = base.config.personas.get(partner) {
+            agents
+                .entry(partner.to_string())
+                .or_insert_with(|| pair.clone());
+        }
+        engine.config.personas = agents;
+        engine.config.working_dir = dir.to_path_buf();
+        Ok(engine)
+    }))
+}
+
 /// The server's credential reloader: rebuilds the engine from what is saved
 /// now (a key written in the first-run setup, a finished sign-in), reading
 /// config.toml again so a default model saved since start applies. The
@@ -2703,10 +2787,11 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
     let rest_approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     use std::sync::atomic::Ordering;
     Some(Arc::new(move |ask: &teumi_core::ApprovalAsk<'_>| {
-        if rest_approved.load(Ordering::Relaxed) {
+        let call = ask.call;
+        let screen = call.name == teumi_core::screen::ASK;
+        if rest_approved.load(Ordering::Relaxed) && !screen {
             return true;
         }
-        let call = ask.call;
         // A delegated child names itself so its ask is not mistaken for the
         // run's own call (H3b).
         let who = ask
@@ -2727,11 +2812,18 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             };
             use std::io::Write as _;
             let args = short(&call.arguments.to_string(), 90);
-            let _ = write!(
-                tty,
-                "\r\nteumi: allow {who}{} {}? [y/N/a] ",
-                call.name, args
-            );
+            let _ = match screen {
+                true => write!(
+                    tty,
+                    "\r\nteumi: {} [y/N] ",
+                    teumi_mobile_core::ask::ask_title(&call.name, &call.arguments)
+                ),
+                false => write!(
+                    tty,
+                    "\r\nteumi: allow {who}{} {}? [y/N/a] ",
+                    call.name, args
+                ),
+            };
             let _ = tty.flush();
             let mut line = String::new();
             let ok = std::io::BufRead::read_line(
@@ -2747,7 +2839,7 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             }
             match line.trim() {
                 "a" | "A" => {
-                    rest_approved.store(true, Ordering::Relaxed);
+                    rest_approved.fetch_or(!screen, Ordering::Relaxed);
                     true
                 }
                 "y" | "Y" | "yes" => true,
@@ -3216,19 +3308,42 @@ async fn spawn_mcp_servers(cfg: &config::Config, working_dir: &Path) -> Arc<McpS
 /// set is there at once and each server's tools join it when it is ready, so
 /// nothing waits for a slow one. The servers stop with the set.
 fn begin_mcp_servers(cfg: &config::Config, working_dir: &Path) -> Arc<McpSet> {
-    let set = Arc::new(McpSet::looking());
+    fill_mcp_set(McpSet::looking(), cfg, working_dir, |_| true)
+}
+
+/// The MCP servers of a chat in `dir`, another project than the one `under` is
+/// for (`/move`): the user's own, which run already, and those of that folder
+/// that the user trusts there.
+fn begin_mcp_servers_elsewhere(
+    cfg: &config::Config,
+    dir: &Path,
+    under: &Arc<McpSet>,
+) -> Arc<McpSet> {
+    fill_mcp_set(McpSet::elsewhere(Arc::clone(under)), cfg, dir, |server| {
+        server.from_project
+    })
+}
+
+fn fill_mcp_set(
+    set: McpSet,
+    cfg: &config::Config,
+    working_dir: &Path,
+    wanted: fn(&McpStart) -> bool,
+) -> Arc<McpSet> {
+    let set = Arc::new(set);
     let filled = Arc::downgrade(&set);
     let (cfg, dir) = (cfg.clone(), working_dir.to_path_buf());
     let work = tokio::spawn(async move {
         // Reads the files of the project and of other coding agents.
         let lineup = tokio::task::spawn_blocking(move || mcp_lineup::of(&cfg, &dir));
-        let (start, out) = match lineup.await {
+        let (mut start, out) = match lineup.await {
             Ok(lineup) => (lineup.start, lineup.out),
             Err(error) => {
                 tracing::error!(%error, "the MCP servers could not be looked up");
                 Default::default()
             }
         };
+        start.retain(wanted);
         let Some(set) = filled.upgrade() else { return };
         for server in &out {
             if let teumi_core::McpState::Failed { reason } = &server.state {
@@ -3404,8 +3519,15 @@ impl McpStart {
             };
         }
         let names = tools.iter().map(|t| t.name.clone()).collect();
+        let screen = self
+            .server
+            .is_screen()
+            .then(|| teumi_mcp::ScreenLink::new(Arc::clone(&handle), &self.name, &tools));
         joined.extend(tools.into_iter().map(|info| {
-            let tool = teumi_mcp::McpTool::new(Arc::clone(&handle), &self.name, info);
+            let tool = match &screen {
+                Some(link) => teumi_mcp::McpTool::of_screen(link, info),
+                None => teumi_mcp::McpTool::new(Arc::clone(&handle), &self.name, info),
+            };
             let name = tool.qualified_name();
             (name, Arc::new(tool) as Arc<dyn teumi_core::Tool>)
         }));
@@ -4207,8 +4329,23 @@ async fn connect_mcp_server(
     let env: Vec<(String, String)> = server.env.clone().unwrap_or_default().into_iter().collect();
     let args = server.args.clone().unwrap_or_default();
     let cwd = server.cwd.as_deref();
-    teumi_mcp::McpServerHandle::spawn_in(name, &server.command, &args, &env, cwd).await
+    let command = server.command.as_str();
+    if !server.is_screen() {
+        return teumi_mcp::McpServerHandle::spawn_in(name, command, &args, &env, cwd).await;
+    }
+    // Only to read its tools: it runs again when a run has the screen. Two at
+    // once would shut each other out, so this takes its turn too.
+    let _turn = teumi_core::screen::wait_for_turn(SCREEN_TURN)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("another Teumi chat uses the screen. When it is done: /mcp reconnect")
+        })?;
+    teumi_mcp::ScreenLink::read_tools(name, command, &args, &env, cwd).await
 }
+
+/// How long a new chat waits for the one that uses the screen, to read which
+/// tools there are for it.
+const SCREEN_TURN: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// [`connect_mcp_server`] for a server that an ACP client named: a remote one
 /// gets the client's headers as they are, and none of the user's sign-ins.
@@ -5007,6 +5144,7 @@ async fn run_handoff(
                 force,
             )
             .await?;
+            imported_into(sessions_dir, report.session, working_dir)?;
             println!(
                 "imported session {}: {} files written, {} removed, log has {} events",
                 report.session, report.files_written, report.files_removed, report.events
@@ -5056,7 +5194,7 @@ async fn run_rewind(
     session: Option<SessionId>,
     what: RewindWhat,
     sessions_dir: &Path,
-    working_dir: &Path,
+    working_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
     let store = JsonlSessionStore::new(sessions_dir);
     let session_id = match session {
@@ -5065,6 +5203,9 @@ async fn run_rewind(
             .map(|meta| meta.id)
             .ok_or_else(|| anyhow::anyhow!("no sessions found in {}", sessions_dir.display()))?,
     };
+    // Where the chat was moved to, unless the user named a folder.
+    let moved = moved_folder(sessions_dir, session_id).unwrap_or_else(|| ".".into());
+    let working_dir = working_dir.unwrap_or(&moved);
     let to = match what {
         RewindWhat::LastCall => None,
         RewindWhat::List => {
@@ -5545,6 +5686,19 @@ mod tests {
         assert!(!entry(&["teumi", "serve"]));
         assert!(!entry(&["teumi", "doctor"]));
         assert!(!entry(&["teumi", "upgrade"]));
+    }
+
+    #[tokio::test]
+    async fn an_imported_chat_is_where_its_files_are() {
+        let (sessions, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = JsonlSessionStore::new(sessions.path());
+        let id = store.create_session("moved").await.unwrap().id;
+        let path = there.path().display().to_string();
+        let moved = teumi_core::folder::SessionFolder { path, moved: true };
+        store.save_folder(id, moved).unwrap();
+        assert_eq!(moved_folder(sessions.path(), id).unwrap(), there.path());
+        imported_into(sessions.path(), id, sessions.path()).unwrap();
+        assert_eq!(moved_folder(sessions.path(), id), None);
     }
 
     #[tokio::test]

@@ -61,6 +61,7 @@ One line per feature. The detail is in the linked document.
   templates `${NAME}`, alongside stdio `command` servers. See CONFIG.md.
   `teumi mcp add playwright` writes a browser-automation preset entry (Playwright MCP through
   `npx`) into the config; it refuses to replace an existing entry without `--force`.
+  Pictures that a tool returns are shown to models that can read them.
 - **Wake and notify (protocol).** A session holds at most one scheduled wake (one-shot or
   recurring) through the `wake` and `cancel_wake` frames. The server sends `notify` frames
   for done, failed, plan, wake and approval requests. Push delivery to phones is not built.
@@ -595,6 +596,33 @@ switching branches, and restores the log. The cloud container accepts
 `HANDOFF_REF` and runs that import before `teumi serve`. See
 [docs/HANDOFF.md](docs/HANDOFF.md).
 
+## Moving a chat
+
+`/move <folder>` takes a chat to another folder on this machine, and it goes on
+there with its history, plan, goal and queue. It waits for the agent to be idle.
+The model is told once where it is, so paths from before the move are not taken
+for files of the new folder. The chat opens in that folder again, whichever
+window opens it, and `teumi --resume <id> "task"` runs there too.
+
+| | Another work tree of the same repository | Another project |
+|---|---|---|
+| Approvals, `/mode`, secrets | go along | back to how a new chat starts; what you had denied stays denied |
+| Agents, MCP servers | go along | those of the new folder; its own servers only if you trusted them there |
+| Loop or schedule | goes along | turn it off first |
+| Rules, skills, commands, output styles | of the new folder | of the new folder |
+| Memory | of the new folder | of the new folder |
+
+- Background commands go on in the folder they were started in, and the agent
+  knows which.
+- `/rewind` puts back files only in the folder the chat is in now. What was
+  changed in another one is left as it is, and named.
+- The next answer costs a full read of the conversation when the new folder has
+  other rules (`AGENTS.md`). With the same ones the prompt cache holds.
+- If the folder is gone, the chat goes on in the folder of the window, and the
+  model is told.
+- Over ACP the editor names the folder: loading a session with another `cwd` is
+  the move.
+
 ## Memory, caching, compaction
 
 - **Memory (two tiers):** the workspace's `AGENTS.md` is loaded into the system prompt,
@@ -747,6 +775,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/new-workflow <what it should do>` | have the agent write one |
   | `/cloud [task]` | work on it in your own cloud (see [Cloud runs](#cloud-runs)); `/cloud move` sends this session there, `/cloud back` brings it home, `/cloud schedule <when> <task>` starts one by itself; bare lists the runs |
   | `/handoff [focus]` | go on in a fresh session that starts from a summary of this one; its loop or schedule goes along |
+  | `/move <folder>` | go on in another folder, with the whole conversation: a work tree of the same repository, or another project (see [Moving a chat](#moving-a-chat)). `/move -` goes back, bare says where the chat is and names the other checkouts (also `/cd`) |
   | ``/loop [5m] [x10] <what to do> until `<command>` `` | do it again and again: the command runs before each round, the agent sees what it said, and the loop ends when it succeeds. `5m` waits between rounds, `x10` is the most rounds (25 without a time). It also ends when you press Esc or three rounds fail in a row; `/loop` shows it on the `/tasks` page, `/loop off` stops it |
   | `/schedule <when> <what to do>` | once at a time (`30m`, `17:30`, `tomorrow 9:00`, `mon 9am`, `2027-01-04 8:00`) or again and again (`every 2h`, `daily 9:00`, `every fri 16:00`), in this session. `/schedule reset` goes on when the rate limit that stopped it ends. Teumi has to be open in the folder; what it missed once runs at the next start. A session has one loop or schedule |
   | `/recap` | where the conversation stands, in one sentence |
@@ -774,6 +803,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/debug` | versions, settings, tools and the last model calls with their time, tokens and cost |
   | `/statusline [command\|off]` | terminal only: a status line of your own, see [app/README.md](app/README.md) |
   | `/browser [on\|chrome\|playwright\|off]` | give the agent a browser. `on` takes your own running Chrome (144 or newer, with your sign-ins; allow remote debugging once at `chrome://inspect/#remote-debugging`, and Chrome asks each time), or a separate one through Playwright. Needs Node.js |
+  | `/computer [on\|off]` | let the agent ask for your screen, mouse and keyboard, through [DeskDive](https://github.com/lymvista/DeskDive), which you install. It asks in each run before it looks or clicks, in yolo mode too, and Esc stops it. [What to know first](docs/CONFIG.md#computer-control-deskdive) |
   | `/mcp` | the MCP servers: which run, why one does not, and their tools. `/mcp login` signs in to every one that waits for it in the browser, one after another, and ends with which work and why others do not; `/mcp login <name>` signs in to one, `/mcp logout <name>` forgets it, `/mcp reconnect` starts them again |
   | `/reload` | read config, agents, skills and MCP servers again without a restart |
   | `/restart` | terminal only: start Teumi again in this session, with its settings; installs an update that waits. It does not cut off a running task, and asks before it stops background commands |
@@ -784,7 +814,7 @@ protocol they share is in [docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md).
   | `/autoretry on\|off` | terminal only: when Teumi's server crashes in a turn, the window starts it again and goes on with the turn by itself. On by default. It goes on at most twice without a finished step, and never after you pressed Esc |
   | `/alerts on\|off` | terminal only: a desktop notification or the bell when a turn ends or needs you while you are in another window |
 
-  The web bundle needs the NSH CLI (0.6.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
+  The web bundle needs the NSH CLI (0.12.0), the wasm32 target and wasm-bindgen CLI 0.2.130:
 
   ```sh
   cd app && nsh package --target web -o dist    # writes dist/Teumi/
@@ -850,7 +880,7 @@ time and keeps a change only when it also holds on the third of the cases it was
 with `--review` the prompt is `.teumi/review.md`, the project's rules for `/review`. Both stop
 before `--max-usd` (list prices; a review may pass it by its last turn).
 `--suite long` runs many-file tasks (`evals/long_suite.toml`), and `--arms` compares the same
-tasks on one model (`single`), per-turn routing (`routed`) and pair mode with the model leading
+tasks on one model (`single`), routing by message (`routed`) and pair mode with the model leading
 (`pair`, or `pair-fresh` for a new partner session per hand-off). The scorecard shows the resolved
 share, cost per run with the partner's share, lead turns and hand-offs; `--repeats` runs each task
 more than once. Evals spend real tokens on the providers they reach.
@@ -874,9 +904,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 `cargo check --lib --target wasm32-unknown-unknown` for the web target, and
 `node web-test.js` after `nsh package --target web` (see [app/README.md](app/README.md)).
 
-The **model router is learned**: a hashing-vectorizer over character n-grams scores each task
-against corpus-trained centroids (the corpus lives in `crates/teumi-router/src/corpus.toml`;
-edit it and rerun `teumi router eval` to retune), falling back to rules when unsure. Routing
+The **model router is careful**: outside pair mode the cheap model gets only messages that are
+clearly look-ups (`crates/teumi-router/src/lookup.rs`), and a message keeps its model for all its
+steps. Examples it learned from (`corpus.toml` there) can only add to what the strong model gets.
+`evals/router/` checks it on messages it has never seen. Routing
 decisions are logged with their features for future training. The **prompt budget is a CI gate**
 (`crates/teumi-cli/tests/budget.rs`): the system prompt and tool specs must stay under 2048
 estimated tokens with the real registry.

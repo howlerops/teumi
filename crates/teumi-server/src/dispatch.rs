@@ -386,8 +386,14 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         // The persona list is the same class as the model catalog: owner
         // only on a relayed tunnel (approvers and viewers do not pick
         // personas).
-        | Payload::PersonasReq {}
+        | Payload::PersonasReq { session_id: None }
         | Payload::AuthProvidersReq {} => Ok(Owner),
+        Payload::PersonasReq {
+            session_id: Some(id),
+        } => match own(id) {
+            true => Ok(Owner),
+            false => Err(OTHER_SESSION),
+        },
         // Its sub-agents' work is part of what a watcher of the session sees.
         Payload::AgentLogReq { session_id, .. } => {
             if own(session_id) {
@@ -398,6 +404,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         }
         Payload::RewindPointsReq { session_id }
         | Payload::Rewind { session_id, .. }
+        | Payload::MoveSession { session_id, .. }
         | Payload::Btw { session_id, .. }
         | Payload::Recap { session_id }
         | Payload::Subtask { session_id, .. }
@@ -499,6 +506,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::Personas { .. }
         | Payload::Skills { .. }
         | Payload::RewindPoints { .. }
+        | Payload::SessionMoved { .. }
         | Payload::AgentLog { .. }
         | Payload::Sync { .. }
         | Payload::Rewound { .. }
@@ -832,6 +840,9 @@ async fn dispatch_frame(
                         // served repo or its worktree from an earlier run.
                         let working_dir = match state.hub.handle(&meta.id) {
                             Some(handle) => Some(handle.working_dir().display().to_string()),
+                            None if meta.folder.as_ref().is_some_and(|folder| folder.moved) => {
+                                meta.folder.as_ref().map(|folder| folder.path.clone())
+                            }
                             None => state
                                 .hub
                                 .open_elsewhere(&meta.id)
@@ -880,11 +891,14 @@ async fn dispatch_frame(
         Payload::ExportSession { session_id } => {
             export_session(state, ctx, request_id, session_id).await;
         }
-        Payload::CreateTask { title, base } => {
+        Payload::CreateTask {
+            title,
+            base,
+            session_id,
+        } => {
             match crate::tasks::create_task(
                 state,
-                &state.hub,
-                &state.working_dir,
+                &crate::moving::checkout_of(state, session_id),
                 &title,
                 base.as_deref(),
             )
@@ -930,7 +944,8 @@ async fn dispatch_frame(
                 );
                 return Flow::Continue;
             };
-            match crate::rc::start_remote_control(state, session_id, &state.working_dir, &bridge) {
+            let folder = session_dir(state, Some(session_id));
+            match crate::rc::start_remote_control(state, session_id, &folder, &bridge) {
                 Ok(url) => send(
                     ctx,
                     reply(
@@ -1046,8 +1061,8 @@ async fn dispatch_frame(
         Payload::ModelsReq {} => {
             handle_models_req(state, ctx, request_id);
         }
-        Payload::PersonasReq {} => {
-            handle_personas_req(state, ctx, request_id);
+        Payload::PersonasReq { session_id } => {
+            handle_personas_req(state, ctx, request_id, session_id);
         }
         Payload::AgentLogReq {
             session_id,
@@ -1091,6 +1106,13 @@ async fn dispatch_frame(
             };
             send(ctx, answer);
         }
+        Payload::MoveSession { session_id, folder } => answer_later(
+            ctx,
+            state,
+            request_id,
+            session_id,
+            move |state| async move { crate::moving::move_session(&state, session_id, &folder).await },
+        ),
         // These wait for a model, so this connection goes on meanwhile.
         Payload::Btw {
             session_id,
@@ -1410,7 +1432,7 @@ async fn dispatch_frame(
         } => {
             match crate::tasks::merge_task(
                 state,
-                &state.working_dir,
+                &crate::moving::task_checkout(state, session_id),
                 &session_id,
                 message.as_deref(),
             )
@@ -1720,6 +1742,14 @@ async fn dispatch_frame(
             request_id: req,
             decision,
         } => {
+            // The screen is in front of whoever sits there. A yes from
+            // elsewhere would move the pointer under their hand.
+            if guest && decision != Decision::Deny && state.hub.asks_for_screen(ctx.scope, &req) {
+                let message = "only someone at that computer can let Teumi use its screen: \
+                               answer there, or say no here";
+                send(ctx, error(request_id, message));
+                return Flow::Continue;
+            }
             // A pinned connection resolves only inside its own session;
             // another session's request reads as unknown (never resolved).
             let outcome = match ctx.scope {
@@ -1758,6 +1788,12 @@ async fn dispatch_frame(
                 send(ctx, error(request_id, "session is no longer live"));
                 return Flow::Continue;
             };
+            if guest && handle.gives_the_screen(&patch) {
+                let message = "a rule that lets Teumi use the screen unasked is set at that \
+                               computer";
+                send(ctx, error(request_id, message));
+                return Flow::Continue;
+            }
             match handle.apply_config(&patch) {
                 Ok(()) => {
                     let new_limit = patch.max_input_tokens.is_some();
@@ -1913,9 +1949,18 @@ fn handle_models_req(_state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: O
 /// The persona rows for `personas_req`: the configured personas sorted by
 /// name, each with its forced model and a one-line summary. The full system
 /// prompt never leaves the server.
-fn handle_personas_req(state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: Option<u64>) {
-    let personas = persona_rows(&state.hub.personas());
-    let styles = crate::workspace::style_rows(&state.working_dir, &state.hub.skills());
+fn handle_personas_req(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    session_id: Option<SessionId>,
+) {
+    let personas = match session_id.and_then(|id| state.hub.handle(&id)) {
+        Some(handle) => persona_rows(&handle.engine_cell().config.personas),
+        None => persona_rows(&state.hub.personas()),
+    };
+    let dir = session_dir(state, session_id);
+    let styles = crate::workspace::style_rows(&dir, &state.hub.skills());
     send(
         ctx,
         reply(request_id, None, Payload::Personas { personas, styles }),
@@ -1923,7 +1968,10 @@ fn handle_personas_req(state: &Arc<ServerState>, ctx: &mut ConnCtx, request_id: 
 }
 
 /// Where a session works; the server's own directory for an unknown one.
-fn session_dir(state: &ServerState, session_id: Option<SessionId>) -> std::path::PathBuf {
+pub(crate) fn session_dir(
+    state: &ServerState,
+    session_id: Option<SessionId>,
+) -> std::path::PathBuf {
     session_id
         .and_then(|id| state.hub.handle(&id))
         .map(|handle| handle.engine_cell().config.working_dir.clone())
@@ -2146,7 +2194,7 @@ async fn handle_fork(
             }
             match state.store.fork_at(session_id, turn).await {
                 Ok(new_id) => {
-                    let forked = state.hub.ensure_session(new_id, None);
+                    let forked = ensure_session_for(state, new_id);
                     if guest {
                         forked.hold_for_guest();
                     }
@@ -2184,8 +2232,16 @@ pub(crate) fn ensure_session_for(
             .hub
             .set_run_starter(queued_run_starter(Arc::downgrade(state)));
     }
-    let worktree = state.tasks.get(&id).map(|record| record.worktree);
-    state.hub.ensure_session_in(id, Some(id), worktree)
+    if let Some(handle) = state.hub.handle(&id) {
+        return handle;
+    }
+    if let Some(opened) = crate::moving::moved_to(state, id) {
+        return state.hub.ensure_session_moved(id, opened);
+    }
+    match state.tasks.get(&id) {
+        Some(record) => crate::moving::task_session(state, id, record.worktree),
+        None => state.hub.ensure_session_in(id, Some(id), None),
+    }
 }
 
 /// Set or take away a secret of the session (`set_secret`); returns what to
@@ -3623,7 +3679,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::RouterDefaults { .. } => "router_defaults",
         Payload::ModelsReq {} => "models_req",
         Payload::Models { .. } => "models",
-        Payload::PersonasReq {} => "personas_req",
+        Payload::PersonasReq { .. } => "personas_req",
         Payload::Personas { .. } => "personas",
         Payload::AgentLogReq { .. } => "agent_log_req",
         Payload::AgentLog { .. } => "agent_log",
@@ -3631,6 +3687,8 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::RewindPoints { .. } => "rewind_points",
         Payload::Rewind { .. } => "rewind",
         Payload::Rewound { .. } => "rewound",
+        Payload::MoveSession { .. } => "move_session",
+        Payload::SessionMoved { .. } => "session_moved",
         Payload::Btw { .. } => "btw",
         Payload::BtwAnswer { .. } => "btw_answer",
         Payload::Recap { .. } => "recap",
@@ -3841,6 +3899,7 @@ mod tests {
                 is_error: false,
                 usage: None,
                 meta: None,
+                pictures: Vec::new(),
             })
         }
     }
@@ -4431,6 +4490,7 @@ mod tests {
                 Payload::CreateTask {
                     title: text(),
                     base: None,
+                    session_id: None,
                 },
                 [false, false, false, false],
             ),
@@ -4586,12 +4646,20 @@ mod tests {
             ),
             (
                 "personas_req",
-                Payload::PersonasReq {},
+                Payload::PersonasReq { session_id: None },
                 [false, true, false, false],
             ),
             (
                 "rewind_points_req",
                 Payload::RewindPointsReq { session_id: own },
+                [false, true, false, false],
+            ),
+            (
+                "move_session",
+                Payload::MoveSession {
+                    session_id: own,
+                    folder: "..".into(),
+                },
                 [false, true, false, false],
             ),
             (
@@ -4860,6 +4928,7 @@ mod tests {
         "ping",
         "router_defaults_req",
         "models_req",
+        "move_session",
         "personas_req",
         "rewind_points_req",
         "rewind",
@@ -5621,6 +5690,7 @@ mod tests {
                 "models_req",
                 "personas_req",
                 "rewind_points_req",
+                "move_session",
                 "rewind",
                 // Side questions and recaps run no tools.
                 "btw",
@@ -5690,6 +5760,130 @@ mod tests {
                 "reopened"
             );
         }
+    }
+
+    struct Desk;
+    #[async_trait::async_trait]
+    impl teumi_core::screen::ScreenServer for Desk {
+        fn name(&self) -> &str {
+            "desk"
+        }
+        async fn start(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn taken_over(&self) -> bool {
+            false
+        }
+        async fn stop(&self) {}
+    }
+    #[async_trait::async_trait]
+    impl teumi_core::Tool for Desk {
+        fn spec(&self) -> teumi_core::ToolSpec {
+            teumi_core::ToolSpec {
+                name: "mcp__desk__act".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }
+        }
+        fn screen(&self) -> Option<Arc<dyn teumi_core::screen::ScreenServer>> {
+            Some(Arc::new(Desk))
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &teumi_core::ToolCtx,
+        ) -> teumi_core::Result<teumi_core::ToolOutcome> {
+            Ok(teumi_core::ToolOutcome::ok(""))
+        }
+    }
+
+    /// The yes to the screen is given where the screen is: a phone, a share
+    /// link or the portal can say no, and can set no rule instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_cannot_give_the_screen_away() {
+        let (state, _dir) = test_state_with(vec![Arc::new(Desk)], defaulted_yolo());
+        let id = state.store.create_session("s").await.unwrap().id;
+        let (mut ctx, mut rx) = authed_ctx();
+        // As the one at the machine, then as a paired device.
+        handle_frame(&state, &mut ctx, true, Frame::request(1, attach_to(id))).await;
+        let handle = state.hub.handle(&id).unwrap();
+        let ask = |handle: &Arc<crate::hub::SessionHandle>| {
+            let handle = Arc::clone(handle);
+            tokio::task::spawn(async move {
+                let call = teumi_core::ToolCall {
+                    id: "c".into(),
+                    name: teumi_core::screen::ASK.into(),
+                    arguments: serde_json::json!({"with": "desk"}),
+                };
+                handle.approve_gate(&call, None)
+            })
+        };
+        let pending = || async {
+            loop {
+                if let Some(asked) = handle.live_state().pending_approval {
+                    return asked.request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let approve = |request_id, decision| Payload::Approve {
+            request_id,
+            decision,
+        };
+        let asked = ask(&handle);
+        let request = pending().await;
+        while rx.try_recv().is_ok() {}
+        let yes = Frame::request(2, approve(request.clone(), Decision::AllowOnce));
+        handle_frame(&state, &mut ctx, false, yes).await;
+        let Outbound::Reply(frame) = next_outbound(&mut rx).await else {
+            panic!("expected a reply");
+        };
+        assert!(
+            matches!(&frame.payload, Payload::Error { message, .. }
+                if message.contains("only someone at that computer")),
+            "{frame:?}"
+        );
+        assert!(!asked.is_finished());
+        let no = Frame::request(3, approve(request, Decision::Deny));
+        handle_frame(&state, &mut ctx, false, no).await;
+        assert!(!asked.await.unwrap(), "a no counts from anywhere");
+
+        // At the machine `allow all` covers this one question.
+        for _ in 0..2 {
+            let asked = ask(&handle);
+            let request = pending().await;
+            let yes = Frame::request(4, approve(request, Decision::AllowAll));
+            handle_frame(&state, &mut ctx, true, yes).await;
+            assert!(asked.await.unwrap());
+        }
+
+        let rule = |spec: &str| Payload::SetConfig {
+            patch: ConfigPatch {
+                rules: Some(vec![teumi_protocol::RuleWire {
+                    effect: "allow".into(),
+                    spec: spec.into(),
+                }]),
+                ..ConfigPatch::default()
+            },
+        };
+        let named = Payload::SetConfig {
+            patch: ConfigPatch {
+                allow: Some(vec!["mcp__desk__act".into()]),
+                ..ConfigPatch::default()
+            },
+        };
+        let rules = || handle.live_state().rules.len();
+        handle_frame(&state, &mut ctx, false, Frame::request(5, named)).await;
+        let lifts = Frame::request(6, rule("mcp__desk__act"));
+        handle_frame(&state, &mut ctx, false, lifts.clone()).await;
+        assert!(handle.live_state().allow.is_empty());
+        assert_eq!(rules(), 0);
+        handle_frame(&state, &mut ctx, true, lifts.clone()).await;
+        assert_eq!(rules(), 1);
+        // One that is there already may come along with others.
+        handle_frame(&state, &mut ctx, false, lifts).await;
+        handle_frame(&state, &mut ctx, false, Frame::request(7, rule("read"))).await;
+        assert_eq!(handle.live_state().rules[0].spec, "read");
     }
 
     fn attach_to(session_id: SessionId) -> Payload {

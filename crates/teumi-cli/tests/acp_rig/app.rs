@@ -20,12 +20,17 @@ pub fn wait_for(what: &str, holds: impl Fn() -> bool) {
 }
 
 pub fn serve(rig: &Rig) -> (Child, RemoteClient) {
+    serve_with(rig, &["--no-mcp", "--approve-all"])
+}
+
+pub fn serve_with(rig: &Rig, flags: &[&str]) -> (Child, RemoteClient) {
     static N: AtomicU32 = AtomicU32::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let socket = rig.dir.path().join(format!("{n}.sock"));
     let mut command = rig.program();
     command
-        .args(["--no-mcp", "--approve-all", "serve"])
+        .args(flags)
+        .arg("serve")
         .args(["--listen", "disabled", "--socket"])
         .arg(&socket);
     let server = command.spawn().unwrap();

@@ -77,13 +77,13 @@ const GOOGLE = '<link rel="preconnect" href="https://fonts.gstatic.com" crossori
 // The groups are ours: a command that is missing here stops the build.
 const GROUPS = {
   'While you work': 'model mode effort plan build pause retry btw subtask voice agent helpers style panel',
-  'Going back and finding things': 'rewind fork sessions new rename pin recap export copy',
+  'Going back and finding things': 'rewind fork move sessions new rename pin recap export copy',
   'Checking and shipping': 'review diff simplify commit ship',
   'Long jobs and many agents': 'loop schedule goal guided-goal tasks team workflow new-workflow research worktree',
   'Keeping the conversation light': 'context compact handoff autocompact trim max-tokens clear',
   'Teaching it': 'init learn rules skills sync memory todo',
   'Safety': 'allow deny secret sandbox',
-  'Other devices and the web': 'remote-control share cloud browser mcp',
+  'Other devices and the web': 'remote-control share cloud browser computer mcp',
   'Cost and health': 'usage report debug release-notes feedback',
   'The app itself': 'auth settings reload restart autoretry theme statusline alerts reasoning help exit',
 };

@@ -106,6 +106,9 @@ pub fn frame(
     view()
         .flex_col()
         .size_full()
+        // A click on a row or a button leaves the message box its focus, so
+        // typing goes on. (Since NSH 0.12 a browser's click ends the editing.)
+        .when(cfg!(target_arch = "wasm32"), |v| v.focusable(false))
         .bg(move || token_ink("background"))
         .child(when(move || nav.with(|n| n.is_portal()), {
             let actions = actions.clone();
@@ -339,7 +342,7 @@ fn diff_body(
             list_ref.scroll_to_index(at as u32, Percentage(0.5), Points(0.0), false);
         }
     });
-    let rows = virtual_list(move || nav.with(|n| n.diff.lines.len()), {
+    let rows = list(move || nav.with(|n| n.diff.lines.len()), {
         let actions = actions.clone();
         move |at: nsh_core::element::Position| diff_line(nav, at, actions.clone())
     })

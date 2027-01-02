@@ -31,6 +31,7 @@ pub mod dispatch;
 mod github;
 pub mod hub;
 mod mcp;
+pub mod moving;
 mod pages;
 pub mod pairing;
 pub mod rc;
@@ -54,6 +55,7 @@ pub mod ws;
 pub use dispatch::{ConnCtx, Flow, ServerState};
 pub use hub::{BroadcastingStore, ProviderReloader, RunFuture, SessionHandle, SessionHub};
 pub use mcp::{McpControl, McpDone, Say};
+pub use moving::FolderOpener;
 pub use pairing::{
     check_token, default_clients_dir, generate_token, grant, list, revoke, DeviceToken,
 };

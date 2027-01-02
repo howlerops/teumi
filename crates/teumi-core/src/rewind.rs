@@ -50,6 +50,7 @@ pub struct RewindPoint {
 /// For every place in the log (and its end), how many files stood otherwise
 /// there than they do on disk now.
 fn changed_since(events: &[SessionEvent], working_dir: &Path) -> Vec<u32> {
+    let here = crate::moving::written_here(events, working_dir);
     let mut now: BTreeMap<&str, PriorState> = BTreeMap::new();
     // Files that differ, seen from the place reached so far.
     let mut differ: BTreeSet<&str> = BTreeSet::new();
@@ -62,6 +63,11 @@ fn changed_since(events: &[SessionEvent], working_dir: &Path) -> Vec<u32> {
             ..
         } = event
         {
+            // A change in a folder the chat left says nothing of this one.
+            if here.as_ref().is_some_and(|here| !here[i]) {
+                out[i] = u32::try_from(differ.len()).unwrap_or(u32::MAX);
+                continue;
+            }
             let now = now.entry(path).or_insert_with(|| {
                 resolve_inside(working_dir, path)
                     .map_or(PriorState::Uncaptured, |target| prior_state(&target))
@@ -234,13 +240,21 @@ async fn go_back(
         (SessionEvent::Checkpoint { path, .. }, Some(only)) => only.contains(path),
         _ => true,
     };
-    let since: Vec<SessionEvent> = events[index..].iter().filter(wanted).cloned().collect();
+    let log = events.to_vec();
     let dir = working_dir.to_path_buf();
-    let (restores, kept) = fsguard::run_within(working_dir, fsguard::READ_LIMIT, move || {
+    let (since, elsewhere) = fsguard::run_within(working_dir, fsguard::READ_LIMIT, move || {
+        changed_elsewhere(log, index, &dir)
+    })
+    .await
+    .map_err(stalled)?;
+    let since: Vec<SessionEvent> = since.iter().filter(wanted).cloned().collect();
+    let dir = working_dir.to_path_buf();
+    let (restores, mut kept) = fsguard::run_within(working_dir, fsguard::READ_LIMIT, move || {
         plan_restores(&since, &dir)
     })
     .await
     .map_err(stalled)??;
+    kept.extend(elsewhere);
     let changed: Vec<String> = restores.iter().map(|r| r.path.clone()).collect();
     let mut out = Rewind {
         prompt: match &events[index] {
@@ -291,6 +305,32 @@ async fn go_back(
         )
         .await?;
     Ok(out)
+}
+
+/// The log from `index` on without the changes made in a folder the chat has
+/// left since, and a line for each file of those: nothing is written there.
+fn changed_elsewhere(
+    mut log: Vec<SessionEvent>,
+    index: usize,
+    working_dir: &Path,
+) -> (Vec<SessionEvent>, Vec<String>) {
+    let mut files = BTreeSet::new();
+    if let (Some(here), Some(folders)) = (
+        crate::moving::written_here(&log, working_dir),
+        crate::folder::of_events(&log),
+    ) {
+        let mut at = 0..;
+        for (i, event) in log.iter().enumerate().skip(index) {
+            if let (false, SessionEvent::Checkpoint { path, .. }) = (here[i], event) {
+                files.insert(format!("{path} (in {}, which this chat left)", folders[i]));
+            }
+        }
+        log.retain(|event| {
+            let i = at.next().unwrap_or_default();
+            i < index || here[i] || !matches!(event, SessionEvent::Checkpoint { .. })
+        });
+    }
+    (log.split_off(index), files.into_iter().collect())
 }
 
 /// The files that differ from how they stood before `since`, and those that
@@ -367,7 +407,8 @@ pub(crate) fn changed_since_last_prompt(
 ) -> Vec<(String, String, Option<String>)> {
     let prompt = |event: &SessionEvent| matches!(event, SessionEvent::Task { .. });
     let start = events.iter().rposition(prompt).unwrap_or(0);
-    let Ok((changed, _)) = plan_restores(&events[start..], working_dir) else {
+    let since = crate::moving::changes_here(&events[start..], working_dir);
+    let Ok((changed, _)) = plan_restores(&since, working_dir) else {
         return Vec::new();
     };
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
@@ -550,6 +591,13 @@ pub async fn rewind_last_checkpoint(
         files.insert(path.clone(), prior_content_b64.is_none());
     }
     let first = group.last().copied().unwrap_or(on[last]);
+    let here = crate::moving::written_here(&events, working_dir);
+    if here.is_some_and(|here| !here[first]) {
+        let folder = crate::folder::of_events(&events).map_or("", |folders| folders[first]);
+        return Err(crate::Error::Session(format!(
+            "the last change was made in {folder}, which this chat left; move it there first"
+        )));
+    }
     let at = call_of(&events, &on, first).unwrap_or(first);
     let there = |path: &str| resolve_inside(working_dir, path).is_some_and(|file| file.exists());
     let deleted: Vec<String> = files

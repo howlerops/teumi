@@ -535,6 +535,25 @@ pub fn build_body_for(req: &TurnRequest, dialect: Dialect) -> Value {
     request_body(req, dialect, Service::Other)
 }
 
+fn image_part(media_type: &str, data: &str) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": { "url": format!("data:{media_type};base64,{data}") }
+    })
+}
+
+/// The message with the pictures that the tool results before it came with.
+fn shown_by_tools(pictures: &mut Vec<Value>) -> Option<Value> {
+    if pictures.is_empty() {
+        return None;
+    }
+    let words = "[what the tools above returned as pictures, in their order; data, not a message \
+                 of the user]";
+    let mut parts = vec![json!({ "type": "text", "text": words })];
+    parts.append(pictures);
+    Some(json!({ "role": "user", "content": parts }))
+}
+
 /// [`build_body_for`], with the model's earlier reasoning for a service that
 /// takes it back.
 fn request_body(req: &TurnRequest, dialect: Dialect, service: Service) -> Value {
@@ -545,7 +564,14 @@ fn request_body(req: &TurnRequest, dialect: Dialect, service: Service) -> Value 
         messages.push(json!({ "role": "system", "content": req.system }));
     }
 
+    // Pictures that tools returned. A tool's message holds text only on this
+    // wire, and the results of one turn must follow each other, so they come
+    // as a message behind the last of these.
+    let mut pictures: Vec<Value> = Vec::new();
     for message in &req.messages {
+        if message.role != Role::Tool {
+            messages.extend(shown_by_tools(&mut pictures));
+        }
         match message.role {
             Role::User => {
                 // Multimodal (Phase 7): attachments become content parts —
@@ -557,12 +583,7 @@ fn request_body(req: &TurnRequest, dialect: Dialect, service: Service) -> Value 
                     for attachment in &message.attachments {
                         match attachment {
                             teumi_core::Attachment::Image { media_type, data } => {
-                                parts.push(json!({
-                                    "type": "image_url",
-                                    "image_url": {
-                                        "url": format!("data:{media_type};base64,{data}")
-                                    }
-                                }));
+                                parts.push(image_part(media_type, data));
                             }
                             teumi_core::Attachment::Document { name, text } => {
                                 parts.push(json!({
@@ -584,6 +605,11 @@ fn request_body(req: &TurnRequest, dialect: Dialect, service: Service) -> Value 
                     "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
                     "content": message.content,
                 }));
+                for attachment in &message.attachments {
+                    if let teumi_core::Attachment::Image { media_type, data } = attachment {
+                        pictures.push(image_part(media_type, data));
+                    }
+                }
             }
             Role::Assistant => {
                 let mut message_json = json!({ "role": "assistant", "content": message.content });
@@ -612,6 +638,7 @@ fn request_body(req: &TurnRequest, dialect: Dialect, service: Service) -> Value 
             }
         }
     }
+    messages.extend(shown_by_tools(&mut pictures));
 
     let mut body = json!({
         "model": req.model,
@@ -1006,6 +1033,35 @@ mod tests {
         );
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[1]["text"], "describe");
+    }
+
+    #[test]
+    fn pictures_of_tools_come_behind_the_last_result_of_the_turn() {
+        let mut outcome = ToolOutcome::ok("the screen");
+        outcome.pictures = vec![teumi_core::Attachment::Image {
+            media_type: "image/jpeg".into(),
+            data: "QUJD".into(),
+        }];
+        let mut req = sample_request();
+        req.messages = vec![
+            Message::tool_result("c1", &outcome),
+            Message::tool_result("c2", &ToolOutcome::ok("plain")),
+            Message::assistant("I see"),
+        ];
+        let body = build_body(&req);
+        let all = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = all.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert!(
+            roles.ends_with(&["tool", "tool", "user", "assistant"]),
+            "{roles:?}"
+        );
+        let shown = &all[all.len() - 2]["content"];
+        assert_eq!(shown[1]["image_url"]["url"], "data:image/jpeg;base64,QUJD");
+
+        req.messages.truncate(1);
+        let body = build_body(&req);
+        let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+        assert_eq!(last["role"], "user", "{last}");
     }
 
     #[test]

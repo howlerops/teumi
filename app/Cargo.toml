@@ -19,10 +19,10 @@ name = "teumi-app-tui"
 path = "src/bin/teumi-app-tui.rs"
 
 [dependencies]
-nsh-core = "=0.6.0"
+nsh-core = "=0.12.0"
 # The shadcn-style components (src/ui.rs) take their behaviour from nsh_base;
 # default features stay off (editor, highlight, term, plot are not needed here).
-nsh-base = { version = "=0.6.0", default-features = false }
+nsh-base = { version = "=0.12.0", default-features = false }
 # No JavaScript engine (spikes/nsh-tui/RESULTS.md, Follow-up S2b).
 teumi-mobile-core = { path = "../mobile/rust-core", version = "0.1.23" }
 teumi-view = { path = "../crates/teumi-view", version = "0.1.23" }
@@ -41,7 +41,7 @@ unicode-segmentation = "1"
 
 # Terminal host only (the web build must not link any of these).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-nsh-platform-tui = { version = "=0.6.0", features = ["run-app"] }
+nsh-platform-tui = { version = "=0.12.0", default-features = false, features = ["run-app"] }
 # @file completion walks the workspace: .gitignore respect for free (the
 # same crate and version as the teumi root workspace).
 ignore = "0.4"
@@ -60,7 +60,7 @@ signal-hook = "0.3"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Window", "Location", "console", "Document", "EventTarget", "KeyboardEvent", "Element", "Node", "HtmlCollection", "Range", "Selection", "Navigator", "Clipboard", "Headers", "RequestInit", "RequestCredentials", "Response", "WheelEvent", "TouchEvent", "TouchList", "Touch", "Event", "File", "FileList", "HtmlElement", "HtmlInputElement", "Storage"] }
+web-sys = { version = "0.3", features = ["Window", "Location", "console", "Document", "EventTarget", "KeyboardEvent", "Element", "Node", "NodeList", "HtmlCollection", "Range", "Selection", "Navigator", "Clipboard", "Headers", "RequestInit", "RequestCredentials", "Response", "WheelEvent", "TouchEvent", "TouchList", "Touch", "Event", "File", "FileList", "HtmlElement", "HtmlInputElement", "Storage"] }
 
 [profile.release]
 # Size-optimised, as measured in spikes/nsh-tui/RESULTS.md (Follow-up S2c).

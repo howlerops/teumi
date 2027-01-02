@@ -45,6 +45,7 @@ Sub-agents | Four come with it. Add your own with one file.
 /fork | Try another way and keep the first one.
 /sessions | Every session is saved. Name them, pin them, pick one up again.
 /handoff | A fresh session that starts from a summary of this one.
+/move | The chat goes on in another folder, with all it knows.
 /compact | Sum up a long conversation and keep the details you name.
 /export | Save the session as a file.
 

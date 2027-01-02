@@ -47,6 +47,7 @@ pub(crate) mod lockfile;
 pub mod mcp_set;
 pub mod memory;
 pub mod mock_script;
+pub mod moving;
 pub mod other_agents;
 pub mod output_styles;
 pub mod parallel;
@@ -59,6 +60,7 @@ pub mod review;
 pub mod rewind;
 pub mod rules;
 pub mod sandbox;
+pub mod screen;
 pub mod secrets;
 mod shell_class;
 mod side;
@@ -107,6 +109,7 @@ pub enum Error {
 pub use teumi_types::branch;
 pub use teumi_types::brand;
 pub use teumi_types::closing;
+pub use teumi_types::folder;
 pub use teumi_types::instances;
 pub use teumi_types::{
     replayable_blocks, AccountSeen, AgentState, Attachment, BackgroundJob, Effort, ForkOrigin,
@@ -148,6 +151,11 @@ pub trait Tool: Send + Sync {
     /// Execute the tool. Errors mean "the tool could not run" (bug/misuse);
     /// expected failures (e.g. grep no matches) are `ToolOutcome::err`.
     async fn execute(&self, args: serde_json::Value, ctx: &ToolCtx) -> Result<ToolOutcome>;
+    /// For a tool that sees or controls the user's screen: the program that
+    /// does it. Such a call has rules of its own ([`screen`]).
+    fn screen(&self) -> Option<Arc<dyn screen::ScreenServer>> {
+        None
+    }
     /// Files (relative to the working dir) this call will rewrite, for tools
     /// whose file set is only known by searching (`replace`). The engine
     /// records a pre-mutation checkpoint for each before the call runs.
@@ -642,6 +650,16 @@ pub trait SessionStore: Send + Sync {
         let _ = (id, plan_state);
         Ok(())
     }
+    /// The folder the session works in. Default: nothing saved.
+    fn saved_folder(&self, id: SessionId) -> Option<teumi_types::folder::SessionFolder> {
+        let _ = id;
+        None
+    }
+    /// Save it, in place of what was there. Default: not kept.
+    fn save_folder(&self, id: SessionId, folder: teumi_types::folder::SessionFolder) -> Result<()> {
+        let _ = (id, folder);
+        Ok(())
+    }
     /// The messages that wait in a session, oldest first: queued ones, and
     /// ones sent into a turn that has not taken them yet. Default: none.
     fn saved_waiting(&self, id: SessionId) -> Vec<String> {
@@ -717,6 +735,15 @@ pub struct ModelChoice {
 /// embedder router (Phase 3) and the Jev adapter plug in.
 pub trait ModelSelector: Send + Sync {
     fn select(&self, req: &SelectRequest) -> ModelChoice;
+
+    /// The model for one step of a message in the main loop. `req.task` is
+    /// what the user asked and `req.action` what the step before it did. A
+    /// selector that reads the message overrides this, so that all steps of a
+    /// message run on one model: whoever reads the code also changes it, and
+    /// the prompt cache holds. Default: [`Self::select`].
+    fn select_step(&self, req: &SelectRequest) -> ModelChoice {
+        self.select(req)
+    }
 
     /// True when every selection is an explicit pin (`--model`, `--provider`,
     /// a `/model` pick or a persona's forced model). Configured
@@ -1064,6 +1091,13 @@ impl ModelSelector for LiveSelector {
         }
     }
 
+    fn select_step(&self, req: &SelectRequest) -> ModelChoice {
+        match self.live.model() {
+            Some(picked) => picked.select(req),
+            None => self.base.select_step(req),
+        }
+    }
+
     fn pinned(&self) -> bool {
         match self.live.model() {
             Some(picked) => picked.pinned(),
@@ -1207,6 +1241,8 @@ impl Drop for RunGuard {
         let mut live = run_scope().live();
         if live.get(&self.session) == Some(&self.run) {
             live.remove(&self.session);
+            drop(live);
+            screen::run_ended(self.session);
         }
     }
 }

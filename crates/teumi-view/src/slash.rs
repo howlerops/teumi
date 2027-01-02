@@ -112,6 +112,13 @@ pub const SLASH_COMMANDS: &[SlashSpec] = &[
         scope: Scope::Session,
     },
     SlashSpec {
+        name: "move",
+        usage: "/move [folder | -]",
+        about: "go on with this chat in another folder or worktree; - goes back, bare says where it is",
+        aliases: &["cd"],
+        scope: Scope::Session,
+    },
+    SlashSpec {
         name: "tasks",
         usage: "/tasks",
         about: "all that runs beside the chat: commands, work in its own copy of the folder, loops, schedules, automations; see, stop, merge, add",

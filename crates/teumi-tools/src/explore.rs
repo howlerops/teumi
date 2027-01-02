@@ -93,6 +93,7 @@ impl Tool for ExploreTool {
                     is_error: report.brief.is_empty(),
                     usage: Some(report.usage),
                     meta: Some(teumi_core::subagent::spend_meta(&report)),
+                    pictures: Vec::new(),
                 })
             }
             Err(e) => {
@@ -105,6 +106,7 @@ impl Tool for ExploreTool {
                         is_error: true,
                         usage: Some(spent.usage),
                         meta: Some(spent.meta()),
+                        pictures: Vec::new(),
                     }),
                     None => Err(error),
                 }

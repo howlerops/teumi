@@ -97,7 +97,7 @@ sh cloud/bridge/scripts/deploy.sh      # https://bridge.howlerops.com (also http
 sh cloud/bridge/scripts/deploy.sh --dry-run   # everything but the deploy
 ```
 
-The script brings its own pinned toolchain where yours differs (nsh 0.6,
+The script brings its own pinned toolchain where yours differs (nsh 0.12,
 wasm-bindgen 0.2.130, the wasm32 Rust target; on macOS it needs Homebrew LLVM,
 `brew install llvm`, because Apple clang cannot target wasm32), cached under
 `~/.cache/teumi-deploy`, without replacing anything you have installed. It

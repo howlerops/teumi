@@ -608,7 +608,7 @@ impl RemoteClient {
             st.vm.sessions.clear();
             // The next welcome carries this server's list; until then no
             // project command is known (unknown `/word`s stay local).
-            st.vm.project_commands.clear();
+            st.vm.set_server_commands(Vec::new());
             st.vm.pending_approvals.clear();
         }
         let _ = self.shared.closed_tx.send(false);
@@ -1531,12 +1531,14 @@ impl RemoteClient {
     /// Create a task: a new session in a dedicated worktree/branch off
     /// `base` (the reply adopts the new session).
     pub fn create_task(&self, title: &str, base: Option<&str>) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
         self.explicit_session();
         self.send_frame(Frame::request(
             self.next_request_id(),
             Payload::CreateTask {
                 title: title.into(),
                 base: base.map(Into::into),
+                session_id,
             },
         ))
     }
@@ -1583,9 +1585,10 @@ impl RemoteClient {
     /// Request the configured personas for the persona picker; the rows
     /// land in `state().personas`, the current one marked.
     pub fn request_personas(&self) -> Result<(), ClientError> {
+        let session_id = self.shared.state.lock().unwrap().vm.session_id;
         self.send_frame(Frame::request(
             self.next_request_id(),
-            Payload::PersonasReq {},
+            Payload::PersonasReq { session_id },
         ))
     }
 
@@ -1859,6 +1862,15 @@ impl RemoteClient {
         self.send_frame(Frame::request(
             self.next_request_id(),
             Payload::Handoff { session_id, focus },
+        ))
+    }
+
+    /// Move the session to another folder (`/move`), or ask where it is with
+    /// an empty one. The answer is a note, and a fresh snapshot after a move.
+    pub fn move_session(&self, session_id: Uuid, folder: String) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::MoveSession { session_id, folder },
         ))
     }
 
@@ -2190,7 +2202,7 @@ async fn establish(
                     let mut st = shared.state.lock().unwrap();
                     st.vm.connection = crate::view::ConnectionState::Connected;
                     st.vm.server_version = welcome.server_version;
-                    st.vm.project_commands = welcome.commands;
+                    st.vm.set_server_commands(welcome.commands);
                     starting_mode(&mut st.vm, welcome.approval_mode);
                     true
                 }
@@ -2506,7 +2518,10 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
                 vm.side.waiting = None;
                 vm.server_version = server_version;
                 starting_mode(vm, approval_mode);
-                vm.project_commands = teumi_protocol::client::command_list(commands, command_rows);
+                vm.set_server_commands(teumi_protocol::client::command_list(
+                    commands,
+                    command_rows,
+                ));
             }
         }
         Payload::Snapshot {
@@ -2633,7 +2648,10 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             command_rows,
         } => {
             vm.skills = skills;
-            vm.project_commands = command_rows;
+            match vm.own_commands {
+                true => vm.project_commands = command_rows,
+                false => vm.set_server_commands(command_rows),
+            }
         }
         Payload::Rules { rows, draft, text } => {
             vm.house_rules = Some(rows);
@@ -2651,7 +2669,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         } => {
             vm.sync = Some(rows);
             vm.sync_said = text.unwrap_or_default();
-            vm.project_commands = command_rows;
+            vm.set_server_commands(command_rows);
         }
         Payload::RewindPoints { session_id, points } => {
             if vm.session_id == Some(session_id) {
@@ -2666,6 +2684,17 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
             if vm.session_id == Some(session_id) {
                 vm.last_note = Some(text);
                 *rewind_prompt = prompt;
+            }
+        }
+        Payload::SessionMoved {
+            session_id, text, ..
+        } => {
+            // After a move the conversation ends with the same line.
+            let shown = vm.history.last().is_some_and(
+                |row| matches!(&row.entry, TranscriptEntry::Note { text: last } if *last == text),
+            );
+            if vm.session_id == Some(session_id) && !shown {
+                vm.last_note = Some(text);
             }
         }
         Payload::BtwAnswer {
@@ -2772,7 +2801,7 @@ fn fold_frame(shared: &Shared, frame: Frame) -> Option<Uuid> {
         }
         Payload::PauseChanged { paused } => vm.paused = paused,
         Payload::Reloaded { text, command_rows } => {
-            vm.project_commands = command_rows;
+            vm.set_server_commands(command_rows);
             vm.last_note = Some(text);
         }
         // A task creation adopts the fresh session (the desktop does the

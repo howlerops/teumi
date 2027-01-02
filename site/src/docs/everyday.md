@@ -59,6 +59,18 @@ Models can only hold so much. When a conversation gets long, Teumi sums up the o
 - `/compact the date bug` sums up now and keeps the details you name. Of a long paste it keeps the beginning and the end, and Teumi can read the rest in a file.
 - `/handoff` starts a fresh session from a summary of this one. Its loop, goal and plan go along.
 
+## Go on in another folder
+
+`/move` takes the chat to another folder, with the whole conversation. Teumi tells the model, so the paths from before don't mislead it.
+
+```text In Teumi
+/move ../my-app-fix
+```
+
+- A work tree of the same repository gets everything: what you allowed, the plan, the goal and a loop.
+- Another project starts like a new chat there. It reads that project's rules, and what you had allowed in this chat and its secrets stay behind.
+- `/move -` goes back, and `/move` alone says where the chat is.
+
 ## The side panel
 
 {{shot:panel}}

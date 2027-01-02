@@ -114,6 +114,8 @@ mod terminal {
             alt: m.contains(M::ALT),
             shift: m.contains(M::SHIFT),
             cmd: m.contains(M::SUPER),
+            // A terminal sends the character AltGr types, not the key.
+            alt_graph: false,
         };
         Input::Key { key: name, modifiers, release: false }
     }

@@ -144,6 +144,13 @@ pub const LOCAL: &[Entry] = &[
         usage: Cow::Borrowed("/browser [on | chrome | playwright | off]"),
         about: Cow::Borrowed("give the agent a browser: your own Chrome first"),
     },
+    Entry {
+        name: Cow::Borrowed("computer"),
+        usage: Cow::Borrowed("/computer [on | off]"),
+        about: Cow::Borrowed(
+            "let the agent see and use this computer's screen; it asks you in each run",
+        ),
+    },
 ];
 
 /// The app's own commands for this target: [`LOCAL`], the shared crate's
@@ -249,8 +256,8 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "This chat",
         &[
-            "btw", "todo", "build", "pause", "retry", "recap", "handoff", "fork", "copy", "export",
-            "rename", "pin", "context", "clear",
+            "btw", "todo", "build", "pause", "retry", "recap", "handoff", "fork", "move", "copy",
+            "export", "rename", "pin", "context", "clear",
         ],
     ),
     (
@@ -272,8 +279,8 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "What it knows",
         &[
-            "init", "memory", "rules", "skills", "learn", "mcp", "browser", "secret", "sync",
-            "reload",
+            "init", "memory", "rules", "skills", "learn", "mcp", "browser", "computer", "secret",
+            "sync", "reload",
         ],
     ),
     (
@@ -615,6 +622,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "loop" => UiAction::Timer(true, args.to_string()),
         "schedule" => UiAction::Timer(false, args.to_string()),
         "recap" => UiAction::Recap,
+        "move" | "cd" => UiAction::Move(args.to_string()),
         "handoff" => UiAction::Handoff((!args.is_empty()).then(|| args.to_string())),
         "pause" => UiAction::Pause,
         // Skills the engine expands from the typed line.
@@ -641,6 +649,7 @@ pub fn run_with(line: &str, commands: &[CommandWire]) -> UiAction {
         "sync" | "import" => UiAction::Nav(NavStep::OpenPicker(PickerKind::Sync)),
         "reload" => UiAction::Reload,
         "browser" => UiAction::Mcp(McpAction::Browser, args.to_string()),
+        "computer" => UiAction::Mcp(McpAction::Computer, args.to_string()),
         "mcp" => {
             let (what, name) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
             let act = |action| UiAction::Mcp(action, name.trim().to_string());
@@ -893,6 +902,7 @@ mod tests {
         assert_eq!(run("/mcp login  jira"), UiAction::Mcp(McpAction::Login, "jira".into()));
         assert_eq!(run("/mcp reconnect"), UiAction::Mcp(McpAction::Reconnect, "".into()));
         assert_eq!(run("/browser on"), UiAction::Mcp(McpAction::Browser, "on".into()));
+        assert_eq!(run("/computer off"), UiAction::Mcp(McpAction::Computer, "off".into()));
     }
 
     #[test]
@@ -1117,6 +1127,9 @@ mod tests {
         assert!(matches!(run("/subtask"), UiAction::Notice(_)));
         assert_eq!(run("/handoff"), UiAction::Handoff(None));
         assert_eq!(run("/handoff the UI"), UiAction::Handoff(Some("the UI".into())));
+        assert_eq!(run("/move ../my app"), UiAction::Move("../my app".into()));
+        assert_eq!(run("/cd -"), UiAction::Move("-".into()));
+        assert_eq!(run("/move"), UiAction::Move(String::new()));
         assert_eq!(run("/pause"), UiAction::Pause);
         assert_eq!(run("/remote-control ws://x"), UiAction::RemoteControl("ws://x".into()));
         assert_eq!(run("/automations"), UiAction::Nav(NavStep::Open(Screen::Tasks)));
@@ -1136,7 +1149,7 @@ mod tests {
         let names: Vec<String> =
             suggestions_for("/co").iter().map(|e| e.name.to_string()).collect();
         // The names first, then /review (code-review) and /usage (cost).
-        assert_eq!(names, vec!["compact", "copy", "context", "review", "usage"]);
+        assert_eq!(names, vec!["compact", "copy", "context", "computer", "review", "usage"]);
         assert_eq!(complete_text("model"), "/model ");
         assert_eq!(complete_text("help"), "/help");
     }

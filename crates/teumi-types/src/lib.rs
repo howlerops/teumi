@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub mod branch;
 pub mod brand;
 pub mod closing;
+pub mod folder;
 pub mod goal;
 pub mod instances;
 pub mod model_names;
@@ -126,7 +127,8 @@ impl SessionEvent {
     }
 }
 
-/// A multimodal attachment on a user message (Phase 7).
+/// A multimodal attachment on a user message (Phase 7), or a picture a tool
+/// returned.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Attachment {
@@ -179,7 +181,7 @@ impl Message {
             content: outcome.content.clone(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
-            attachments: Vec::new(),
+            attachments: outcome.pictures.clone(),
             provider_blocks: Vec::new(),
         }
     }
@@ -253,6 +255,11 @@ pub struct ToolOutcome {
     /// turn end. Tools that have nothing to report leave it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
+    /// Pictures the tool returned, such as one of the screen. They go to the
+    /// model with the result while the run goes on, and nowhere else: not
+    /// into the log, and not to a client.
+    #[serde(skip)]
+    pub pictures: Vec<Attachment>,
 }
 
 impl ToolOutcome {
@@ -262,6 +269,7 @@ impl ToolOutcome {
             is_error: false,
             usage: None,
             meta: None,
+            pictures: Vec::new(),
         }
     }
     pub fn err(content: impl Into<String>) -> Self {
@@ -270,6 +278,7 @@ impl ToolOutcome {
             is_error: true,
             usage: None,
             meta: None,
+            pictures: Vec::new(),
         }
     }
 }
@@ -415,6 +424,10 @@ pub struct SessionMeta {
     /// it is a chat of theirs too from then on. See [`SessionMeta::is_chat`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken_over: bool,
+    /// The folder it works in (additive), see [`folder`]. Absent for a
+    /// session of an older version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<folder::SessionFolder>,
 }
 
 /// How far a session is with planning. Kept with it, so that it still holds
@@ -677,6 +690,19 @@ pub enum SessionEvent {
     /// the end of the turn; logs without it name the files alone, as before.
     Changes {
         files: Vec<ChangedFile>,
+    },
+    /// The chat goes on in another folder (additive): the user moved it
+    /// (`/move`), or it was opened in another one. Paths before this are from
+    /// `from` on, those after it from `to` on; see [`folder`]. `note` is what
+    /// the model is told. Clients fold it as one transcript note: `text`, or
+    /// without it where the chat is now.
+    Moved {
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        text: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
     },
 }
 
@@ -1019,6 +1045,9 @@ pub enum ToolActivity {
     /// A background shell command started or settled (see
     /// [`BackgroundJob`]). Not a swarm-row or tool-strip change.
     Job { job: BackgroundJob },
+    /// The run took the user's screen, through the MCP server named, or let go
+    /// of it (`None`). UI effect: a warning in the status line while it has it.
+    Screen { server: Option<String> },
 }
 
 /// How a background shell command stands.

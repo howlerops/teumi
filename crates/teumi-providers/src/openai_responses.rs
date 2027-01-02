@@ -475,6 +475,28 @@ fn debug_dump_request(provider_id: &str, body: &Value) {
     }
 }
 
+fn input_image(media_type: &str, data: &str) -> Value {
+    json!({
+        "type": "input_image",
+        "image_url": format!("data:{media_type};base64,{data}"),
+    })
+}
+
+/// What a tool returned: its text, or a list of that and the pictures.
+fn result_output(message: &teumi_core::Message) -> Value {
+    let pictures = message.attachments.iter().filter_map(|a| match a {
+        teumi_core::Attachment::Image { media_type, data } => Some(input_image(media_type, data)),
+        teumi_core::Attachment::Document { .. } => None,
+    });
+    let pictures: Vec<Value> = pictures.collect();
+    if pictures.is_empty() {
+        return json!(message.content);
+    }
+    let mut parts = vec![json!({"type": "input_text", "text": message.content})];
+    parts.extend(pictures);
+    Value::Array(parts)
+}
+
 /// Map a [`TurnRequest`] to the Responses API body shape for `provider_id`:
 /// `instructions` carries the system prompt and the transcript becomes typed
 /// `input` items (message / function_call / function_call_output). Reasoning
@@ -506,10 +528,7 @@ fn build_body_as(req: &TurnRequest, provider_id: &str, account: Option<&str>) ->
                 for attachment in &message.attachments {
                     match attachment {
                         teumi_core::Attachment::Image { media_type, data } => {
-                            content.push(json!({
-                                "type": "input_image",
-                                "image_url": format!("data:{media_type};base64,{data}"),
-                            }));
+                            content.push(input_image(media_type, data));
                         }
                         teumi_core::Attachment::Document { name, text } => {
                             content.push(json!({
@@ -556,7 +575,7 @@ fn build_body_as(req: &TurnRequest, provider_id: &str, account: Option<&str>) ->
             Role::Tool => input.push(json!({
                 "type": "function_call_output",
                 "call_id": message.tool_call_id.clone().unwrap_or_default(),
-                "output": message.content,
+                "output": result_output(message),
             })),
         }
     }
@@ -1362,6 +1381,25 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("[Attached document: notes.txt]"));
+    }
+
+    #[test]
+    fn a_picture_a_tool_returned_is_in_its_output() {
+        let mut outcome = teumi_core::ToolOutcome::ok("the screen");
+        outcome.pictures = vec![teumi_core::Attachment::Image {
+            media_type: "image/jpeg".into(),
+            data: "QUJD".into(),
+        }];
+        let mut req = request();
+        req.messages = vec![
+            Message::tool_result("c1", &outcome),
+            Message::tool_result("c2", &teumi_core::ToolOutcome::ok("plain")),
+        ];
+        let body = build_body(&req);
+        let output = &body["input"][0]["output"];
+        assert_eq!(output[0]["text"], "the screen");
+        assert_eq!(output[1]["image_url"], "data:image/jpeg;base64,QUJD");
+        assert_eq!(body["input"][1]["output"], "plain");
     }
 
     #[test]

@@ -44,6 +44,24 @@ pub fn folder_in(tree: &Path, dir: &Path) -> PathBuf {
     inside().unwrap_or_else(|| tree.to_path_buf())
 }
 
+/// Every work tree of the repository `dir` is in, the main one first. None
+/// outside a repository, or without git.
+pub async fn list(dir: &Path) -> Vec<PathBuf> {
+    let mut git = git(dir);
+    git.args(["worktree", "list", "--porcelain"])
+        .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(3), git.output()).await
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .filter(|tree| tree.is_dir())
+        .collect()
+}
+
 /// The directories that can hold worktrees of `main`: `.teumi/worktrees`
 /// (where new ones go) and the pre-rename `.modron/worktrees`.
 pub fn worktree_roots(main: &Path) -> [PathBuf; 2] {

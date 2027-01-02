@@ -340,6 +340,8 @@ pub enum UiAction {
     /// session, or lets it go on.
     Recap,
     Handoff(Option<String>),
+    /// `/move [folder]`: the chat goes on there; empty asks where it is.
+    Move(String),
     Subtask(String),
     /// Publish a file of the project as a page.
     ShareFile(String),
@@ -578,6 +580,8 @@ impl UiAction {
 fn decision_keys(options: usize) -> &'static [&'static str] {
     if options > 4 {
         &["y", "a", "s", "c", "n"]
+    } else if options == 2 {
+        &["y", "n"]
     } else {
         &["y", "a", "s", "n"]
     }
@@ -1946,18 +1950,27 @@ impl Model {
                 terminal_turns(transcript_lines(&s.history), &s.history)
             },
             streaming: shown(&s.streaming_text),
-            approval: s.pending_approval.as_ref().map(|p| Approval {
-                request_id: p.request_id.clone(),
-                decisions: p.options.iter().map(|o| o.decision).collect(),
-                tool: p.tool.clone(),
-                args_summary: p.args_summary.clone(),
-                labels: p.options.iter().map(|o| o.label.clone()).collect(),
-                preview: teumi_mobile_core::view::approval_preview(
-                    &p.tool,
-                    &p.arguments,
-                    PREVIEW_SLOTS,
-                ),
-                hint: approval_hint(p.deadline_ms, unix_ms_now()),
+            approval: s.pending_approval.as_ref().map(|p| {
+                let preview =
+                    teumi_mobile_core::view::approval_preview(&p.tool, &p.arguments, PREVIEW_SLOTS);
+                // What a yes to the screen means takes the place of the
+                // call, which has no name a person knows.
+                let screen = p.tool == teumi_view::USE_SCREEN;
+                Approval {
+                    request_id: p.request_id.clone(),
+                    decisions: p.options.iter().map(|o| o.decision).collect(),
+                    tool: match screen {
+                        true => teumi_mobile_core::ask::ask_title(&p.tool, &p.arguments),
+                        false => p.tool.clone(),
+                    },
+                    args_summary: match screen {
+                        true => preview.join(" "),
+                        false => p.args_summary.clone(),
+                    },
+                    labels: p.options.iter().map(|o| o.label.clone()).collect(),
+                    preview: if screen { Vec::new() } else { preview },
+                    hint: approval_hint(p.deadline_ms, unix_ms_now()),
+                }
             }),
             queued: s.queued.clone(),
             pending_steers: s.pending_steers.clone(),
@@ -2052,11 +2065,19 @@ fn git_branch(_dir: &str) -> Option<String> {
     None
 }
 
-/// The folder the current session runs in, from its row in the session
-/// list (the server's working dir), with the home directory as `~`.
-fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
+/// The folder the current session runs in. An older server says it only in the
+/// session list.
+fn session_dir(s: &ViewModelSnapshot) -> Option<&str> {
     let id = s.session_id?;
-    let dir = s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()?;
+    if s.folder.is_some() {
+        return s.folder.as_deref();
+    }
+    s.sessions.iter().find(|m| m.id == id)?.working_dir.as_deref()
+}
+
+/// [`session_dir`] with the home directory as `~`.
+fn session_folder(s: &ViewModelSnapshot) -> Option<String> {
+    let dir = session_dir(s)?;
     let home = std::env::var("HOME").ok();
     Some(teumi_mobile_core::view::display_folder(dir, home.as_deref()))
 }
@@ -2638,6 +2659,8 @@ impl Host {
             self.watch_turn(snapshot, now);
         }
         self.raw = Some(snapshot.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::files::set_root(session_dir(snapshot));
         slash::set_project_commands(&snapshot.project_commands);
         let shown = self.presented(snapshot);
         self.nav.observe(&shown);
@@ -3712,6 +3735,7 @@ impl Terminal {
             shown.session_id.and_then(|id| shown.sessions.iter().find(|meta| meta.id == id));
         // A new session is not in the list yet: it works where the app does.
         let dir = match listed {
+            _ if shown.folder.is_some() => shown.folder.clone(),
             Some(meta) => meta.working_dir.clone(),
             None => self.home.clone(),
         };
@@ -5275,7 +5299,7 @@ fn approval_strip(model: Signal<Model>, actions: UnboundedSender<UiAction>) -> i
 }
 
 /// One place on the approval prompt. The options come in protocol order and
-/// a call may offer five instead of four, so each place finds its own.
+/// a call may offer five instead of four, or two, so each place finds its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApprovalSlot {
     Once,
@@ -5291,8 +5315,8 @@ impl ApprovalSlot {
     pub(crate) fn index(self, labels: &[String]) -> Option<usize> {
         match self {
             ApprovalSlot::Once => Some(0),
-            ApprovalSlot::All => Some(1),
-            ApprovalSlot::Tool => Some(2),
+            ApprovalSlot::All => (labels.len() > 2).then_some(1),
+            ApprovalSlot::Tool => (labels.len() > 3).then_some(2),
             ApprovalSlot::Command => (labels.len() > 4).then_some(3),
             ApprovalSlot::Deny => labels.len().checked_sub(1),
         }
@@ -5301,9 +5325,12 @@ impl ApprovalSlot {
 
 /// Whether the pending approval offers to remember its command.
 pub(crate) fn offers_command(model: Signal<Model>) -> bool {
-    model.with(|m| {
-        m.approval.as_ref().is_some_and(|a| ApprovalSlot::Command.index(&a.labels).is_some())
-    })
+    offers(model, ApprovalSlot::Command)
+}
+
+/// Whether the pending approval has an option at this place.
+pub(crate) fn offers(model: Signal<Model>, slot: ApprovalSlot) -> bool {
+    model.with(|m| m.approval.as_ref().is_some_and(|a| slot.index(&a.labels).is_some()))
 }
 
 /// The hint row of an approval: the steer hint, then the time left when the
@@ -5594,7 +5621,7 @@ pub fn screen(
         })
         .on_submit(move |s: &str| on_submit(s));
     let cell_actions = actions.clone();
-    let list = virtual_list(
+    let list = list(
         move || model.with(|m| m.lines.len()),
         move |at: Position| -> AnyElement {
             if WEB_CONTROLS {
@@ -6489,6 +6516,13 @@ mod tests {
     fn an_approval_key_beyond_the_option_count_is_the_composers() {
         let _serial = super::tests::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(route_key(Key::Char('s'), false, false, approval(2), ""), composer());
+        // The question for the screen has a yes and a no.
+        assert_eq!(route_key(Key::Char('a'), false, false, approval(2), ""), composer());
+        assert_eq!(route_key(Key::Char('n'), false, false, approval(2), ""), Routed::Decide(1));
+        let labels = ["yes", "no"].map(String::from);
+        let places = [ApprovalSlot::Once, ApprovalSlot::All, ApprovalSlot::Tool];
+        assert_eq!(places.map(|p| p.index(&labels)), [Some(0), None, None]);
+        assert_eq!(ApprovalSlot::Deny.index(&labels), Some(1));
     }
 
     #[test]
