@@ -199,9 +199,8 @@ digest, so a release still needs no Mac:
 - **Hardened runtime.** Apple asks for it. It forbids code made at run time,
   libraries from others and a debugger. Teumi does none of that, so there are no
   exceptions (entitlements). What it starts, such as the shell, tool servers and
-  the recorder of `/voice`, runs under its own rules. One thing changes: macOS
-  takes `DYLD_*` variables of the shell away from such a program, so a tool
-  server that needs one gets it in its own `env`.
+  the recorder of `/voice`, runs under its own rules and keeps the variables of
+  the shell, `DYLD_*` too.
 - **Checked by Apple.** Usually in minutes. Apple's answer, a ticket for each
   program, cannot be attached to a bare program or a `.tar.gz`. It stays with
   Apple, and a Mac looks it up when it first starts a program with a browser's
