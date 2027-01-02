@@ -7,7 +7,7 @@
 # The files go on a draft first. A draft has no tag and only maintainers see
 # it, so the tag, the release and "latest" appear together, with everything on
 # it. Safe to run again: a draft left by a run that failed is replaced.
-# SIGN_ONLY=true adds the signature to a release that is there already.
+# SIGN_ONLY=true does it for a release that is there already, put there by hand.
 # Needs gh (GH_TOKEN with contents: write, GH_REPO).
 set -eu
 
@@ -16,8 +16,22 @@ TAG=$1 COMMIT=$2 DIR=$3
 NOTES="docs/releases/$TAG.md"
 [ -f "$NOTES" ] || NOTES=
 
+# A run can wait for Apple for days and then go on.
+LATEST="$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
+if [ "$(printf '%s\n' "$LATEST" "$TAG" | sort -V | tail -n 1)" != "$TAG" ]; then
+    echo "::error::$LATEST is out, and $TAG is older"; exit 1
+fi
+
 if [ "${SIGN_ONLY:-}" = true ]; then
-    # The signature first: SHA256SUMS makes the release installable.
+    # Somebody may have installed these files: others never take their place.
+    FILES="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+    if echo "$FILES" | grep -qx SHA256SUMS; then
+        gh release download "$TAG" --pattern SHA256SUMS --output - | cmp -s - "$DIR/SHA256SUMS" || {
+            echo "::error::$TAG is out already, with other files"; exit 1; }
+    fi
+    # The macOS archives got Apple's signature on the way here. SHA256SUMS comes
+    # last: it makes the release installable.
+    gh release upload "$TAG" "$DIR"/*-apple-darwin.tar.gz "$DIR"/*-apple-darwin.tar.gz.sha256 --clobber
     gh release upload "$TAG" "$DIR/SHA256SUMS.sig" "$DIR/SHA256SUMS" --clobber
     gh release edit "$TAG" --draft=false --latest ${NOTES:+--notes-file "$NOTES"}
     exit 0
