@@ -542,6 +542,8 @@ pub struct SessionHandle {
     failed: Mutex<Option<String>>,
     /// When the rate limit that stopped a run ends, as the provider said.
     limit_ends: Mutex<Option<u64>>,
+    /// The account of each provider that answered here last.
+    accounts: Mutex<teumi_core::AccountSeen>,
     /// Mirror of the run slot's occupancy, written under the slot lock, so
     /// [`live_state`](Self::live_state) reads it without taking the slot
     /// (the snapshot holds the seq lock and must not nest under the slot).
@@ -1023,6 +1025,14 @@ impl SessionHandle {
     /// Delta sink: convert to the wire form, buffer the streaming state,
     /// clear buffers on `Done` (the per-turn boundary), publish.
     pub fn on_stream_delta(&self, delta: StreamDelta) {
+        // An account of the provider's that answers in place of another one is
+        // a line of its own, which stays.
+        if let Some(text) = lock(&self.accounts).line(&delta) {
+            let mut seq = lock(&self.seq);
+            if !self.stopped_locked(&seq) {
+                self.publish_locked(&mut seq, Payload::Note { text });
+            }
+        }
         // Buffer mutation and publish share one seq scope (see snapshot_point).
         match WireDelta::from_core(&delta) {
             Some(WireDelta::Text { text }) => {
@@ -3079,6 +3089,7 @@ impl SessionHub {
             stuck: AtomicBool::new(false),
             failed: Mutex::new(None),
             limit_ends: Mutex::new(None),
+            accounts: Mutex::default(),
             busy: AtomicBool::new(false),
             deleting: AtomicBool::new(false),
             rewinding: AtomicBool::new(false),
@@ -4389,6 +4400,7 @@ mod tests {
                 "thinking": "private",
                 "signature": "SIG-LIVE-ONLY"
             }),
+            account: None,
         }];
         let event = SessionEvent::Message {
             parent_id: None,

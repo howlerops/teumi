@@ -189,6 +189,7 @@ impl Reasoning {
             kind: kind.into(),
             index: 0,
             payload,
+            account: None,
         })
     }
 }

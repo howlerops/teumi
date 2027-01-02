@@ -1922,8 +1922,8 @@ pub struct PendingApproval {
 // ---------------------------------------------------------------------------
 
 /// Mirror of core `StreamDelta` minus `ToolCallReady` (engine-internal;
-/// sinks never see it) and `ToolCallBegun` (no client of this protocol shows
-/// it).
+/// sinks never see it), `ToolCallBegun` (no client of this protocol shows
+/// it) and `Account` (the server makes a `note` of it).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireDelta {
@@ -1954,7 +1954,9 @@ impl WireDelta {
         match delta {
             StreamDelta::Text(text) => Some(Self::Text { text: text.clone() }),
             StreamDelta::Reasoning(text) => Some(Self::Reasoning { text: text.clone() }),
-            StreamDelta::ToolCallReady(_) | StreamDelta::ToolCallBegun { .. } => None,
+            StreamDelta::ToolCallReady(_)
+            | StreamDelta::ToolCallBegun { .. }
+            | StreamDelta::Account { .. } => None,
             StreamDelta::Retrying {
                 retry,
                 wait_ms,

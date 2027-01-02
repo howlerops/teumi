@@ -60,7 +60,7 @@ use teumi_core::{
     estimate_tokens, CompactionPolicy, Engine, EngineConfig, ModelProvider, SessionEvent,
     SessionId, SessionStore, StreamDelta, Usage,
 };
-use teumi_providers::{provider_from_env, RetryingProvider};
+use teumi_providers::RetryingProvider;
 use teumi_server::usage::{cache_hit_column, cost_text, subagent_split, usage_row_cost, Spend};
 use teumi_store::JsonlSessionStore;
 use teumi_tools::{default_registry_with_memory, VerifyTool};
@@ -2744,6 +2744,7 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
     use std::sync::atomic::{AtomicBool, Ordering};
     // Text of the turn stands on the screen, and no line end after it.
     let shown = AtomicBool::new(false);
+    let accounts = std::sync::Mutex::new(teumi_core::AccountSeen::default());
     // Nothing draws a chart, a table or a form here: they print as markdown.
     let plain = std::sync::Mutex::new(teumi_view::gen_ui::PlainStream::default());
     let plain = move |step: &dyn Fn(&mut teumi_view::gen_ui::PlainStream) -> String| {
@@ -2757,6 +2758,12 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
         }
         StreamDelta::Reasoning(_) => {}
         StreamDelta::ToolCallReady(_) | StreamDelta::ToolCallBegun { .. } => {}
+        StreamDelta::Account { .. } => {
+            let mut accounts = accounts.lock().unwrap_or_else(|broken| broken.into_inner());
+            if let Some(line) = accounts.line(&delta) {
+                eprintln!("teumi: {line}");
+            }
+        }
         // Stderr, so piped output stays the model's text alone.
         StreamDelta::Retrying {
             retry,
@@ -2805,7 +2812,11 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
             teumi_core::credential_overlay::shared(),
             env,
         ) {
-            return Ok(Arc::new(RetryingProvider::new(Arc::new(provider))));
+            return Ok(teumi_providers::accounts::with_keys(
+                pid,
+                Arc::new(provider),
+                |name| teumi_core::brand::env_var(name),
+            ));
         }
     }
     Ok(match pid {
@@ -2814,11 +2825,13 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
             Some(scripted) => Arc::new(RetryingProvider::new(Arc::new(scripted))),
             None => Arc::new(teumi_core::testing::rich_demo_provider()),
         },
-        other => Arc::new(RetryingProvider::new(provider_from_env(other).map_err(
-            |err| {
-                anyhow::anyhow!(err.to_string()).context(format!("cannot start provider `{other}`"))
-            },
-        )?)),
+        // One account or several: see `teumi_providers::accounts`.
+        other => teumi_providers::accounts::build(other, |name| {
+            teumi_core::brand::env_var(name).filter(|value| !value.is_empty())
+        })
+        .map_err(|err| {
+            anyhow::anyhow!(err.to_string()).context(format!("cannot start provider `{other}`"))
+        })?,
     })
 }
 

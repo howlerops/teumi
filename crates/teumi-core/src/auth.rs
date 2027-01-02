@@ -117,12 +117,11 @@ pub fn oauth_capable(provider_id: &str) -> bool {
 /// Whether stored sign-in tokens exist for an OAuth-capable provider
 /// (`~/.teumi/auth/<provider>.json`).
 pub fn oauth_signed_in(provider_id: &str) -> bool {
-    let file = match provider_id {
-        "anthropic" => oauth::auth_file(),
-        "openai-compat" => oauth::chatgpt::token_file(),
-        _ => return false,
-    };
-    file.map(|p| p.exists()).unwrap_or(false)
+    match provider_id {
+        "anthropic" => oauth::auth_file().is_ok_and(|p| p.exists()),
+        "openai-compat" => crate::accounts::Store::open().is_ok_and(|store| store.any_sign_in()),
+        _ => false,
+    }
 }
 
 /// Whether a CATALOG provider id has usable credentials: an API key
@@ -261,7 +260,19 @@ pub fn set_key_in_env_file(
     env_var: &str,
     key: &str,
 ) -> std::io::Result<()> {
-    validate_env_entry(env_var, key)?;
+    replace_keys_in_env_file(path, &[env_var.to_string()], &[(env_var, key)])
+}
+
+/// Write `pairs` in place of every line that sets one of `vars`, in one step:
+/// a reader sees all of the old keys or all of the new ones.
+pub(crate) fn replace_keys_in_env_file(
+    path: &std::path::Path,
+    vars: &[String],
+    pairs: &[(&str, &str)],
+) -> std::io::Result<()> {
+    for (env_var, key) in pairs {
+        validate_env_entry(env_var, key)?;
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -273,12 +284,14 @@ pub fn set_key_in_env_file(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    let mut lines: Vec<String> = existing
-        .lines()
-        .filter(|l| !l.starts_with(&format!("export {env_var}=")))
-        .map(String::from)
-        .collect();
-    lines.push(format!("export {env_var}=\"{key}\""));
+    let set = |line: &&str| {
+        let sets = |var: &String| line.starts_with(&format!("export {var}="));
+        !vars.iter().any(sets)
+    };
+    let mut lines: Vec<String> = existing.lines().filter(set).map(String::from).collect();
+    for (env_var, key) in pairs {
+        lines.push(format!("export {env_var}=\"{key}\""));
+    }
     write_private(path, &(lines.join("\n") + "\n"))
 }
 
@@ -364,23 +377,27 @@ fn remove_credential_at(
     // other file is touched.
     let key_removed = remove_env_key_checked(env_path, info.env_var)?;
 
-    let token_path = match info.provider_id {
-        "anthropic" => Some(&tokens.anthropic),
-        "openai-compat" => Some(&tokens.openai),
-        _ => None,
+    let prefix = if key_removed {
+        "the saved key was removed, but "
+    } else {
+        ""
     };
-    let oauth_removed = match token_path {
-        Some(path) if path.exists() => {
-            std::fs::remove_file(path).map_err(|e| {
-                let prefix = if key_removed {
-                    "the saved key was removed, but "
-                } else {
-                    ""
-                };
-                format!("{prefix}cannot remove sign-in tokens: {e}")
-            })?;
+    let failed = |e: std::io::Error| format!("{prefix}cannot remove sign-in tokens: {e}");
+    // All of them: who wants to sign out of one names it (`crate::accounts`).
+    let key_removed = crate::accounts::remove_further_keys(env_path, info.env_var)
+        .map_err(|e| format!("cannot rewrite {}: {e}", env_path.display()))?
+        || key_removed;
+    let oauth_removed = match info.provider_id {
+        "anthropic" if tokens.anthropic.exists() => {
+            std::fs::remove_file(&tokens.anthropic).map_err(failed)?;
             true
         }
+        "openai-compat" => match tokens.openai.parent() {
+            Some(dir) => crate::accounts::Store::at(dir)
+                .remove_all()
+                .map_err(failed)?,
+            None => false,
+        },
         _ => false,
     };
 
@@ -795,11 +812,15 @@ pub mod discovery {
                 access_token,
                 refresh_token,
                 account_id,
-            } => chatgpt::save(&chatgpt::ChatGptAuth {
-                access_token: access_token.clone(),
-                refresh_token: refresh_token.clone(),
-                account_id: account_id.clone(),
-            }),
+            } => {
+                let auth = chatgpt::ChatGptAuth {
+                    access_token: access_token.clone(),
+                    refresh_token: refresh_token.clone(),
+                    account_id: account_id.clone(),
+                };
+                crate::accounts::Store::open()?.sign_in(&auth, None)?;
+                Ok(())
+            }
             DetectedCredentials::Anthropic {
                 access_token,
                 refresh_token,
@@ -875,10 +896,7 @@ pub mod discovery {
     }
 
     fn teumi_chatgpt_stored_in(home: &Path) -> bool {
-        crate::brand::data_dir(home)
-            .join("auth")
-            .join("openai.json")
-            .exists()
+        crate::accounts::Store::at(crate::brand::data_dir(home).join("auth")).any_sign_in()
     }
 
     fn teumi_anthropic_stored_in(home: &Path) -> bool {
@@ -2946,6 +2964,18 @@ body{background:#f7f7f8;color:#121214}
         pub const REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
         /// The Responses-API endpoint ChatGPT-plan traffic uses.
         pub const BACKEND_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+        /// `url` as it is asked. A build for tests can name a stand-in server
+        /// that takes the place of both OpenAI hosts; a release has no such
+        /// switch, so that nothing can send a token elsewhere.
+        pub fn address(url: &str) -> String {
+            #[cfg(debug_assertions)]
+            if let Some(stand_in) = crate::brand::env_var("TEUMI_TEST_CHATGPT") {
+                let path = url.splitn(4, '/').nth(3).unwrap_or_default();
+                return format!("{}/{path}", stand_in.trim_end_matches('/'));
+            }
+            url.to_string()
+        }
+
         /// User codes live ~15 minutes (the codex-rs poll cap).
         const LOGIN_TIMEOUT_SECS: u64 = 900;
 
@@ -2976,13 +3006,13 @@ body{background:#f7f7f8;color:#121214}
         /// Start the sign-in; returns the code the user enters at
         /// `verification_uri`.
         pub async fn start() -> anyhow::Result<DeviceLogin> {
-            begin_at(USERCODE_URL).await
+            begin_at(&address(USERCODE_URL)).await
         }
 
         /// Wait for the browser sign-in; returns the tokens plus the
         /// chatgpt-account-id extracted from the id token.
         pub async fn finish(login: &DeviceLogin) -> anyhow::Result<(TokenSet, String)> {
-            finish_at(POLL_URL, TOKEN_URL, login).await
+            finish_at(&address(POLL_URL), &address(TOKEN_URL), login).await
         }
 
         /// Endpoint-parameterized [`start`] (tests point it at a mock).
@@ -3123,9 +3153,7 @@ body{background:#f7f7f8;color:#121214}
         /// Signature NOT verified — the token came from the token
         /// endpoint over TLS, and we only read our own account id.
         pub fn account_id(id_token: &str) -> Option<String> {
-            let payload_b64 = id_token.split('.').nth(1)?;
-            let decoded = base64url_decode(payload_b64)?;
-            let value: Value = serde_json::from_slice(&decoded).ok()?;
+            let value = claims(id_token)?;
             if let Some(id) = value.get("chatgpt_account_id").and_then(Value::as_str) {
                 return Some(id.to_string());
             }
@@ -3134,6 +3162,13 @@ body{background:#f7f7f8;color:#121214}
                 .and_then(|auth| auth.get("chatgpt_account_id"))
                 .and_then(Value::as_str)
                 .map(String::from)
+        }
+
+        /// What a token says of itself. Its signature is NOT verified (see
+        /// [`account_id`]), and a token may be one that cannot be read.
+        pub fn claims(token: &str) -> Option<Value> {
+            let decoded = base64url_decode(token.split('.').nth(1)?)?;
+            serde_json::from_slice(&decoded).ok()
         }
 
         fn base64url_decode(data: &str) -> Option<Vec<u8>> {

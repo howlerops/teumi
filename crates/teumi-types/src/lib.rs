@@ -17,7 +17,7 @@ pub mod remember;
 pub mod secret;
 mod timestamp;
 pub mod update;
-pub use timestamp::{whole_days, Timestamp};
+pub use timestamp::{shown_time, whole_days, Timestamp};
 
 /// Session identifier (uuid v4 at creation time).
 pub type SessionId = uuid::Uuid;
@@ -66,6 +66,10 @@ pub struct ProviderBlock {
     pub kind: String,
     pub index: u32,
     pub payload: serde_json::Value,
+    /// The account that can read it, by a name that gives nothing away, where
+    /// only one can (additive; `None` in older logs: anybody is asked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl ProviderBlock {
@@ -323,8 +327,45 @@ pub enum StreamDelta {
         wait_ms: u64,
         reason: String,
     },
+    /// Which of a provider's accounts is asked for what follows; only a
+    /// provider with several sends it, before each of them. Whoever shows a run
+    /// shows `line` when it is another `account` than before ([`AccountSeen`]).
+    /// It goes to no client as it is: UI effect: a note in the conversation.
+    Account {
+        /// `chatgpt`, or the registry id of a provider with keys.
+        provider: String,
+        /// A name for the account that gives nothing of it away.
+        account: String,
+        /// It is the first in the user's order.
+        first: bool,
+        line: String,
+    },
     /// The stream terminated cleanly.
     Done,
+}
+
+/// The account that answered a run last, by provider, for the
+/// [`StreamDelta::Account`]s of the run.
+#[derive(Debug, Default)]
+pub struct AccountSeen(std::collections::HashMap<String, String>);
+
+impl AccountSeen {
+    /// The line to show for `delta`: none while nothing changes, nor for a
+    /// start on the first account.
+    pub fn line(&mut self, delta: &StreamDelta) -> Option<String> {
+        let StreamDelta::Account {
+            provider,
+            account,
+            first,
+            line,
+        } = delta
+        else {
+            return None;
+        };
+        let before = self.0.insert(provider.clone(), account.clone());
+        let moved = before.map_or(!first, |before| before != *account);
+        moved.then(|| line.clone())
+    }
 }
 
 /// A model somebody picked and the provider that serves it.
@@ -1204,6 +1245,7 @@ mod tests {
             kind: "thinking".into(),
             index,
             payload: json!({"type": "thinking", "thinking": "t", "signature": "S/+=="}),
+            account: None,
         }
     }
 

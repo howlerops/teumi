@@ -338,6 +338,7 @@ async fn run_task(
 
     // Drain notifications while the task runs.
     let notifier = tokio::spawn(async move {
+        let mut accounts = teumi_core::AccountSeen::default();
         loop {
             tokio::select! {
                 maybe_delta = delta_rx.recv() => {
@@ -349,7 +350,11 @@ async fn run_task(
                         Some(StreamDelta::Retrying { reason, .. }) => {
                             notify("retrying", Some(reason), None, None);
                         }
-                        Some(_) => {}
+                        Some(delta) => {
+                            if let Some(line) = accounts.line(&delta) {
+                                notify("note", Some(line), None, None);
+                            }
+                        }
                         None => break,
                     }
                 }

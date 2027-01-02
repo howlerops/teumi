@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub mod accounts;
 pub mod agents;
 pub mod auth;
 pub mod b64;
@@ -108,10 +109,10 @@ pub use teumi_types::brand;
 pub use teumi_types::closing;
 pub use teumi_types::instances;
 pub use teumi_types::{
-    replayable_blocks, AgentState, Attachment, BackgroundJob, Effort, ForkOrigin, JobState,
-    Message, ModelPick, ModelRoles, PlanItem, ProviderBlock, Role, RunSummary, SandboxPolicy,
-    SessionEvent, SessionId, SessionMeta, StopReason, StreamDelta, ToolActivity, ToolCall,
-    ToolOutcome, ToolSpec, ToolTiming, Usage,
+    replayable_blocks, AccountSeen, AgentState, Attachment, BackgroundJob, Effort, ForkOrigin,
+    JobState, Message, ModelPick, ModelRoles, PlanItem, ProviderBlock, Role, RunSummary,
+    SandboxPolicy, SessionEvent, SessionId, SessionMeta, StopReason, StreamDelta, ToolActivity,
+    ToolCall, ToolOutcome, ToolSpec, ToolTiming, Usage,
 };
 
 /// Context handed to a tool execution.
@@ -457,9 +458,9 @@ pub struct TurnRequest {
     /// before them, so the next turn can read the conversation from cache.
     /// `0` = every message is part of the conversation.
     pub uncached_tail: usize,
-    /// Where in a run this is: only the scripted test model
-    /// ([`mock_script`]) reads it, and it is never sent. `None` for a request
-    /// beside the turns of a run, such as a summary.
+    /// Where in a run this is, for the scripted test model ([`mock_script`])
+    /// and for the choice between several accounts. It is never sent. `None`
+    /// for a request beside the turns of a run, such as a summary.
     pub place: Option<RunPlace>,
 }
 
