@@ -12,6 +12,8 @@ This page is the one account of how Teumi is measured, every scored run so far, 
    messages, against omp, run twice. The kit is [`evals/chats/`](chats/README.md), and its README is the manual.
 5. **[Naming the choices a request leaves open](#naming-the-choices-a-request-leaves-open-dec-30-2026)** (Dec 30, 2026): one prompt line,
    tested alone and dropped.
+6. **[The model picker](#the-model-picker-jan-2-2027)** (Jan 2, 2027): how well Teumi chooses between a strong and a cheap model, without a
+   real model so far. The kit is [`evals/router/`](router/README.md).
 
 The first is the harder test, and we didn't write its tasks. Teumi was tuned on the second, and the third measures one part of it.
 The fourth asks something the others don't: whether an agent listens over several messages.
@@ -467,6 +469,70 @@ line, did each job three times, and once more with the point settled in the requ
   read all messages after the last tool call that changed a file, not only the last one.
 - **Limits:** five tiny jobs and one model. It says nothing about long tasks. The idea came from [a study](https://arxiv.org/abs/2612.46079) of the questions that
   agents ask before they start, which is another moment.
+
+## The model picker (Jan 2, 2027)
+
+**Where it stands:** the picker sends most hard work to the cheap model, and a picker that is always right would hardly be cheaper than
+the strong model alone in everyday chats. With default settings pair mode takes its place for nearly everyone, so few people meet it. No
+real model has played with it yet. The kit is [`evals/router/`](router/README.md). Main at `932db30`, Claude Opus 5.6 and Haiku 5.5.
+
+**When it answers.** Pair mode is on by default and names one model for the whole chat. Of the 298 sets of one, two or three providers a
+person can be signed in to, the picker answers in 17, all without a partner for the strong model, such as OpenAI's key with Ollama. Pair mode answers in 271 and
+ten have only one model. It also answers after `--no-pair`, and with `[router]`, `[judge]` or `[kev]` in the config, which turn pair mode off.
+
+**What it was tested with before.** `teumi router eval` has 16 short requests, and gets 16 right. One of them ("find the config parser") is also among the
+68 it learns from. Those are about Teumi's own code, in the same few forms. The test that [PLAN.md](../PLAN.md) set for the
+picker, cheaper than one model at equal quality, has no result on record.
+
+**342 messages it had never seen,** 323 of them scored. A second reader labelled them without seeing the first labels, and the two agreed on 318 of the 320
+that both had sorted into hard or easy.
+
+| Way to pick | Right | Hard work to the cheap model | Look-ups to the strong model |
+|---|---|---|---|
+| The picker as shipped | 38% | **193 of 234** | 7 of 89 |
+| Only its rules (`mode = "heuristic"`) | 31% | 221 of 234 | 3 of 89 |
+| As shipped, but the strong model when it isn't sure | 69% | 41 of 234 | 59 of 89 |
+| A better learner on the same 68 examples | 59% | 115 of 234 | 16 of 89 |
+| The same learner with about 360 examples | 79% | 26 of 234 | 41 of 89 |
+| A model as judge, with the prompt of `[judge]` | **97%** | 9 of 234 | 0 of 89 |
+| Always the strong model | 72% | 0 of 234 | 89 of 89 |
+
+- The judge's row was played by a strong model that read the messages in one go. A small one may do worse.
+- Kev couldn't be tried: its weights weren't within reach. An embedding model couldn't either, for the same reason; the two learners stand in for it.
+- On the 127 scored messages of the everyday chats alone, which weren't written for this, 85 of 109 hard ones went to the cheap model.
+
+**Why it is wrong so often.** For 232 of the 342 messages it can't tell, and then a message under 240 letters goes to the cheap model, until the chat has 50,000 tokens. From there on the
+strong one gets those (41 of 234 wrong instead of 193). "Make the upload resumable", "why is the page slow" and a "yes" to a plan all go to the
+cheap model. It drops letters outside a to z, so it knows nothing about Chinese, Japanese, Russian, Korean or Arabic.
+And the wording decides: 9 of 15 requests changed model when they began with "could you" or the like.
+
+**What happens in the middle of a message.** All 42 everyday chats, played through Teumi with a stand-in model that gives the right answers:
+
+- In 79 of 136 messages the model changed halfway. The rule looks at the step before: after reading comes the cheap model, after an edit
+  the strong one. So the cheap model made the first change in 67 of 84 messages with changes, and the strong one then ran the tests.
+- The prompt cache belongs to one model, so each change of model makes the next one read the chat from the last time it answered. With Opus and Haiku that is
+  still cheap, because Haiku's full price is half of what Opus takes for cached text. Between models at 2 to 1, where cached text costs a
+  tenth, a single look-up costs more in the cheap model than staying would.
+
+| The same requests at list price | |
+|---|---|
+| All on the strong model | $2.71 |
+| The picker as shipped | $2.02 (-25%), with 73 of 104 changes made by the cheap model |
+| A picker that is always right, look-ups only | $2.63 (**-3%**) |
+| The same with one-command jobs | $2.58 (-5%) |
+
+Look-ups are few in these chats (18 of 135 messages) and short. Were half of all messages look-ups, a perfect picker would save about 10%; at 70%, 16%.
+
+**Faults found on the way** (not fixed here):
+
+1. **A `[judge]` or `[kev]` verdict doesn't count when the picker is sure.** With `mode = "always"` it asks, and then the picker answers by its own reading again. Seen in
+   the real program: the verdict for "find the bug in parser.go" was hard work, 97% sure, and Haiku got it. This holds for 110 of the 342 messages. `mode = "heuristic"` under `[router]` avoids it.
+2. **The same goes for look-ups by helpers and for summaries,** which should run on the cheap model: 37 of the 342 would run on the strong one.
+3. **The judge is asked before every step,** always with the same message, so a message of nine steps waits nine times.
+4. **It sees only the message,** not what came before. Most of its nine mistakes are short answers such as "both" and "the second one".
+
+**What follows.** A stronger picker isn't worth much next to pair mode. One that does no harm is: one model for a whole message, and the
+cheap one only when it is sure. Whether the cheap model really fails at the hard messages is open. `evals/router/paid.sh` answers that with real models.
 
 ## Short tasks (Dec 18 to 22, 2026)
 
