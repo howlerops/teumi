@@ -102,9 +102,11 @@ mod tests {
         assert!(!items.file);
         assert_eq!(
             items.names,
-            ["compact", "copy", "context", "review", "usage"].map(String::from).to_vec()
+            ["compact", "copy", "context", "computer", "review", "usage"]
+                .map(String::from)
+                .to_vec()
         );
-        assert_eq!(items.rows.len(), 5);
+        assert_eq!(items.rows.len(), 6);
         assert!(items.rows[0].contains(" - "));
     }
 

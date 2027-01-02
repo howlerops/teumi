@@ -367,6 +367,37 @@ fn an_approval_is_a_question_with_its_answers_under_it() {
     assert!(screen.contains("Waiting for you"), "{screen}");
 }
 
+/// The screen is asked for with what a yes means. There are two answers, and
+/// `a`, which elsewhere says yes to everything, is a letter.
+#[test]
+fn the_question_for_the_screen_says_what_a_yes_means() {
+    let mut h = Harness::new();
+    let mut snapshot = fixture();
+    let call = teumi_types::ToolCall {
+        id: "c".into(),
+        name: "use_screen".into(),
+        arguments: serde_json::json!({
+            "with": "deskdive", "first": "mcp__deskdive__desktop_observe", "arguments": {},
+        }),
+    };
+    snapshot.pending_approval = Some(PendingApprovalView::new("req-1".into(), &call));
+    h.push(&snapshot);
+    h.wait_for("the answers", |s| s.contains("\u{276f} Yes, for this run"));
+    let screen = h.screen();
+    for text in [
+        "Let Teumi see and use this computer's screen?",
+        "can click and type there as you",
+        "Esc stops it",
+        "No",
+    ] {
+        assert!(screen.contains(text), "{text}\n{screen}");
+    }
+    assert!(!screen.contains("everything for the rest"), "{screen}");
+    let later = Clock::now() + Duration::from_secs(1);
+    h.send_at(key("a"), later);
+    assert_eq!(h.host.try_action(), None);
+}
+
 /// The call a question is about has not run, so nothing says that it does.
 #[test]
 fn a_call_that_waits_for_a_yes_is_not_shown_as_running() {

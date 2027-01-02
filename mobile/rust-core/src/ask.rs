@@ -37,6 +37,7 @@ pub fn ask_title(tool: &str, args: &Value) -> String {
         ("webfetch", _) => "Open this page?".into(),
         ("web_search", _) => "Search the web for this?".into(),
         ("remember", _) => "Remember this?".into(),
+        (teumi_view::USE_SCREEN, _) => "Let Teumi see and use this computer's screen?".into(),
         ("delegate" | "task", _) => "Hand this over to a helper?".into(),
         _ => format!("Use {}?", teumi_view::sanitize_display(&plain_tool(tool))),
     }
@@ -59,6 +60,7 @@ fn covers(tool: &str) -> String {
 /// names the commands a lasting yes covers.
 pub fn answer_text(decision: Decision, tool: &str, label: &str) -> String {
     match decision {
+        Decision::AllowOnce if tool == teumi_view::USE_SCREEN => "Yes, for this run".into(),
         Decision::AllowOnce => "Yes, this once".into(),
         Decision::AllowAll => "Yes to everything for the rest of this run".into(),
         Decision::AllowTool => {
@@ -92,6 +94,10 @@ mod tests {
             "Use github: create issue?"
         );
         assert_eq!(ask_title("edit", &json!({})), "Use edit?");
+        assert_eq!(
+            ask_title("use_screen", &json!({"with": "deskdive"})),
+            "Let Teumi see and use this computer's screen?"
+        );
     }
 
     #[test]
@@ -109,5 +115,9 @@ mod tests {
             "Yes, and always allow npm install in this project"
         );
         assert_eq!(answer(Decision::Deny, "deny"), "No");
+        assert_eq!(
+            answer_text(Decision::AllowOnce, "use_screen", ""),
+            "Yes, for this run"
+        );
     }
 }

@@ -1269,6 +1269,33 @@ fn apply_cache_breakpoints_with(body: &mut Value, ttl: CacheTtl, repeated_end: R
 /// turn repeats; `None` when every message is request-only.
 type RepeatedEnd = Option<(usize, usize)>;
 
+fn image_block(media_type: &str, data: &str) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": media_type,
+            "data": data,
+        }
+    })
+}
+
+/// What a tool returned: its text, and behind it the pictures, if any.
+fn result_content(message: &teumi_core::Message) -> Value {
+    let text = non_empty(&message.content, "(empty result)");
+    let pictures = message.attachments.iter().filter_map(|a| match a {
+        teumi_core::Attachment::Image { media_type, data } => Some(image_block(media_type, data)),
+        teumi_core::Attachment::Document { .. } => None,
+    });
+    let pictures: Vec<Value> = pictures.collect();
+    if pictures.is_empty() {
+        return json!(text);
+    }
+    let mut blocks = vec![json!({ "type": "text", "text": text })];
+    blocks.extend(pictures);
+    Value::Array(blocks)
+}
+
 /// The body without conversation breakpoints, and where the repeated part of
 /// the conversation ends (see [`apply_cache_breakpoints`]).
 ///
@@ -1305,14 +1332,7 @@ fn build_body_inner(req: &TurnRequest, keep_reasoning: bool) -> (Value, Repeated
                 for attachment in &message.attachments {
                     match attachment {
                         teumi_core::Attachment::Image { media_type, data } => {
-                            blocks.push(json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": media_type,
-                                    "data": data,
-                                }
-                            }));
+                            blocks.push(image_block(media_type, data));
                         }
                         teumi_core::Attachment::Document { name, text } => {
                             blocks.push(json!({
@@ -1346,7 +1366,7 @@ fn build_body_inner(req: &TurnRequest, keep_reasoning: bool) -> (Value, Repeated
                 vec![json!({
                     "type": "tool_result",
                     "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-                    "content": non_empty(&message.content, "(empty result)"),
+                    "content": result_content(message),
                 })],
             ),
         };
@@ -2042,6 +2062,27 @@ mod tests {
         assert_eq!(content[0]["source"]["data"], "aGVsbG8=");
         assert_eq!(content[1]["type"], "text");
         assert_eq!(content[1]["text"], "what is this?");
+    }
+
+    #[test]
+    fn a_picture_a_tool_returned_is_in_its_result() {
+        let mut outcome = ToolOutcome::ok("the screen");
+        outcome.pictures = vec![teumi_core::Attachment::Image {
+            media_type: "image/jpeg".into(),
+            data: "aGVsbG8=".into(),
+        }];
+        let mut req = sample_request();
+        req.messages.push(Message::tool_result("t9", &outcome));
+        req.messages
+            .push(Message::tool_result("t10", &ToolOutcome::ok("plain")));
+        let body = build_body(&req);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let results = last["content"].as_array().unwrap();
+        let at = results.len() - 2;
+        assert_eq!(results[at]["tool_use_id"], "t9");
+        assert_eq!(results[at]["content"][0]["text"], "the screen");
+        assert_eq!(results[at]["content"][1]["source"]["data"], "aGVsbG8=");
+        assert_eq!(results[at + 1]["content"], "plain");
     }
 
     #[test]

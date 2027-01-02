@@ -1707,6 +1707,14 @@ async fn dispatch_frame(
             request_id: req,
             decision,
         } => {
+            // The screen is in front of whoever sits there. A yes from
+            // elsewhere would move the pointer under their hand.
+            if guest && decision != Decision::Deny && state.hub.asks_for_screen(ctx.scope, &req) {
+                let message = "only someone at that computer can let Teumi use its screen: \
+                               answer there, or say no here";
+                send(ctx, error(request_id, message));
+                return Flow::Continue;
+            }
             // A pinned connection resolves only inside its own session;
             // another session's request reads as unknown (never resolved).
             let outcome = match ctx.scope {
@@ -1745,6 +1753,12 @@ async fn dispatch_frame(
                 send(ctx, error(request_id, "session is no longer live"));
                 return Flow::Continue;
             };
+            if guest && handle.gives_the_screen(&patch) {
+                let message = "a rule that lets Teumi use the screen unasked is set at that \
+                               computer";
+                send(ctx, error(request_id, message));
+                return Flow::Continue;
+            }
             match handle.apply_config(&patch) {
                 Ok(()) => {
                     let new_limit = patch.max_input_tokens.is_some();
@@ -3676,6 +3690,7 @@ mod tests {
                 is_error: false,
                 usage: None,
                 meta: None,
+                pictures: Vec::new(),
             })
         }
     }
@@ -5358,6 +5373,130 @@ mod tests {
                 "reopened"
             );
         }
+    }
+
+    struct Desk;
+    #[async_trait::async_trait]
+    impl teumi_core::screen::ScreenServer for Desk {
+        fn name(&self) -> &str {
+            "desk"
+        }
+        async fn start(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn taken_over(&self) -> bool {
+            false
+        }
+        async fn stop(&self) {}
+    }
+    #[async_trait::async_trait]
+    impl teumi_core::Tool for Desk {
+        fn spec(&self) -> teumi_core::ToolSpec {
+            teumi_core::ToolSpec {
+                name: "mcp__desk__act".into(),
+                description: String::new(),
+                parameters: serde_json::json!({}),
+            }
+        }
+        fn screen(&self) -> Option<Arc<dyn teumi_core::screen::ScreenServer>> {
+            Some(Arc::new(Desk))
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &teumi_core::ToolCtx,
+        ) -> teumi_core::Result<teumi_core::ToolOutcome> {
+            Ok(teumi_core::ToolOutcome::ok(""))
+        }
+    }
+
+    /// The yes to the screen is given where the screen is: a phone, a share
+    /// link or the portal can say no, and can set no rule instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_guest_cannot_give_the_screen_away() {
+        let (state, _dir) = test_state_with(vec![Arc::new(Desk)], defaulted_yolo());
+        let id = state.store.create_session("s").await.unwrap().id;
+        let (mut ctx, mut rx) = authed_ctx();
+        // As the one at the machine, then as a paired device.
+        handle_frame(&state, &mut ctx, true, Frame::request(1, attach_to(id))).await;
+        let handle = state.hub.handle(&id).unwrap();
+        let ask = |handle: &Arc<crate::hub::SessionHandle>| {
+            let handle = Arc::clone(handle);
+            tokio::task::spawn(async move {
+                let call = teumi_core::ToolCall {
+                    id: "c".into(),
+                    name: teumi_core::screen::ASK.into(),
+                    arguments: serde_json::json!({"with": "desk"}),
+                };
+                handle.approve_gate(&call, None)
+            })
+        };
+        let pending = || async {
+            loop {
+                if let Some(asked) = handle.live_state().pending_approval {
+                    return asked.request_id;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let approve = |request_id, decision| Payload::Approve {
+            request_id,
+            decision,
+        };
+        let asked = ask(&handle);
+        let request = pending().await;
+        while rx.try_recv().is_ok() {}
+        let yes = Frame::request(2, approve(request.clone(), Decision::AllowOnce));
+        handle_frame(&state, &mut ctx, false, yes).await;
+        let Outbound::Reply(frame) = next_outbound(&mut rx).await else {
+            panic!("expected a reply");
+        };
+        assert!(
+            matches!(&frame.payload, Payload::Error { message, .. }
+                if message.contains("only someone at that computer")),
+            "{frame:?}"
+        );
+        assert!(!asked.is_finished());
+        let no = Frame::request(3, approve(request, Decision::Deny));
+        handle_frame(&state, &mut ctx, false, no).await;
+        assert!(!asked.await.unwrap(), "a no counts from anywhere");
+
+        // At the machine `allow all` covers this one question.
+        for _ in 0..2 {
+            let asked = ask(&handle);
+            let request = pending().await;
+            let yes = Frame::request(4, approve(request, Decision::AllowAll));
+            handle_frame(&state, &mut ctx, true, yes).await;
+            assert!(asked.await.unwrap());
+        }
+
+        let rule = |spec: &str| Payload::SetConfig {
+            patch: ConfigPatch {
+                rules: Some(vec![teumi_protocol::RuleWire {
+                    effect: "allow".into(),
+                    spec: spec.into(),
+                }]),
+                ..ConfigPatch::default()
+            },
+        };
+        let named = Payload::SetConfig {
+            patch: ConfigPatch {
+                allow: Some(vec!["mcp__desk__act".into()]),
+                ..ConfigPatch::default()
+            },
+        };
+        let rules = || handle.live_state().rules.len();
+        handle_frame(&state, &mut ctx, false, Frame::request(5, named)).await;
+        let lifts = Frame::request(6, rule("mcp__desk__act"));
+        handle_frame(&state, &mut ctx, false, lifts.clone()).await;
+        assert!(handle.live_state().allow.is_empty());
+        assert_eq!(rules(), 0);
+        handle_frame(&state, &mut ctx, true, lifts.clone()).await;
+        assert_eq!(rules(), 1);
+        // One that is there already may come along with others.
+        handle_frame(&state, &mut ctx, false, lifts).await;
+        handle_frame(&state, &mut ctx, false, Frame::request(7, rule("read"))).await;
+        assert_eq!(handle.live_state().rules[0].spec, "read");
     }
 
     fn attach_to(session_id: SessionId) -> Payload {

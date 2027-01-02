@@ -405,6 +405,7 @@ async fn continue_paused(
         is_error: report.killed || (paused.is_none() && text.trim().is_empty()),
         usage: Some(report.usage),
         meta: Some(meta),
+        pictures: Vec::new(),
     }
 }
 
@@ -912,6 +913,7 @@ async fn run_batch(
         is_error: ok == 0 && paused_items.is_empty(),
         usage: Some(usage),
         meta: Some(meta),
+        pictures: Vec::new(),
     }
 }
 
@@ -1732,6 +1734,7 @@ impl Tool for DelegateTool {
                     is_error: killed || mismatch || brief.is_empty(),
                     usage: Some(report.usage),
                     meta: Some(meta),
+                    pictures: Vec::new(),
                 })
             }
             Err(e) => {

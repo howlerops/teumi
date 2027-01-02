@@ -992,6 +992,7 @@ impl SessionHandle {
             turn_tools: tracker.turn_tools.clone(),
             subagents: tracker.subagents.iter().map(WireSwarmRow::from).collect(),
             past_subagents: tracker.past.iter().map(WireSwarmRow::from).collect(),
+            screen: tracker.screen.clone(),
             pending_approval: approvals.first().cloned(),
             // The whole queue rides along only when the single field cannot
             // say it all (S6): a client that attaches while two are queued
@@ -1198,9 +1199,10 @@ impl SessionHandle {
     /// outlives its parent run is refused, never parked. Top-level asks come
     /// from the run itself, so they skip that check.
     pub fn approve_gate(&self, call: &ToolCall, agent: Option<&str>) -> bool {
-        // `/init` and `/learn` ask before each write, whatever was allowed.
-        let always =
-            teumi_core::instructions::asks_first(Some(self.id), &call.name, &call.arguments);
+        // `/init` and `/learn` ask before each write, whatever was allowed,
+        // and so does a run that wants the user's screen.
+        let always = call.name == teumi_core::screen::ASK
+            || teumi_core::instructions::asks_first(Some(self.id), &call.name, &call.arguments);
         if !always
             && agent.is_none()
             && (self.allow_rest.load(Ordering::Relaxed)
@@ -1308,6 +1310,38 @@ impl SessionHandle {
         allowed
     }
 
+    /// Whether the waiting request is for the use of the user's screen.
+    pub(crate) fn asks_for_screen(&self, request_id: &str) -> bool {
+        lock(&self.live_approval)
+            .iter()
+            .any(|p| p.request_id == request_id && p.call.name == teumi_core::screen::ASK)
+    }
+
+    /// Whether the patch newly lets runs use the user's screen unasked.
+    pub(crate) fn gives_the_screen(&self, patch: &ConfigPatch) -> bool {
+        let engine = self.engine_cell();
+        let approvals = &engine.config.approvals;
+        let allows = |rule: &&RuleWire| rule.effect == "allow";
+        let new = patch.rules.iter().flatten().filter(allows);
+        let new = new.filter(|rule| {
+            let has = |r: &Rule| r.effect == RuleEffect::Allow && r.spec() == rule.spec.trim();
+            !approvals.rules.rules().iter().any(has)
+        });
+        let names = patch.allow.iter().flatten();
+        new.map(|rule| rule.spec.split('(').next().unwrap_or_default().trim())
+            .chain(
+                names
+                    .map(String::as_str)
+                    .filter(|name| !approvals.allow.iter().any(|have| have == name)),
+            )
+            .any(|name| {
+                engine
+                    .tools
+                    .get(name)
+                    .is_some_and(|tool| tool.screen().is_some())
+            })
+    }
+
     /// Apply a client's decision (first responder wins). `AllowAll` also
     /// sets the sticky allow-rest flag. Broadcasts the resolution so every
     /// attached client sees it.
@@ -1316,6 +1350,12 @@ impl SessionHandle {
         let respond = lock(&self.pending)
             .remove(request_id)
             .ok_or_else(|| format!("unknown or already-resolved request id {request_id}"))?;
+        // A yes to the use of the screen is for that and for this run.
+        let decision = match decision {
+            Decision::Deny => decision,
+            _ if self.asks_for_screen(request_id) => Decision::AllowOnce,
+            _ => decision,
+        };
         if decision == Decision::AllowAll {
             self.allow_rest.store(true, Ordering::Relaxed);
         }
@@ -3368,6 +3408,14 @@ impl SessionHub {
     pub fn finish_delete(&self, id: SessionId) {
         teumi_core::jobs::forget(id);
         self.remove(&id);
+    }
+
+    /// Whether the request, in `scope` or in any session, is for the use of
+    /// the user's screen.
+    pub(crate) fn asks_for_screen(&self, scope: Option<SessionId>, request_id: &str) -> bool {
+        let sessions = lock(&self.inner.sessions);
+        let mut handles = sessions.values();
+        handles.any(|h| scope.is_none_or(|id| id == h.id) && h.asks_for_screen(request_id))
     }
 
     /// Apply an approval decision wherever the request lives (first

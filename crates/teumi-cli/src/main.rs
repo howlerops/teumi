@@ -2683,10 +2683,11 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
     let rest_approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
     use std::sync::atomic::Ordering;
     Some(Arc::new(move |ask: &teumi_core::ApprovalAsk<'_>| {
-        if rest_approved.load(Ordering::Relaxed) {
+        let call = ask.call;
+        let screen = call.name == teumi_core::screen::ASK;
+        if rest_approved.load(Ordering::Relaxed) && !screen {
             return true;
         }
-        let call = ask.call;
         // A delegated child names itself so its ask is not mistaken for the
         // run's own call (H3b).
         let who = ask
@@ -2707,11 +2708,18 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             };
             use std::io::Write as _;
             let args = short(&call.arguments.to_string(), 90);
-            let _ = write!(
-                tty,
-                "\r\nteumi: allow {who}{} {}? [y/N/a] ",
-                call.name, args
-            );
+            let _ = match screen {
+                true => write!(
+                    tty,
+                    "\r\nteumi: {} [y/N] ",
+                    teumi_mobile_core::ask::ask_title(&call.name, &call.arguments)
+                ),
+                false => write!(
+                    tty,
+                    "\r\nteumi: allow {who}{} {}? [y/N/a] ",
+                    call.name, args
+                ),
+            };
             let _ = tty.flush();
             let mut line = String::new();
             let ok = std::io::BufRead::read_line(
@@ -2727,7 +2735,7 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             }
             match line.trim() {
                 "a" | "A" => {
-                    rest_approved.store(true, Ordering::Relaxed);
+                    rest_approved.fetch_or(!screen, Ordering::Relaxed);
                     true
                 }
                 "y" | "Y" | "yes" => true,
@@ -3371,8 +3379,15 @@ impl McpStart {
             };
         }
         let names = tools.iter().map(|t| t.name.clone()).collect();
+        let screen = self
+            .server
+            .is_screen()
+            .then(|| teumi_mcp::ScreenLink::new(Arc::clone(&handle), &self.name, &tools));
         joined.extend(tools.into_iter().map(|info| {
-            let tool = teumi_mcp::McpTool::new(Arc::clone(&handle), &self.name, info);
+            let tool = match &screen {
+                Some(link) => teumi_mcp::McpTool::of_screen(link, info),
+                None => teumi_mcp::McpTool::new(Arc::clone(&handle), &self.name, info),
+            };
             let name = tool.qualified_name();
             (name, Arc::new(tool) as Arc<dyn teumi_core::Tool>)
         }));
@@ -4174,8 +4189,23 @@ async fn connect_mcp_server(
     let env: Vec<(String, String)> = server.env.clone().unwrap_or_default().into_iter().collect();
     let args = server.args.clone().unwrap_or_default();
     let cwd = server.cwd.as_deref();
-    teumi_mcp::McpServerHandle::spawn_in(name, &server.command, &args, &env, cwd).await
+    let command = server.command.as_str();
+    if !server.is_screen() {
+        return teumi_mcp::McpServerHandle::spawn_in(name, command, &args, &env, cwd).await;
+    }
+    // Only to read its tools: it runs again when a run has the screen. Two at
+    // once would shut each other out, so this takes its turn too.
+    let _turn = teumi_core::screen::wait_for_turn(SCREEN_TURN)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("another Teumi chat uses the screen. When it is done: /mcp reconnect")
+        })?;
+    teumi_mcp::ScreenLink::read_tools(name, command, &args, &env, cwd).await
 }
+
+/// How long a new chat waits for the one that uses the screen, to read which
+/// tools there are for it.
+const SCREEN_TURN: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// [`connect_mcp_server`] for a server that an ACP client named: a remote one
 /// gets the client's headers as they are, and none of the user's sign-ins.

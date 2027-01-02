@@ -497,6 +497,7 @@ impl teumi_core::Tool for TestDelegateTool {
             is_error: false,
             usage: Some(report.usage),
             meta: None,
+            pictures: Vec::new(),
         })
     }
 }
