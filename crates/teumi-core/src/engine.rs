@@ -3799,15 +3799,17 @@ impl Engine {
         ran: bool,
         state: &mut RunLoopState,
     ) {
-        if ran && call_changed_files(call, outcome) {
-            state.lessons.changed();
-        }
+        let changed = ran && call_changed_files(call, outcome);
         let goes_on = outcome
             .meta
             .as_ref()
             .is_some_and(|m| m.get("job").is_some());
         let command = call.arguments.get("command").and_then(|c| c.as_str());
-        if let Some(command) = command.filter(|_| call.name == "bash" && !goes_on) {
+        let command = command.filter(|_| call.name == "bash" && !goes_on);
+        if changed && !command.is_some_and(lessons::only_tests) {
+            state.lessons.changed();
+        }
+        if let Some(command) = command {
             let text = &outcome.content;
             state.lessons.saw(command, text, outcome.is_error, ran);
         }

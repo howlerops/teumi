@@ -96,6 +96,37 @@ fn the_third_chat_asks_and_the_next_one_knows() {
     );
 }
 
+/// The run that works writes a cache that is in the project's git: no edit.
+#[test]
+fn a_mistake_in_how_the_tests_are_started_counts_too() {
+    let rig = rig("");
+    rig.put("src/shop.py", "ONE = 1\n");
+    rig.put("tests/__init__.py", "");
+    let test = "import unittest, shop\nopen('last.txt', 'a').write('x')\n\n\n\
+                class T(unittest.TestCase):\n    def test(self):\n        \
+                self.assertEqual(shop.ONE, 1)\n";
+    rig.put("tests/test_shop.py", test);
+    rig.put("last.txt", "");
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+        let done = git.args(args).current_dir(rig.path("")).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "one"]);
+    for n in 1..=3 {
+        let ways = ["python3 -m unittest", "PYTHONPATH=src python3 -m unittest"];
+        plan(&rig, &ways.map(|command| calls(&[bash(command)])));
+        let (asked, _) = rig.client(&ARGS).prompt("run the tests", &[Yes]);
+        let told = rig.told_model();
+        assert_eq!(asked.len(), usize::from(n == 3), "chat {n}: {told}");
+    }
+    let fix = "run PYTHONPATH=src python3 -m unittest, not python3 -m unittest";
+    assert!(memory(&rig).contains(fix), "{}", memory(&rig));
+}
+
 #[test]
 fn a_no_keeps_nothing_and_is_not_asked_again() {
     let rig = rig("");

@@ -14,6 +14,8 @@ This page is the one account of how Teumi is measured, every scored run so far, 
    tested alone and dropped.
 6. **[The model picker](#the-model-picker-jan-2-2027)** (Jan 2, 2027): how well Teumi chooses between a strong and a cheap model, without a
    real model so far. The kit is [`evals/router/`](router/README.md).
+7. **[The same mistake in chat after chat](#the-same-mistake-in-chat-after-chat-jan-2-2027)** (Jan 2, 2027): whether remembering a fix, with the
+   user's yes, keeps it from coming back. Free checks only so far; the run against omp is ready.
 
 The first is the harder test, and we didn't write its tasks. Teumi was tuned on the second, and the third measures one part of it.
 The fourth asks something the others don't: whether an agent listens over several messages.
@@ -533,6 +535,36 @@ Look-ups are few in these chats (18 of 135 messages) and short. Were half of all
 
 **What follows.** A stronger picker isn't worth much next to pair mode. One that does no harm is: one model for a whole message, and the
 cheap one only when it is sure. Whether the cheap model really fails at the hard messages is open. `evals/router/paid.sh` answers that with real models.
+
+## The same mistake in chat after chat (Jan 2, 2027)
+
+Since LESSON-1 Teumi counts commands that cannot work in a project, and offers to remember the fix in the third chat with the same one
+([how](../docs/CONFIG.md#mistakes-that-come-back)). **Nothing with a real model yet.** What is known without one:
+
+| Question | Answer |
+|---|---|
+| How often would it have helped in the last retest? | **Never.** Of the [52 failed steps](#the-failed-steps-sorted-jan-2-2027) 33 found nothing, 6 were tests that had to fail, and none was a command that can't work there. Run over the 49 shell commands among them, it counts nothing, as it should. Those chats each had a fresh project, so nothing could come back |
+| What does it cost when nothing goes wrong? | Nothing in the prompt: the requests are as long as with `lessons = false`. 60 commands took 1.59 s with it and 1.58 s without (median of 6 runs, scripted model) |
+| What does a lesson cost? | 262 bytes in each request of the chats after the yes, about 65 tokens |
+| Does it work in the real program? | In the three projects below, with a stand-in model: one question, in the third chat of each, and the later chats start with the line |
+
+**What the free run found:** the third project wasn't counted at first. There the right command left compiled files behind that were in git, and Teumi
+took that for an edit that explains why the tests pass now. A run of the tests alone is no edit any more.
+
+**Weighed and left out:** a model that sums up what went wrong after each chat (dear in every chat, for mistakes that are this rare, and text from a file or a page
+could get in); counting searches that find nothing and files that aren't there (most failed steps, and ordinary work); saving without asking. In howler-agents,
+where the idea is from, lessons were to be settled by votes of several agents, and nothing ever called that code.
+
+**The run against omp** is `evals/chats/lessons.sh` ([what it plays](chats/README.md#the-same-mistake-in-chat-after-chat)). omp has no memory as it is installed. With its local
+memory and Auto-Learn on, its model may write a lesson down by itself at any time; tried with a stand-in model, such a lesson is in all its later chats.
+The bars are in `lessons.py`, written down before the run:
+
+- **Nothing to gain:** after the first round Teumi without lessons met the mistake in fewer than half of the last three chats of each project. Then it stops, and the rest isn't paid for.
+- **Helps:** after the lesson the mistake comes up at most half as often as without, luck alone gives that in less than 5% of runs, and those chats are at most 10% dearer or slower,
+  with at most one more correction.
+- **Doesn't help:** the mistake comes up as often, or the chats got worse. **Not settled:** anything between.
+
+omp stands beside that in the same table, both ways. It doesn't decide the verdict, which is about Teumi's own change.
 
 ## Short tasks (Dec 18 to 22, 2026)
 

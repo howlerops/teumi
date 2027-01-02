@@ -913,6 +913,23 @@ pub(crate) fn for_child(lessons: &Lessons, dir: &Path) -> String {
     }
 }
 
+/// A run of the tests alone. What it writes (caches, reports) does not explain
+/// why the next one goes otherwise, unless it was told to write.
+pub(crate) fn only_tests(command: &str) -> bool {
+    let told = ["-u", "update", "fix", "write", "bless", "accept"];
+    let own = match command.split_once("&&") {
+        Some((first, rest)) if first.trim_start().starts_with("cd ") => rest,
+        _ => command,
+    };
+    let own = own.replace(">&", ">");
+    let one = !own.contains(['&', ';', '\n'])
+        && matches!(ways(&own, Path::new("")).as_slice(), [way] if way.job() == "test");
+    let own = own.to_lowercase();
+    one && !own
+        .split_whitespace()
+        .any(|word| word == told[0] || told[1..].iter().any(|told| word.contains(told)))
+}
+
 /// What `/memory` and `teumi memory list` tell of mistakes that are counted
 /// and not saved yet, one to a line.
 pub fn waiting(root: &Path, dir: &Path) -> Vec<String> {

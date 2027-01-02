@@ -353,6 +353,20 @@ fn a_command_that_was_started_wrongly_counts_only_without_an_edit_between() {
 }
 
 #[test]
+fn what_a_test_run_leaves_behind_is_no_edit() {
+    for (command, alone) in [
+        ("PYTHONPATH=src python3 -m unittest", true),
+        ("cd web && npm test 2>&1 | tail -5", true),
+        ("npm test -- -u", false),
+        ("INSTA_UPDATE=always cargo test", false),
+        ("sed -i s/a/b/ x.py && python3 -m unittest", false),
+        ("make", false),
+    ] {
+        assert_eq!(only_tests(command), alone, "{command}");
+    }
+}
+
+#[test]
 fn a_helper_that_is_not_there_is_left_out() {
     let lab = Lab::new();
     let steps = [

@@ -2184,7 +2184,8 @@ fn build_agent_opt(
         weighted_budget: false,
         limit_check_in: false,
         stuck_check: cfg.stuck_check.unwrap_or(true),
-        lessons: (cfg.lessons.unwrap_or(true))
+        lessons: teumi_core::brand::env_var("TEUMI_LESSONS")
+            .map_or(cfg.lessons.unwrap_or(true), |word| word != "off")
             .then(|| teumi_core::lessons::Lessons::new(&memory_root)),
         subagent_depth: 0,
         background_subagents: Default::default(),

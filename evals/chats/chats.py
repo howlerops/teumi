@@ -42,8 +42,8 @@ import report  # noqa: E402
 from live import bench  # noqa: E402
 
 say, stop = bench.say, bench.stop
-AGENTS = ("teumi", "omp", "teumi2", "teumi3")  # teumi2: a second build of Teumi, to compare two builds or one with itself; teumi3: the first build with `[review] plan` off
-KIND = {"teumi": "teumi", "omp": "omp", "teumi2": "teumi", "teumi3": "teumi"}
+AGENTS = ("teumi", "omp", "teumi2", "teumi3", "teumi4", "omp2")  # teumi2: a second build of Teumi, to compare two builds or one with itself; teumi3: the first build with `[review] plan` off; teumi4: the first build with `lessons` off; omp2: the same oh-my-pi with its memory on
+KIND = {"teumi": "teumi", "omp": "omp", "teumi2": "teumi", "teumi3": "teumi", "teumi4": "teumi", "omp2": "omp"}
 AIMS = ("plan-first", "list-with-changes")  # played by `--aims` beside its own chats: goals and reviews should stay out of the way there
 OLDEST = {"teumi": "0.1.22", "omp": "19.8.2"}
 FAKE = "sk-ant-" + "standin-not-a-key-000000000000"  # for the stand-in model on this computer
@@ -133,7 +133,7 @@ def check(opts):
     say("Agents")
     for name in opts.agents:
         kind = KIND[name]
-        path = getattr(opts, name + "_bin") or (opts.teumi_bin if name == "teumi3" else None) or (shutil.which(kind) if name != "teumi2" else None)
+        path = getattr(opts, name + "_bin") or {"teumi3": opts.teumi_bin, "teumi4": opts.teumi_bin, "omp2": opts.omp_bin}.get(name) or (shutil.which(kind) if name != "teumi2" else None)
         if not path or not os.path.exists(path):
             line(False, "%s isn't installed" % report.shown(name))
             bad.append("%s isn't on PATH. Install it, leave it out with --agents, or name it with --%s-bin." % (report.shown(name), name))
@@ -468,7 +468,7 @@ def main():
     ap.add_argument("--aims", action="store_true", help="the chats about goals, plans and their reviews, played by Teumi alone")
     ap.add_argument("--only", help="these chats and no others: starts of their names, or kinds, with commas")
     ap.add_argument("--rounds", type=int, default=1, help="times each chat is played with each agent (default 1)")
-    ap.add_argument("--agents", help="which agents, with commas: teumi, omp, teumi2, teumi3 (default teumi,omp; for together teumi; for --aims teumi,teumi2,teumi3)")
+    ap.add_argument("--agents", help="which agents, with commas: teumi, omp, teumi2, teumi3, teumi4, omp2 (default teumi,omp; for together teumi; for --aims teumi,teumi2,teumi3)")
     ap.add_argument("--at-once", type=int, help="for together: how many chats at the same time, 2 to 8 (default 4)")
     ap.add_argument("--max-usd", type=float, help="stop here, at list prices, everything in this results folder counted; needed for run and together")
     ap.add_argument("--jobs", type=int, default=1, help="chats at the same time (default 1; more is quicker, but the minutes mean less)")

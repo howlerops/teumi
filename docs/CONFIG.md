@@ -155,7 +155,7 @@ nobody answers within two minutes, or that you stop or write over, comes back on
   what is counted; `/memory forget <title>` takes a lesson out for good.
 
 No model is asked about any of this, so it costs nothing until you say yes, and about
-30 tokens a lesson in every chat after. A one-off job (`teumi "..."`), and an ACP
+65 tokens in every chat after that. A one-off job (`teumi "..."`), and an ACP
 client that does not show such questions to a person, only count.
 `lessons = false` turns all of it off.
 
@@ -1437,6 +1437,7 @@ here is not read by `teumi`.
 | `TEUMI_APPROVAL_TIMEOUT_SECS` | `teumi serve` and the terminal app: how long an unanswered approval waits before it is denied, in seconds. Default `600`. `0` waits forever. In `teumi acp` only for changes to `AGENTS.md` and `CLAUDE.md`. The tool result then says "approval request timed out (no answer from the user)". |
 | `TEUMI_GOAL_MAX_ITERATIONS` | The most rounds a run spends on a goal (`/goal`, `--goal`). Default `10`. A non-numeric value is ignored. |
 | `TEUMI_PLAN_REVIEW` | `auto`, `always` or `off`, over `[review] plan`. Another word is ignored. |
+| `TEUMI_LESSONS` | `off` turns [`lessons`](#mistakes-that-come-back) off for this run, any other word on. |
 | `TEUMI_EGRESS_FILTERED` | `1` or `true`: this machine reaches the internet only through a filter that decides by host name, such as a cloud workspace's, and names may resolve to a placeholder address. `webfetch` then does not look at the address that a name resolves to. It still refuses private and loopback addresses in a URL, `localhost`, and local names (`.internal`, `.local`, `.lan`, a name with no dot), and does not follow redirects. Off by default, and for the environment only: no config file sets it. Do not set it on a machine without such a filter. |
 | `RUST_LOG` | Tracing filter. Replaces the default `info`, or `debug` with `--verbose`. |
 | `TEUMI_HANDOFF_ON_EXIT` | `teumi serve`: `1` or `true` turns on `--handoff-on-exit`. |
