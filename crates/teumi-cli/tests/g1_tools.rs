@@ -466,8 +466,10 @@ async fn the_terminal_trace_records_tool_overhead_without_the_child_wait() {
     assert_eq!(bash.turn, 1);
     assert!(bash.wait_us >= 250_000, "child wait recorded: {bash:?}");
     assert!(bash.wall_us >= bash.wait_us);
+    // With the child's time in it, it would be 300 ms and more. A computer that
+    // has other work (a shared one in CI took 162 ms) stays below that.
     assert!(
-        bash.overhead_us < 100_000,
+        bash.overhead_us < 250_000,
         "overhead excludes the 300ms the child ran: {bash:?}"
     );
     let read = timings.iter().find(|t| t.tool == "read").unwrap();
