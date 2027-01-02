@@ -2071,8 +2071,12 @@ async function testSeveralAccounts(browser, base) {
     await page.keyboard.type('/auth');
     await page.waitForFunction(() => document.activeElement.value === '/auth', null, { timeout: TIMEOUT });
     await page.keyboard.press('Enter');
-    await waitRow(page, '1. an@example.com', 'used up until 14:05');
-    await waitRow(page, '2. bo@example.com', 'in use');
+    // Names the step that got stuck, with what the page shows.
+    const step = (what, wait) => wait.catch(async (e) => {
+      throw new Error(`${what}: ${e.message} / ${(await page.innerText('body')).slice(0, 900)}`);
+    });
+    await step('the first account', waitRow(page, '1. an@example.com', 'used up until 14:05'));
+    await step('the second account', waitRow(page, '2. bo@example.com', 'in use'));
     if ((await page.innerText('body')).includes('gsk-1111')) throw new Error('the one key of Groq has a row of its own');
     const count = (label) => page.getByText(label, { exact: true }).count();
     const buttons = [await count('add a backup sign-in'), await count('add a backup key'), await count('use first')];
@@ -2082,15 +2086,10 @@ async function testSeveralAccounts(browser, base) {
     await tapLabel(page, 'use first');
     const first = await change('first');
     if (first.provider !== 'openai-compat' || first.change.kind !== 'sign_in' || first.change.number !== 2 || first.change.label !== 'bo@example.com') throw new Error('use first sent ' + JSON.stringify(first));
-    // The remove controls: the provider's, then one for each account.
-    await page.getByText('remove', { exact: true }).nth(2).click();
-    await page.waitForFunction((s) => document.body.innerText.includes(s), 'sign out of bo@example.com?', { timeout: TIMEOUT });
-    await tapLabel(page, 'y');
-    const gone = await change('remove');
-    if (gone.change.number !== 2) throw new Error('remove sent ' + JSON.stringify(gone));
     await tapLabel(page, 'add a backup key');
-    await page.waitForFunction(() => document.activeElement && document.activeElement.type === 'password', null, { timeout: TIMEOUT });
+    await step('the key field', page.waitForFunction(() => document.activeElement && document.activeElement.type === 'password', null, { timeout: TIMEOUT }));
     await page.keyboard.type('gsk-more-789');
+    await step('the typed key', page.waitForFunction(() => document.activeElement.value === 'gsk-more-789', null, { timeout: TIMEOUT }));
     await page.keyboard.press('Enter');
     const key = await change('add_key');
     if (key.provider !== 'groq' || key.change.key !== 'gsk-more-789') throw new Error('the backup key went out wrong');
@@ -2098,6 +2097,12 @@ async function testSeveralAccounts(browser, base) {
     await tapLabel(page, 'add a backup sign-in');
     const more = await change('add_sign_in');
     if (more.provider !== 'openai-compat') throw new Error('add a backup sign-in sent ' + JSON.stringify(more));
+    // The remove controls: the provider's, then one for each account.
+    await page.getByText('remove', { exact: true }).nth(2).click();
+    await step('the question', page.waitForFunction((s) => document.body.innerText.includes(s), 'sign out of bo@example.com?', { timeout: TIMEOUT }));
+    await tapLabel(page, 'y');
+    const gone = await change('remove');
+    if (gone.change.number !== 2) throw new Error('remove sent ' + JSON.stringify(gone));
     if (errors.length) throw new Error('page errors: ' + errors.join('; '));
     await page.close();
   } finally {
