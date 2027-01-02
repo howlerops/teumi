@@ -81,9 +81,16 @@ async fn it_runs_only_while_it_is_used_and_is_let_finish() {
     );
     assert!(!serde_json::to_string(&seen).unwrap().contains("U1RBTkQ"));
     rig.call("desktop_act", json!({})).await.unwrap();
+    // What the model draws or wipes leaves the sign where it is.
+    for shapes in [json!([{ "arrow": {} }]), json!([])] {
+        let drawn = rig.call("overlay_annotate", json!({ "shapes": shapes }));
+        drawn.await.unwrap();
+    }
     rig.link.stop().await;
     assert!(!rig.runs(), "it let go by itself");
-    let all = ["start", "let go", "start", "sign", "look", "act", "let go"];
+    let all = [
+        "start", "let go", "start", "sign", "look", "act", "draw", "sign", "sign", "let go",
+    ];
     assert_eq!(rig.log(), all);
 }
 

@@ -5387,7 +5387,6 @@ mod tests {
         async fn taken_over(&self) -> bool {
             false
         }
-        async fn show_sign(&self) {}
         async fn stop(&self) {}
     }
     #[async_trait::async_trait]

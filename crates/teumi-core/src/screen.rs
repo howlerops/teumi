@@ -51,8 +51,6 @@ pub trait ScreenServer: Send + Sync {
     async fn start(&self) -> Result<(), String>;
     /// Whether the user has taken over, or the program is gone.
     async fn taken_over(&self) -> bool;
-    /// Puts the sign back where a call may have wiped it.
-    async fn show_sign(&self);
     /// Has it let go of every key and button, and ends it.
     async fn stop(&self);
 }
@@ -240,8 +238,6 @@ pub(crate) async fn after_call(
         outcome
             .content
             .push_str("\nThe user has their screen back.");
-    } else if tool.ends_with("__overlay_annotate") {
-        server.show_sign().await;
     }
 }
 

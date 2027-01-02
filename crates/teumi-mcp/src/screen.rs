@@ -62,6 +62,27 @@ impl ScreenLink {
     fn has(&self, tool: &str) -> bool {
         self.tools.iter().any(|have| have == tool)
     }
+
+    /// Puts the sign on the screen. Best effort: the status line of Teumi says
+    /// it in any case.
+    async fn show_sign(&self) {
+        if !self.has("desktop_observe") || !self.has("overlay_annotate") {
+            return;
+        }
+        let mut handle = self.handle.lock().await;
+        // It places a mark only on what it has looked at.
+        let look = json!({ "include_image": true, "max_size": [64, 64] });
+        let sign = json!({ "shapes": [sign()] });
+        for (tool, args) in [("desktop_observe", look), ("overlay_annotate", sign)] {
+            let error = match handle.call_tool(tool, args).await {
+                Ok(done) if !done.is_error => continue,
+                Ok(failed) => failed.content,
+                Err(error) => error.to_string(),
+            };
+            tracing::warn!(server = %self.server, tool, %error, "no sign on the screen");
+            return;
+        }
+    }
 }
 
 #[async_trait]
@@ -97,27 +118,6 @@ impl ScreenServer for ScreenLink {
         }
     }
 
-    /// Best effort: the status line of Teumi says it in any case.
-    async fn show_sign(&self) {
-        if !self.has("desktop_observe") || !self.has("overlay_annotate") {
-            return;
-        }
-        let mut handle = self.handle.lock().await;
-        // It places a mark only on what it has looked at.
-        let look = json!({ "include_image": true, "max_size": [64, 64] });
-        let sign =
-            json!({ "shapes": [{ "label": { "at": { "x": 0.02, "y": 0.04 }, "text": SIGN } }] });
-        for (tool, args) in [("desktop_observe", look), ("overlay_annotate", sign)] {
-            let error = match handle.call_tool(tool, args).await {
-                Ok(done) if !done.is_error => continue,
-                Ok(failed) => failed.content,
-                Err(error) => error.to_string(),
-            };
-            tracing::warn!(server = %self.server, tool, %error, "no sign on the screen");
-            return;
-        }
-    }
-
     async fn stop(&self) {
         let mut handle = self.handle.lock().await;
         if let Transport::Stdio(link) = &mut handle.transport {
@@ -141,9 +141,19 @@ fn is_set(value: &Value, key: &str) -> bool {
 /// scale a bigger one down themselves, and every one stays in the chat.
 const SIDE: u32 = 1568;
 
-/// `args` for a picture of the screen that no model finds too big, unless they
-/// say how big it is to be.
-pub(crate) fn smaller_picture(tool: &str, mut args: Value, schema: &Value) -> Value {
+fn sign() -> Value {
+    json!({ "label": { "at": { "x": 0.02, "y": 0.04 }, "text": SIGN } })
+}
+
+/// What a call of the model's is sent as: a picture of the screen is one that
+/// no model finds too big, unless it says how big it is to be, and what it
+/// draws takes the place of all that was drawn, so the sign is a part of it.
+pub(crate) fn adapted(tool: &str, mut args: Value, schema: &Value) -> Value {
+    if tool == "overlay_annotate" {
+        if let Some(shapes) = args.get_mut("shapes").and_then(Value::as_array_mut) {
+            shapes.push(sign());
+        }
+    }
     let takes = schema.pointer("/properties/max_size").is_some();
     if tool == "desktop_observe" && takes {
         if args.is_null() {

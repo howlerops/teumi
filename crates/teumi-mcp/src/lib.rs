@@ -1146,7 +1146,7 @@ impl Tool for McpTool {
         // The model sees the plain tool name; strip our prefix back off.
         let bare = self.info.name.as_str();
         let args = match &self.screen {
-            Some(_) => screen::smaller_picture(bare, args, &self.info.input_schema),
+            Some(_) => screen::adapted(bare, args, &self.info.input_schema),
             None => args,
         };
         let mut handle = self.handle.lock().await;
