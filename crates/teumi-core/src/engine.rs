@@ -487,8 +487,9 @@ const RESENDS: usize = 1;
 /// out in any case.
 pub(crate) fn limit_images(messages: &mut [Message], model: &str, own_images: bool) {
     let sees = bitmap_compact::vision_capable(model);
+    let shown = limit_tool_pictures(messages, sees);
     let mut own = own_images;
-    let (mut count, mut bytes, mut unanswered) = (0, 0, 0);
+    let (mut count, mut bytes, mut unanswered) = (shown, 0, 0);
     for message in messages.iter_mut().rev() {
         if message.role != Role::User {
             unanswered = 0;
@@ -520,6 +521,58 @@ pub(crate) fn limit_images(messages: &mut [Message], model: &str, own_images: bo
         message.attachments.retain(|a| !is_image(a));
         message.content = format!("{IMAGE_LEFT_OUT}\n{}", message.content);
     }
+}
+
+/// What stands in a result for a picture that is no longer sent.
+const OLD_PICTURE: &str = "[the picture that came with this is no longer shown: take a new one]";
+/// The same where the model gets none.
+const NO_PICTURES: &str =
+    "[a picture came with this, which this model is not shown: ask the tool for text]";
+
+/// Pictures returned by tools that one request carries at most, and how many
+/// are left when there were more. Each is a few thousand tokens in every
+/// request from then on, mostly read from the cache; taking one out has all
+/// behind it read afresh. So they go many at a time, and seldom.
+const MAX_TOOL_PICTURES: usize = 16;
+const KEPT_TOOL_PICTURES: usize = 4;
+
+/// Takes the older pictures that tools returned out of a request. Which ones
+/// depends on their number alone, so the next requests have the same start;
+/// only pictures too big for one request go before. How many are still shown.
+fn limit_tool_pictures(messages: &mut [Message], sees: bool) -> usize {
+    let size = |a: &crate::Attachment| match a {
+        crate::Attachment::Image { data, .. } => data.len(),
+        crate::Attachment::Document { .. } => 0,
+    };
+    let pictures = |m: &Message| {
+        let sizes = m.attachments.iter().filter(|a| is_image(a)).map(size);
+        match m.role {
+            Role::Tool => sizes.fold((0, 0), |(n, sum), len| (n + 1, sum + len)),
+            _ => (0, 0),
+        }
+    };
+    let add = |(n, size), (more, len)| (n + more, size + len);
+    let (all, mut bytes): (usize, usize) = messages.iter().map(pictures).fold((0, 0), add);
+    let step = MAX_TOOL_PICTURES - KEPT_TOOL_PICTURES;
+    let out = match sees {
+        true => all.saturating_sub(MAX_TOOL_PICTURES).div_ceil(step) * step,
+        false => all,
+    };
+    let mut gone = 0;
+    for message in messages.iter_mut() {
+        let (here, len) = pictures(message);
+        if here == 0 {
+            continue;
+        }
+        if gone >= out && bytes <= MAX_IMAGE_BYTES {
+            break;
+        }
+        (gone, bytes) = (gone + here, bytes - len);
+        message.attachments.retain(|a| !is_image(a));
+        let why = if sees { OLD_PICTURE } else { NO_PICTURES };
+        message.content = format!("{why}\n{}", message.content);
+    }
+    all - gone
 }
 
 /// The `timing` object the engine stamps into a tool outcome's `meta`
@@ -3413,7 +3466,8 @@ impl Engine {
         // A rule verdict decides first: `ask` prompts even for an ungated
         // tool, `allow` never prompts. With no verdict, the gate rules apply.
         let prompts = |call: &ToolCall| {
-            if self.instruction_target(call).is_some() {
+            let screen = || self.tools.get(&call.name)?.screen();
+            if self.instruction_target(call).is_some() || screen().is_some() {
                 return true;
             }
             match self
@@ -3837,6 +3891,8 @@ impl Engine {
         session_id: SessionId,
         state: &mut RunLoopState,
     ) -> Result<RunSummary> {
+        // Waited for: a process that ends next would cut it short.
+        crate::screen::end(session_id).await;
         self.count_background_spend(session_id, state);
         // Phase 13 self-improving memory: a completed run is a success
         // signal for every memory it surfaced. (Failures currently go
@@ -4769,6 +4825,91 @@ impl Engine {
             .then(|| crate::instructions::target(dir, &call.name, &call.arguments))?
     }
 
+    /// Lets the run of `session` use the screen with `call` ([`crate::screen`]).
+    /// Whether the user was asked just now, which answers for this call too.
+    /// `Err` is the result of a call that does not run.
+    async fn admit_to_screen(
+        &self,
+        session: SessionId,
+        call: &ToolCall,
+        server: &Arc<dyn crate::screen::ScreenServer>,
+        waited: &mut std::time::Duration,
+    ) -> std::result::Result<bool, ToolOutcome> {
+        use crate::screen::{self, Back};
+        let refuse = |text: &str| Err(ToolOutcome::err(format!("refused: {text}")));
+        if self.config.subagent_depth > 0 {
+            return refuse(
+                "only the main agent uses the user's screen. Say in your answer what has to be \
+                 done there",
+            );
+        }
+        if screen::holds(session) {
+            return Ok(false);
+        }
+        let back = screen::taken_back(session);
+        if back == Some(Back::NoAnswer) {
+            return refuse(
+                "the user did not answer whether you may use the screen, and is not asked again \
+                 in this run. Go on without it, or say what is left to do there",
+            );
+        }
+        // First, so that nobody is asked for what cannot be had.
+        let turn = match screen::wait_for_turn(screen::LET_GO).await {
+            Ok(turn) => turn,
+            Err(why) => return refuse(&why),
+        };
+        let approvals = &self.config.approvals;
+        let ruled = approvals.rules.evaluate(&call.name, &call.arguments);
+        let allowed = approvals.allow.contains(&call.name)
+            || ruled.is_some_and(|v| v.effect == RuleEffect::Allow);
+        let ask = !allowed || back.is_some();
+        if ask {
+            let Some(approver) = self.config.approver.as_ref() else {
+                return refuse(&format!(
+                    "the user has to allow the use of their screen, and nobody can be asked in \
+                     this run. They can allow it beforehand with --allow {}",
+                    call.name
+                ));
+            };
+            let question = ToolCall {
+                id: call.id.clone(),
+                name: screen::ASK.into(),
+                arguments: serde_json::json!({
+                    "with": server.name(),
+                    "first": call.name,
+                    "arguments": call.arguments,
+                }),
+            };
+            let _ = crate::take_approval_denial();
+            let asked = std::time::Instant::now();
+            let approved = approver(&crate::ApprovalAsk {
+                call: &question,
+                agent: None,
+                instructions: None,
+            });
+            *waited += asked.elapsed();
+            if !approved {
+                let why = crate::take_approval_denial();
+                if why == Some(crate::ApprovalDenial::TimedOut) {
+                    screen::take_back(session, Back::NoAnswer);
+                }
+                return Err(ToolOutcome::err(format!(
+                    "{}: you do not have the user's screen, and nothing was done there. Do not \
+                     try another way to it, such as from the shell; go on without, or say what is \
+                     left to do there",
+                    approver_denial_message(why)
+                )));
+            }
+        }
+        let told = self.config.on_tool_event.clone();
+        match screen::take(session, Arc::clone(server), turn, told).await {
+            Ok(()) => Ok(ask),
+            Err(why) => Err(ToolOutcome::err(format!(
+                "the screen cannot be used: {why}"
+            ))),
+        }
+    }
+
     /// Ask about a write to an instruction file. The tool runs first without
     /// leave to write, so that a call that would fail asks nobody and the user
     /// sees the very change. `Err` is the result of a call that writes nothing.
@@ -5284,6 +5425,22 @@ impl Engine {
         } else {
             self.admission_for_call(session_id, &call.name, &call.arguments)
         };
+        // The user's screen has a question of its own, which is the answer to
+        // the ordinary one too.
+        let screen = (!user_typed).then(|| tool.screen()).flatten();
+        let admission = match (&screen, admission) {
+            (Some(server), Admission::Run | Admission::Ask) => {
+                match self
+                    .admit_to_screen(session_id, call, server, &mut approval_wait)
+                    .await
+                {
+                    Ok(true) => Admission::Run,
+                    Ok(false) => self.admission_for_call(session_id, &call.name, &call.arguments),
+                    Err(outcome) => return (outcome, false),
+                }
+            }
+            (_, admission) => admission,
+        };
         // Held until the tool has run: it is the permission for this call.
         let instructions = (!user_typed && !matches!(admission, Admission::Refused(_)))
             .then(|| self.instruction_target(call))
@@ -5370,6 +5527,9 @@ impl Engine {
             Ok(outcome) => outcome,
             Err(err) => ToolOutcome::err(format!("tool `{}` failed to run: {err}", call.name)),
         };
+        if let Some(server) = &screen {
+            crate::screen::after_call(session_id, server, &call.name, &mut outcome).await;
+        }
         if let Some(watch) = watch {
             let settled = self.settle_instructions(session_id, call, watch, &mut approval_wait);
             if let Some(note) = settled.await {
@@ -8570,6 +8730,7 @@ mod tests {
                     "delegated_spend_usd": 0.01,
                     "delegated_model": "cheap-partner",
                 })),
+                pictures: Vec::new(),
             })
         }
     }
@@ -11407,6 +11568,44 @@ mod estimate_tests {
 
     /// One large image is a few thousand tokens to a provider. The
     /// estimate must not turn it into a budget failure.
+    #[test]
+    fn pictures_of_tools_go_many_at_a_time_and_only_to_a_model_that_sees() {
+        let result = |n: usize, len: usize| {
+            let mut outcome = ToolOutcome::ok(format!("look {n}"));
+            outcome.pictures = vec![crate::Attachment::Image {
+                media_type: "image/jpeg".into(),
+                data: "x".repeat(len),
+            }];
+            Message::tool_result(format!("c{n}"), &outcome)
+        };
+        let sent = |n: usize, len: usize, model: &str| {
+            let mut messages: Vec<_> = (0..n).map(|i| result(i, len)).collect();
+            limit_images(&mut messages, model, false);
+            messages
+        };
+        let shown = |messages: &[Message]| {
+            let shown = messages.iter().map(|m| !m.attachments.is_empty());
+            shown.collect::<Vec<_>>()
+        };
+        let sees = "claude-opus-5";
+        assert!(shown(&sent(16, 4, sees)).iter().all(|s| *s));
+        // The same twelve are out for the next twelve requests.
+        for n in 17..=28 {
+            let messages = sent(n, 4, sees);
+            assert_eq!(shown(&messages).iter().filter(|s| !**s).count(), 12, "{n}");
+            assert!(!shown(&messages)[11] && shown(&messages)[12], "{n}");
+            assert!(messages[0].content.starts_with(OLD_PICTURE));
+            assert_eq!(messages[12].content, "look 12");
+        }
+        assert_eq!(shown(&sent(29, 4, sees)).iter().filter(|s| **s).count(), 5);
+        // Few, but too big for one request: the oldest go.
+        let big = sent(3, MAX_IMAGE_BYTES / 2, sees);
+        assert_eq!(shown(&big), [false, true, true]);
+        let blind = sent(2, 4, "glm-4.7");
+        assert_eq!(shown(&blind), [false, false]);
+        assert!(blind[1].content.starts_with(NO_PICTURES));
+    }
+
     #[test]
     fn an_image_is_estimated_by_a_ceiling_not_by_its_bytes() {
         let big = crate::Attachment::Image {
@@ -14360,6 +14559,7 @@ mod user_shell_tests {
                 is_error: false,
                 usage: None,
                 meta: None,
+                pictures: Vec::new(),
             })
         }
     }

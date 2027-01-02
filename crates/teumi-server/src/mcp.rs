@@ -1,4 +1,4 @@
-//! `/mcp` and `/browser`: how the MCP servers stand, sign-in, sign-out and a
+//! `/mcp`, `/browser` and `/computer`: how the MCP servers stand, sign-in, sign-out and a
 //! fresh start. What touches config.toml, the browser and the sign-in store is
 //! the host's ([`McpControl`]).
 
@@ -30,7 +30,7 @@ pub struct McpDone {
 }
 
 /// Sign-in, sign-out and the browser's server entry (set by `teumi serve`).
-/// The name is the server's, or for `browser` what the user typed. A login
+/// The name is the server's, or for `browser` and `computer` what the user typed. A login
 /// with no name is for every server that waits for one.
 #[derive(Clone)]
 pub struct McpControl(pub Arc<dyn Fn(McpAction, String, Say) -> ControlFuture + Send + Sync>);
@@ -272,7 +272,8 @@ pub(crate) fn page(
         .into_iter()
         .partition(|s| matches!(s.state, McpState::Known { .. }));
     if servers.is_empty() && known.is_empty() {
-        return "No MCP servers are set up.\n\n/browser on gives the agent a browser.\n/sync \
+        return "No MCP servers are set up.\n\n/browser on gives the agent a browser.\n\
+                /computer on lets it ask for your screen.\n/sync \
                 brings in those of your other coding agents.\nOther servers go into config.toml as [mcp.servers.<name>], with a command or a url.\n"
             .into();
     }

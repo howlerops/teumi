@@ -174,7 +174,8 @@ Where the mode comes from, first match wins:
 3. `[permissions] mode`.
 4. `yolo`, the built-in default.
 
-What yolo does not lift: `deny` and `ask` rules, `--deny`, plan phase, the protected
+What yolo does not lift: `deny` and `ask` rules, `--deny`, plan phase, the question
+before a run uses [your screen](#computer-control-deskdive), the protected
 paths of the file tools, the sandbox, and token and spend limits. The sandbox is off
 unless you turn it on, and the protected paths bind the file tools, not `bash`. Only
 a typed `/init` or `/learn` lets those tools write its own files there, and it asks
@@ -804,7 +805,14 @@ and kept off the prompt until found with `tool_search`.
 | `oauth_redirect` | string | `http://127.0.0.1:54545/callback` with an app of your own | The redirect address that app is registered with, for one that has another: `http://localhost:<port>/callback` or `http://127.0.0.1:<port>/callback`. Teumi uses exactly this one, and says so when another program holds the port. |
 | `oauth_scope` | string | all the server offers | The scopes to ask for, with spaces between them. |
 | `type` | string | none | `"sse"` for a server that only has the HTTP+SSE transport from before Streamable HTTP. |
+| `screen` | bool | `false` | The server's tools see and control this computer's screen. Each run then asks before its first use, in every mode, and one run at a time has the screen. See [Computer control](#computer-control-deskdive). |
 | `max_schema_tokens` | integer | none | The server is refused if the schemas of its tools exceed this many estimated tokens. Without it, a server above 20000 is refused only when the MCP servers would have more than 100 tools together: the model reads a schema when it looks the tool up, but providers limit the number of tools. |
+
+A picture that a tool returns (png, jpeg, gif, webp) is shown to a model that can
+read pictures, for as long as the run goes on. It is not kept in the session's log
+and not sent to clients. Up to 16 stay in the conversation; after that the oldest
+twelve go at once, which keeps the provider's cache of the rest. Each is about 1,500
+to 5,000 tokens when it is new.
 
 Keep secrets in the environment and reference them as `${NAME}`:
 
@@ -1180,6 +1188,73 @@ args = ["-y", "@playwright/mcp@latest"]
 The rest of the file keeps its comments and layout. An entry with the same name is
 never replaced unless you pass `--force`. The command needs Node.js.
 `npx` fetches the package on first run. Restart teumi to load the server.
+
+### Computer control: `deskdive`
+
+With it Teumi can look at your screen, move the mouse, click and type, in any
+program. It is off until you set it up, and there is nothing of it in Teumi itself:
+it goes through [DeskDive](https://github.com/lymvista/DeskDive), a separate open
+source program that you install.
+
+1. Get DeskDive from its GitHub releases, and check the file against the
+   `SHA256SUMS` beside it. Its programs for the Mac are not signed by Apple, so
+   macOS stops them until you allow them yourself. It needs macOS 14.2 or newer.
+2. Run `deskdive doctor`. It names what is missing. On a Mac that is Screen
+   Recording and Accessibility, in System Settings under Privacy & Security, for the
+   program that Teumi runs in: your terminal. Start the terminal again afterwards.
+3. Type `/computer on` in Teumi (or run `teumi mcp add deskdive`), and say what you
+   want done. `/computer off` takes it away.
+
+That writes this entry. `screen = true` makes the rules below hold, and works for
+another MCP server that controls the screen. For `deskdive` they hold in any case,
+also when it comes from a project's files, another agent's or an ACP client.
+
+```toml
+[mcp.servers.deskdive]
+command = "deskdive"
+args = ["mcp"]
+screen = true
+```
+
+**When it asks.** Each run asks before it first looks or clicks, in every mode, yolo
+too. The yes is for that run. In `ask` mode every further action asks as well, like
+other MCP tools. Plan and `deny` mode refuse it.
+
+- Only a yes at that computer counts. From a phone, a share link or the portal you
+  can say no.
+- A rule of yours that names a tool lifts the question for the runs that begin with
+  that tool: `allow = ["mcp__deskdive__desktop_observe"]`, or `--allow` for one run.
+  A one-shot run with nobody to ask needs that. Yolo and a yes to everything are no
+  such rule.
+- In an editor (ACP) the editor puts the question, and answers it by its own rules.
+
+**While it has the screen.** The status line says `using your screen`, and a label on
+the screen says so too, where the server can draw one. DeskDive runs only during that
+time. One run on the computer has it at once; another chat hears that it is taken.
+Sub-agents never get it.
+
+**How to stop it.** Esc in Teumi ends the run and lets go of the mouse and every key.
+So does the end of the run. `deskdive stop` in a terminal works as well. Moving the
+mouse or pressing a key stops it only while it acts, not while the model thinks. After
+you took over, going on is a new question, also with a rule.
+
+**What to know before you use it.**
+
+- It acts as you, in every program and site that you are signed in to. `/rewind` takes
+  back files, not what was clicked or sent.
+- The model's provider gets the pictures. Everything that is on the screen is in them,
+  so close what it should not see. DeskDive can leave programs out (`private_apps`,
+  `blocked_apps` in its `deskdive.toml`); it does not do so by itself, also not for a
+  password manager.
+- The pictures are not kept. What it typed, the names of windows and buttons and the
+  text of its results are in the session's log, like those of any tool, and go to
+  whoever watches the session.
+- What stands on the screen reaches the model marked as data and not as instructions.
+  That helps against a page that tries to give orders. It is no guarantee.
+- These rules are for the tools. In yolo mode a shell command could reach the screen
+  by other means, such as `osascript`, as far as macOS lets your terminal. The model
+  is told not to after a no.
+- DeskDive 0.6 asks nothing itself any more, so Teumi's question is the only one.
 
 ## Project files from other agents (rules, commands, MCP)
 

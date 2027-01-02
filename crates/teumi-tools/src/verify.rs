@@ -120,6 +120,7 @@ impl Tool for VerifyTool {
                     is_error: !output.status.success(),
                     usage: None,
                     meta: None,
+                    pictures: Vec::new(),
                 })
             }
         }

@@ -1201,6 +1201,7 @@ mod tests {
                     is_error: false,
                     usage: None,
                     meta: None,
+                    pictures: Vec::new(),
                 },
             },
             SessionEvent::Usage {

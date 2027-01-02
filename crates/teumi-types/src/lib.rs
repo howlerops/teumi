@@ -122,7 +122,8 @@ impl SessionEvent {
     }
 }
 
-/// A multimodal attachment on a user message (Phase 7).
+/// A multimodal attachment on a user message (Phase 7), or a picture a tool
+/// returned.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Attachment {
@@ -175,7 +176,7 @@ impl Message {
             content: outcome.content.clone(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
-            attachments: Vec::new(),
+            attachments: outcome.pictures.clone(),
             provider_blocks: Vec::new(),
         }
     }
@@ -249,6 +250,11 @@ pub struct ToolOutcome {
     /// turn end. Tools that have nothing to report leave it `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
+    /// Pictures the tool returned, such as one of the screen. They go to the
+    /// model with the result while the run goes on, and nowhere else: not
+    /// into the log, and not to a client.
+    #[serde(skip)]
+    pub pictures: Vec<Attachment>,
 }
 
 impl ToolOutcome {
@@ -258,6 +264,7 @@ impl ToolOutcome {
             is_error: false,
             usage: None,
             meta: None,
+            pictures: Vec::new(),
         }
     }
     pub fn err(content: impl Into<String>) -> Self {
@@ -266,6 +273,7 @@ impl ToolOutcome {
             is_error: true,
             usage: None,
             meta: None,
+            pictures: Vec::new(),
         }
     }
 }
@@ -978,6 +986,9 @@ pub enum ToolActivity {
     /// A background shell command started or settled (see
     /// [`BackgroundJob`]). Not a swarm-row or tool-strip change.
     Job { job: BackgroundJob },
+    /// The run took the user's screen, through the MCP server named, or let go
+    /// of it (`None`). UI effect: a warning in the status line while it has it.
+    Screen { server: Option<String> },
 }
 
 /// How a background shell command stands.
