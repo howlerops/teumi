@@ -1435,25 +1435,81 @@ written by `teumi auth set` (and by `/auth` in the app) are kept in
 | `zai` | `ZAI_API_KEY` | `ZAI_BASE_URL` | `https://api.z.ai/api/paas/v4` |
 | `openai-responses` | `OPENAI_API_KEY` (required) | `OPENAI_BASE_URL` | `https://api.openai.com/v1`, path `/responses`. The OpenAI Responses API with a plain API key: same request and stream code as `chatgpt`, reasoning items replayed; no ChatGPT account header, no token refresh. Its reasoning blocks are scoped to this provider id, separate from `chatgpt` |
 | `chatgpt` | none; uses a stored ChatGPT sign-in | none | ChatGPT backend |
-
-A model's own reasoning goes back to it on every request where the service
-says it takes it: OpenAI's Responses API, OpenRouter, Z.ai, DeepSeek and
-Moonshot. The last four are told by the host of the base URL. Other chat
-completions servers do not get it, because the common API has no field for it.
-
-The stored ChatGPT sign-in (EXPERIMENTAL) is created by `teumi auth login
---provider chatgpt` (device code in the browser), by `auth add` option `g`, or by
-reusing `~/.codex/auth.json` at first run. It lives in `~/.teumi/auth/openai.json`
-(mode 0600) with the account id the backend requires; the access token is
-refreshed with the stored refresh token. `teumi auth status` shows it masked and
-`teumi auth logout chatgpt` deletes it. `OPENAI_API_KEY` is not touched by
-either command.
 | `groq` | `GROQ_API_KEY` | `GROQ_BASE_URL` | `https://api.groq.com/openai/v1` |
 | `google` | `GEMINI_API_KEY` | `GOOGLE_BASE_URL` | `https://generativelanguage.googleapis.com/v1beta/openai` |
 | `cerebras` | `CEREBRAS_API_KEY` | `CEREBRAS_BASE_URL` | `https://api.cerebras.ai/v1` |
 | `mistral` | `MISTRAL_API_KEY` | `MISTRAL_BASE_URL` | `https://api.mistral.ai/v1` |
 | `nvidia` | `NVIDIA_API_KEY` | `NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` |
 | `openrouter` | `OPENROUTER_API_KEY` | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` |
+
+A model's own reasoning goes back to it on every request where the service
+says it takes it: OpenAI's Responses API, OpenRouter, Z.ai, DeepSeek and
+Moonshot. The last four are told by the host of the base URL. Other chat
+completions servers do not get it, because the common API has no field for it.
+
+#### Several accounts at one provider
+
+ChatGPT can have several sign-ins, and each provider with an API key several
+keys, nine of a kind at most. The first is used, and the others are its backups,
+in order. With one account nothing below applies.
+
+| To | In the app, on `/auth` | In a shell |
+|---|---|---|
+| add a sign-in | `b` on ChatGPT (web: `add a backup sign-in`) | `teumi auth login --provider chatgpt --backup` |
+| add a key | `b` on the provider (web: `add a backup key`) | `teumi auth set <provider> --backup` |
+| put one first | Enter on its row (web: `use first`) | `teumi auth first <provider> <number>` |
+| see them, and which one is in use | the rows under the provider, `/usage` | `teumi auth status` |
+| sign out of one | `d` on its row (web: `remove`) | `teumi auth logout <provider> <number>`, or `all` |
+
+`<provider>` is an id of the table above, `chatgpt` for the sign-ins.
+
+- **When the next one goes on.** At once, in the same step, when an account is
+  used up (a limit that lasts over a minute, no quota or balance left), its
+  sign-in or key is refused (401, 403) after a refresh was tried, or it does not
+  have the model. A shorter limit is waited out first, as with one account. A
+  server error or a lost connection does not change the account: it is not the
+  account's fault. Only a sign-in that ran out and cannot be renewed just then is
+  passed over, for two minutes.
+- **When the first one comes back.** With your next message once its limit is
+  over, or after a compaction, and never in the middle of a run: the prompt
+  cache belongs to one account, and a change reads the whole chat again at full
+  price. A limit counts for one model. An account whose limit has no known end is
+  asked again after 15 minutes, and any other after an hour at the latest.
+- **When none is left.** The run stops and names the time at which the first of
+  them is free again; `/autoretry` waits for that one.
+- **What you see.** A line in the chat when the account changes (`ChatGPT:
+  sign-in 1 is used up until 14:05, going on with sign-in 2`), a step over ACP,
+  a line on stderr in a shell. Addresses and keys are shown masked only.
+- **What is kept apart.** The model's encrypted reasoning can be read only by the
+  account it was made for, and is left out of a request to another one; the text
+  of the chat stays. Tokens and cost are summed by model, not by account.
+- Every window, sub-agent and `teumi serve` shares the order and the limits. A
+  new sign-in counts at once everywhere, a new key in other windows at their next
+  start.
+- Nothing goes from a subscription to an API key by itself, because a key costs
+  money. Claude has one subscription sign-in; while it is there, Anthropic keys
+  are not used.
+- `teumi auth login --provider chatgpt` without `--backup` replaces the sign-in
+  while there is one. With several, it renews the one you sign in to, or adds it
+  last.
+
+The first sign-in is where it always was, and the others are beside it, in
+`~/.teumi/auth/chatgpt/`; `accounts.json` has the order and the masked names,
+`limits.json` who is used up. Further keys are `OPENAI_2_API_KEY`,
+`OPENAI_3_API_KEY` and so on (`GROQ_2_API_KEY`, ...), in the env file or exported.
+A key that your shell exports under the first name goes first. A Teumi that is too
+old for this uses `openai.json` and the first key; if you signed out of the
+sign-in in that file, it finds none until you sign in again. `teumi handoff` takes no sign-ins along: the other machine uses its own.
+
+#### The ChatGPT sign-in
+
+The stored ChatGPT sign-in (EXPERIMENTAL) is created by `teumi auth login
+--provider chatgpt` (device code in the browser), by `auth add` option `g`, or by
+reusing `~/.codex/auth.json` at first run. It lives in `~/.teumi/auth/openai.json`
+(mode 0600; [further ones](#several-accounts-at-one-provider) beside it) with the account id the backend requires; the access token is
+refreshed with the stored refresh token. `teumi auth status` shows it masked and
+`teumi auth logout chatgpt` deletes it. `OPENAI_API_KEY` is not touched by
+either command.
 
 `--provider` accepts only `anthropic`, `openai-compat`, `openai-responses`,
 `chatgpt`, `zai` and `mock`. The other ids work through `default_provider`, through `/model` in the

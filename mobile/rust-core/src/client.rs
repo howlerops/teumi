@@ -1479,6 +1479,26 @@ impl RemoteClient {
         ))
     }
 
+    /// Change which accounts a provider has, or their order: one more sign-in
+    /// or key, which goes first, one signed out of. Only for a row that lists
+    /// `accounts` (an older server does not know it). Answered like
+    /// [`Self::auth_set_key`]; a sign-in streams into `state().oauth`.
+    pub fn auth_account(
+        &self,
+        session_id: Uuid,
+        provider: &str,
+        change: teumi_protocol::AccountChange,
+    ) -> Result<(), ClientError> {
+        self.send_frame(Frame::request(
+            self.next_request_id(),
+            Payload::AuthAccount {
+                session_id,
+                provider: provider.into(),
+                change,
+            },
+        ))
+    }
+
     /// Create an empty session without submitting a task.
     pub fn new_session(&self, title: Option<&str>) -> Result<(), ClientError> {
         self.explicit_session();

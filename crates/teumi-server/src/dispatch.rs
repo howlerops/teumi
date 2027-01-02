@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use teumi_core::{leftover, Phase, SessionId};
+use teumi_core::{accounts, leftover, Phase, SessionId};
 use teumi_protocol::{
-    ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
+    AccountChange, ConfigPatch, Decision, ForkOriginWire, Frame, ModelWire, Payload, PlanDecision,
     SessionMetaWire, PROTOCOL_VERSION,
 };
 use teumi_types::APPROVED_PLAN_TASK;
@@ -455,6 +455,7 @@ pub(crate) fn relay_tier(scope: SessionId, payload: &Payload) -> Result<RelayTie
         | Payload::SetSecret { value: Some(_), .. }
         | Payload::AuthRemove { .. }
         | Payload::AuthReuse { .. }
+        | Payload::AuthAccount { .. }
         | Payload::PersistRouter { .. }
         | Payload::PersistDefaultModel { .. }
         | Payload::SetSkillHidden { .. }
@@ -1021,7 +1022,19 @@ async fn dispatch_frame(
             session_id,
             provider,
         } => {
-            handle_auth_start(state, ctx, request_id, session_id, provider).await;
+            handle_auth_start(state, ctx, request_id, session_id, provider, false).await;
+        }
+        Payload::AuthAccount {
+            session_id,
+            provider,
+            change: AccountChange::AddSignIn,
+        } => {
+            handle_auth_start(state, ctx, request_id, session_id, provider, true).await;
+        }
+        Payload::AuthAccount {
+            provider, change, ..
+        } => {
+            handle_auth_account(state, ctx, request_id, &provider, change);
         }
         Payload::AuthSetKey {
             session_id,
@@ -2601,7 +2614,13 @@ async fn handle_auth_start(
     request_id: Option<u64>,
     session_id: SessionId,
     provider: String,
+    backup: bool,
 ) {
+    if backup && provider != CHATGPT_ROW {
+        let text = format!("{}: one sign-in only", provider_display_name(&provider));
+        send(ctx, error(request_id, text));
+        return;
+    }
     // The provider's sign-in flow runs HERE (the browser opens on
     // the server machine); progress streams to the session as
     // oauth_progress frames and the outcome lands as a note.
@@ -2702,14 +2721,18 @@ async fn handle_auth_start(
                     );
                     let (tokens, account) =
                         teumi_core::auth::oauth::chatgpt::finish(&device).await?;
-                    teumi_core::auth::oauth::chatgpt::save(
-                        &teumi_core::auth::oauth::chatgpt::ChatGptAuth {
-                            access_token: tokens.access_token.clone(),
-                            refresh_token: tokens.refresh_token.clone(),
-                            account_id: account,
-                        },
-                    )?;
-                    Ok("signed in with your subscription".to_string())
+                    let auth = teumi_core::auth::oauth::chatgpt::ChatGptAuth {
+                        access_token: tokens.access_token.clone(),
+                        refresh_token: tokens.refresh_token.clone(),
+                        account_id: account,
+                    };
+                    let store = accounts::Store::open()?;
+                    let id_token = tokens.id_token.as_deref();
+                    let saved = match backup {
+                        true => store.add(&auth, id_token)?,
+                        false => store.sign_in(&auth, id_token)?,
+                    };
+                    Ok(signed_in_text(saved))
                 }
             }
         }
@@ -2751,6 +2774,117 @@ async fn handle_auth_start(
             },
         ),
     );
+}
+
+/// The credentials row that the ChatGPT sign-ins are on.
+const CHATGPT_ROW: &str = "openai-compat";
+
+/// What a finished ChatGPT sign-in says.
+fn signed_in_text(saved: accounts::Saved) -> String {
+    match saved {
+        accounts::Saved { total: 1, .. } => "signed in with your subscription".into(),
+        accounts::Saved {
+            number,
+            total,
+            renewed: true,
+        } => format!("sign-in {number} of {total} is renewed"),
+        accounts::Saved { number, total, .. } => {
+            format!("sign-in {number} of {total} is saved, for when the ones before it are used up")
+        }
+    }
+}
+
+/// `auth_account`, but for the sign-in, which takes a while: one more key,
+/// another order, or one account less.
+fn handle_auth_account(
+    state: &Arc<ServerState>,
+    ctx: &mut ConnCtx,
+    request_id: Option<u64>,
+    provider: &str,
+    change: AccountChange,
+) {
+    let Some(info) = teumi_core::auth::provider_info(provider) else {
+        let text = format!("unknown provider {provider}");
+        let kind = teumi_protocol::ErrorKind::NotFound;
+        send(ctx, error_kind(request_id, text, kind));
+        return;
+    };
+    match change_account(&info, change) {
+        Ok(text) => {
+            reload_after_credential(&state.hub);
+            let text = format!("{}: {text}", info.name);
+            send(ctx, reply(request_id, None, Payload::Note { text }));
+            let rows = Payload::AuthProviders {
+                rows: auth_provider_rows(),
+                setup: state.hub.provider_setup(),
+            };
+            send(ctx, reply(None, None, rows));
+        }
+        Err(e) => send(ctx, error(request_id, format!("{}: {e}", info.name))),
+    }
+}
+
+fn change_account(
+    info: &teumi_core::auth::ProviderInfo,
+    change: AccountChange,
+) -> std::io::Result<String> {
+    use teumi_protocol::AccountKind::{Key, SignIn};
+    let sign_ins = |kind, number: u32, label: &str| {
+        if kind == SignIn && info.provider_id != CHATGPT_ROW {
+            let why = "its sign-in is the only one it can have";
+            return Err(std::io::Error::other(why));
+        }
+        let rows = accounts::rows(match kind {
+            SignIn => accounts::CHATGPT,
+            Key => info.provider_id,
+        });
+        // Another window can have changed the order since the client's list.
+        let row = rows.iter().find(|row| row.number == number as usize);
+        if row.is_some_and(|row| row.label != label) {
+            let why = "the accounts have changed since; look at the list again";
+            return Err(std::io::Error::other(why));
+        }
+        match kind {
+            SignIn => accounts::Store::open().map(Some),
+            Key => Ok(None),
+        }
+    };
+    let env = teumi_core::auth::env_file;
+    Ok(match change {
+        // Taken before this is called.
+        AccountChange::AddSignIn => return Err(std::io::Error::other("no sign-in to add")),
+        AccountChange::AddKey { key } => {
+            let saved = accounts::add_key(&env()?, info.env_var, key.trim())?;
+            match saved.renewed {
+                true => format!("key {} is there already", saved.number),
+                false => format!("key {} of {} saved", saved.number, saved.total),
+            }
+        }
+        AccountChange::First {
+            kind,
+            number,
+            label,
+        } => match sign_ins(kind, number, &label)? {
+            Some(store) => format!("{} goes first", store.make_first(number as usize)?.label),
+            None => {
+                let number = number as usize;
+                accounts::make_key_first(&env()?, info.env_var, number, info.name)?;
+                format!("key {number} goes first")
+            }
+        },
+        AccountChange::Remove {
+            kind,
+            number,
+            label,
+        } => match sign_ins(kind, number, &label)? {
+            Some(store) => format!("signed out of {}", store.remove(number as usize)?.label),
+            None => {
+                let number = number as usize;
+                accounts::remove_key(&env()?, info.env_var, number, info.name)?;
+                format!("key {number} removed")
+            }
+        },
+    })
 }
 
 /// The connection that asked for a sign-in: where its private progress
@@ -2841,6 +2975,7 @@ async fn handle_auth_set_key(
     match teumi_core::auth::set_key_in_env_file(&path, info.env_var, &key) {
         Ok(()) => {
             std::env::set_var(info.env_var, &key);
+            accounts::forget_key(info.env_var, &key);
             let _ = session_id;
             reload_after_credential(&state.hub);
             send(
@@ -3430,6 +3565,34 @@ fn provider_display_name(provider_id: &str) -> String {
 
 fn auth_provider_rows() -> Vec<teumi_protocol::AuthProviderWire> {
     use teumi_core::auth::{oauth_capable, oauth_signed_in, provider_registry};
+    use teumi_protocol::{AccountKind, AccountWire};
+    let account_rows = |provider: &str| -> Vec<AccountWire> {
+        let sign_ins = match provider {
+            CHATGPT_ROW => accounts::rows(accounts::CHATGPT),
+            _ => Vec::new(),
+        };
+        let mut keys = accounts::rows(provider);
+        // A subscription is never followed by a key that costs money.
+        if oauth_signed_in(provider) {
+            for key in &mut keys {
+                key.in_use = false;
+                key.state = "not used while signed in".into();
+            }
+        }
+        let all = sign_ins.into_iter().chain(keys);
+        all.map(|row| AccountWire {
+            kind: match row.kind {
+                accounts::Kind::SignIn => AccountKind::SignIn,
+                accounts::Kind::Key => AccountKind::Key,
+            },
+            number: row.number as u32,
+            label: row.label,
+            state: row.state,
+            in_use: row.in_use,
+            expired: row.out == Some(accounts::Why::SignIn),
+        })
+        .collect()
+    };
     provider_registry()
         .iter()
         .map(|info| {
@@ -3445,6 +3608,7 @@ fn auth_provider_rows() -> Vec<teumi_protocol::AuthProviderWire> {
                 label: info.name.to_string(),
                 status,
                 oauth_capable: oauth_capable(info.provider_id),
+                accounts: account_rows(info.provider_id),
             }
         })
         .collect()
@@ -3567,6 +3731,7 @@ fn variant_name(payload: &Payload) -> &'static str {
         Payload::SetSecret { .. } => "set_secret",
         Payload::AuthRemove { .. } => "auth_remove",
         Payload::AuthReuse { .. } => "auth_reuse",
+        Payload::AuthAccount { .. } => "auth_account",
         Payload::AuthProviders { .. } | Payload::AuthProvidersReq {} => "auth_providers",
         Payload::PersistRouter { .. } => "persist_router",
         Payload::PersistDefaultModel { .. } => "persist_default_model",
@@ -4435,6 +4600,15 @@ mod tests {
                 [false, false, false, false],
             ),
             (
+                "auth_account",
+                Payload::AuthAccount {
+                    session_id: own,
+                    provider: "p".into(),
+                    change: AccountChange::AddSignIn,
+                },
+                [false, false, false, false],
+            ),
+            (
                 "auth_reuse",
                 Payload::AuthReuse {
                     session_id: own,
@@ -4710,6 +4884,7 @@ mod tests {
         "set_secret",
         "hello",
         "attach",
+        "auth_account",
         "detach",
         "submit",
         "interrupt",
@@ -5099,6 +5274,163 @@ mod tests {
             },
             other => panic!("expected a reply, got {other:?}"),
         }
+    }
+
+    /// The accounts of a provider over the socket: a backup key, the order, and
+    /// one signed out of. No answer holds a key or a token.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // serialises env mutation; single-threaded runtime
+    async fn auth_account_adds_orders_and_removes() {
+        use teumi_protocol::{AccountKind, AccountWire};
+        let _guard = CREDENTIAL_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _dir) = test_state();
+        let home = tempfile::tempdir().unwrap();
+        let saved: Vec<_> = ["HOME", "TEUMI_CONFIG", "GROQ_API_KEY", "GROQ_2_API_KEY"]
+            .map(|name| (name, std::env::var_os(name)))
+            .into();
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("TEUMI_CONFIG", home.path().join("config"));
+        std::env::remove_var("GROQ_API_KEY");
+        let sign_in = |user: &str| teumi_core::auth::oauth::chatgpt::ChatGptAuth {
+            access_token: format!("tok_{user}_fixture"),
+            refresh_token: Some(format!("r_{user}_fixture")),
+            account_id: format!("acct_0123456789_{user}"),
+        };
+        let store = accounts::Store::open().unwrap();
+        store.sign_in(&sign_in("one"), None).unwrap();
+        store.add(&sign_in("two"), None).unwrap();
+
+        let sign_ins = store.sign_ins();
+        let (first, second) = (sign_ins[0].label.clone(), sign_ins[1].label.clone());
+        let label = teumi_core::auth::mask_key;
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut local = ConnCtx::new(tx);
+        local.authed = true;
+        let mut said = Vec::new();
+        let mut last: Vec<AccountWire> = Vec::new();
+        let sign_in_kind = AccountKind::SignIn;
+        for (provider, change) in [
+            (
+                "groq",
+                AccountChange::AddKey {
+                    key: "gsk_first_fixture".into(),
+                },
+            ),
+            (
+                "groq",
+                AccountChange::AddKey {
+                    key: "gsk_second_fixture".into(),
+                },
+            ),
+            (
+                "groq",
+                AccountChange::First {
+                    kind: AccountKind::Key,
+                    number: 2,
+                    label: label("gsk_second_fixture"),
+                },
+            ),
+            (
+                "openai-compat",
+                AccountChange::First {
+                    kind: sign_in_kind,
+                    number: 2,
+                    label: second.clone(),
+                },
+            ),
+            (
+                "openai-compat",
+                AccountChange::Remove {
+                    kind: sign_in_kind,
+                    number: 2,
+                    label: first.clone(),
+                },
+            ),
+            (
+                "openai-compat",
+                AccountChange::Remove {
+                    kind: sign_in_kind,
+                    number: 7,
+                    label: first.clone(),
+                },
+            ),
+            (
+                "openai-compat",
+                // What a window shows that missed the change of order.
+                AccountChange::Remove {
+                    kind: sign_in_kind,
+                    number: 1,
+                    label: first.clone(),
+                },
+            ),
+            ("groq", AccountChange::AddSignIn),
+        ] {
+            let payload = Payload::AuthAccount {
+                session_id: SessionId::new_v4(),
+                provider: provider.into(),
+                change,
+            };
+            assert!(!format!("{payload:?}").contains("fixture"));
+            handle_frame(&state, &mut local, true, Frame::request(1, payload)).await;
+            while let Ok(out) = rx.try_recv() {
+                let Outbound::Reply(frame) = out else {
+                    panic!("expected a reply")
+                };
+                let text = serde_json::to_string(&frame).unwrap();
+                assert!(!text.contains("_fixture"), "{text}");
+                match frame.payload {
+                    Payload::Note { text } => said.push(text),
+                    Payload::Error { message, .. } => said.push(format!("error: {message}")),
+                    Payload::AuthProviders { rows, .. } => {
+                        last = rows.into_iter().flat_map(|row| row.accounts).collect();
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        let keys = accounts::keys_now("GROQ_API_KEY");
+        let old_place = home.path().join(".teumi/auth/openai.json").exists();
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+
+        assert_eq!(keys, ["gsk_second_fixture", "gsk_first_fixture"]);
+        assert!(!old_place, "the first sign-in went, the second stayed");
+        let states: Vec<(AccountKind, u32, &str)> = last
+            .iter()
+            .map(|a| (a.kind, a.number, a.state.as_str()))
+            .collect();
+        let expected = [
+            (AccountKind::SignIn, 1, "in use"),
+            (AccountKind::Key, 1, "in use"),
+            (AccountKind::Key, 2, "ready"),
+        ];
+        assert_eq!(states, expected, "{last:?}");
+        assert_eq!(
+            said[..3],
+            [
+                "Groq: key 1 of 1 saved",
+                "Groq: key 2 of 2 saved",
+                "Groq: key 2 goes first"
+            ]
+        );
+        assert!(
+            said[3].ends_with("goes first") && said[4].contains("signed out of"),
+            "{said:?}"
+        );
+        assert!(
+            said[5].contains("there is no ChatGPT sign-in 7"),
+            "{said:?}"
+        );
+        assert!(said[6].contains("look at the list again"), "{said:?}");
+        assert!(
+            said[7].starts_with("error: ") && said[7].contains("one sign-in only"),
+            "{said:?}"
+        );
     }
 
     /// providers get a NotFound error.

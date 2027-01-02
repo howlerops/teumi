@@ -60,7 +60,7 @@ use teumi_core::{
     estimate_tokens, CompactionPolicy, Engine, EngineConfig, ModelProvider, SessionEvent,
     SessionId, SessionStore, StreamDelta, Usage,
 };
-use teumi_providers::{provider_from_env, RetryingProvider};
+use teumi_providers::RetryingProvider;
 use teumi_server::usage::{cache_hit_column, cost_text, subagent_split, usage_row_cost, Spend};
 use teumi_store::JsonlSessionStore;
 use teumi_tools::{default_registry_with_memory, VerifyTool};
@@ -615,7 +615,12 @@ enum AuthAction {
     /// Sign in to a subscription: the Claude subscription by default
     /// (browser, PKCE + localhost callback), or ChatGPT with
     /// `--provider chatgpt` (device code in the browser). EXPERIMENTAL.
-    Login,
+    Login {
+        /// Keep the ChatGPT sign-in that is there and add this one after it:
+        /// Teumi goes on with it when the first cannot be used.
+        #[arg(long)]
+        backup: bool,
+    },
     /// Store an API key without the wizard: `auth set <provider> [key]`.
     /// Omit the key (or pass `-`) to read it from stdin — piped secrets
     /// never touch shell history or `ps` output.
@@ -624,14 +629,29 @@ enum AuthAction {
     Set {
         provider_id: String,
         key: Option<String>,
+        /// Keep the provider's keys that are there and add this one after
+        /// them: Teumi goes on with it when the first cannot be used.
+        #[arg(long)]
+        backup: bool,
     },
-    /// Show every provider's configured key (masked) and OAuth state.
+    /// Show every provider's configured key (masked) and OAuth state, and the
+    /// order of a provider that has several.
     Status,
+    /// Use one of several sign-ins or keys before the others:
+    /// `auth first chatgpt 2`.
+    First {
+        /// `chatgpt`, or a provider with several keys.
+        provider_id: String,
+        /// Its number in `auth status`.
+        number: usize,
+    },
     /// Delete stored credentials. Bare `logout` clears Claude OAuth
     /// tokens; `logout <provider>` removes that provider's saved key.
     Logout {
         /// Provider id (zai, anthropic, groq, …); omit for Claude OAuth.
         provider_id: Option<String>,
+        /// Which one, of several: its number in `auth status`, or `all`.
+        which: Option<String>,
     },
 }
 
@@ -2836,6 +2856,7 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
     use std::sync::atomic::{AtomicBool, Ordering};
     // Text of the turn stands on the screen, and no line end after it.
     let shown = AtomicBool::new(false);
+    let accounts = std::sync::Mutex::new(teumi_core::AccountSeen::default());
     // Nothing draws a chart, a table or a form here: they print as markdown.
     let plain = std::sync::Mutex::new(teumi_view::gen_ui::PlainStream::default());
     let plain = move |step: &dyn Fn(&mut teumi_view::gen_ui::PlainStream) -> String| {
@@ -2849,6 +2870,12 @@ fn stdout_delta_sink() -> Arc<teumi_core::DeltaSink> {
         }
         StreamDelta::Reasoning(_) => {}
         StreamDelta::ToolCallReady(_) | StreamDelta::ToolCallBegun { .. } => {}
+        StreamDelta::Account { .. } => {
+            let mut accounts = accounts.lock().unwrap_or_else(|broken| broken.into_inner());
+            if let Some(line) = accounts.line(&delta) {
+                eprintln!("teumi: {line}");
+            }
+        }
         // Stderr, so piped output stays the model's text alone.
         StreamDelta::Retrying {
             retry,
@@ -2897,7 +2924,11 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
             teumi_core::credential_overlay::shared(),
             env,
         ) {
-            return Ok(Arc::new(RetryingProvider::new(Arc::new(provider))));
+            return Ok(teumi_providers::accounts::with_keys(
+                pid,
+                Arc::new(provider),
+                teumi_core::brand::env_var,
+            ));
         }
     }
     Ok(match pid {
@@ -2906,11 +2937,13 @@ pub(crate) fn build_provider_shim(pid: &str) -> anyhow::Result<Arc<dyn ModelProv
             Some(scripted) => Arc::new(RetryingProvider::new(Arc::new(scripted))),
             None => Arc::new(teumi_core::testing::rich_demo_provider()),
         },
-        other => Arc::new(RetryingProvider::new(provider_from_env(other).map_err(
-            |err| {
-                anyhow::anyhow!(err.to_string()).context(format!("cannot start provider `{other}`"))
-            },
-        )?)),
+        // One account or several: see `teumi_providers::accounts`.
+        other => teumi_providers::accounts::build(other, |name| {
+            teumi_core::brand::env_var(name).filter(|value| !value.is_empty())
+        })
+        .map_err(|err| {
+            anyhow::anyhow!(err.to_string()).context(format!("cannot start provider `{other}`"))
+        })?,
     })
 }
 

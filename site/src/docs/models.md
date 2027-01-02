@@ -18,6 +18,22 @@ teumi auth set anthropic
 teumi auth status
 ```
 
+## A second account for when the first runs out
+
+Two ChatGPT plans, or two keys at one provider? Save both. Teumi uses the first, and when that one hits its limit the second goes on in the middle of the job. The chat says so.
+
+```sh
+teumi auth login --provider chatgpt
+teumi auth login --provider chatgpt --backup
+teumi auth status
+```
+
+For a key it's `teumi auth set openai-compat --backup`. In the app, open `/auth`, choose the provider and press `b`.
+
+To change which one goes first, press Enter on it there, or run `teumi auth first chatgpt 2`. Once its limit is over, the first one is used again from your next message on.
+
+Teumi never goes from a subscription to an API key by itself, because a key costs money. Claude has one subscription sign-in.
+
 ## Providers
 
 | Provider | Variable for the key | Notes |

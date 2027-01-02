@@ -257,6 +257,27 @@ fn spend_rows(spend: &Spend) -> String {
     out
 }
 
+/// The accounts of each provider that has several, and which one answers.
+fn accounts_in_use() -> String {
+    use teumi_core::accounts::{provider_name, rows, CHATGPT};
+    let registry = teumi_core::auth::provider_registry().into_iter();
+    let providers = std::iter::once(CHATGPT).chain(registry.map(|info| info.provider_id));
+    let mut out = String::new();
+    for provider in providers {
+        let rows = rows(provider);
+        if rows.len() < 2 {
+            continue;
+        }
+        out.push_str(&format!("\n# {}\n", provider_name(provider)));
+        for row in rows {
+            let (kind, number) = (row.kind.word(), row.number);
+            // By number only: guests of a share link can read the page too.
+            out.push_str(&format!("- {kind} {number}: {}\n", row.state));
+        }
+    }
+    out
+}
+
 async fn usage(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<String, String> {
     let mut out = String::from("# this session\n");
     let mut here = Spend::default();
@@ -267,6 +288,7 @@ async fn usage(state: &Arc<ServerState>, session: Option<SessionId>) -> Result<S
         out.push_str(&spend_rows(&here));
     }
 
+    out.push_str(&accounts_in_use());
     let now = Timestamp::now();
     let sessions = state.store.list().await.map_err(|e| e.to_string())?;
     let mut spans = [

@@ -80,23 +80,7 @@ fn first(text: &str) -> (&str, &str) {
         .map_or((text, ""), |(word, rest)| (word, rest.trim_start()))
 }
 
-/// How a time is shown: `17:30` today, `Thu 17:30` within a week, else with
-/// the date.
-pub fn shown(at_unix: u64, now: &Zoned) -> String {
-    let Ok(at) = Timestamp::from_second(i64::try_from(at_unix).unwrap_or(i64::MAX)) else {
-        return String::new();
-    };
-    let at = at.to_zoned(now.time_zone().clone());
-    let days = (at.timestamp().as_second() - now.timestamp().as_second()) / (i64::from(DAY) * 60);
-    let format = if at.date() == now.date() {
-        "%H:%M"
-    } else if (0..6).contains(&days) {
-        "%a %H:%M"
-    } else {
-        "%b %-d %H:%M"
-    };
-    at.strftime(format).to_string()
-}
+pub use teumi_types::shown_time as shown;
 
 /// The firing after `last`, later than `now`. Whole days keep the time on the
 /// wall clock when the clocks change.

@@ -38,7 +38,10 @@ use crate::diff::{
 use crate::help::{HELP_TABS, HELP_VISIBLE};
 use crate::nav::{FormKind, NavStep, NavView, PickerRow, Screen};
 use teumi_mobile_core::view::REMOVE_LABEL;
-use teumi_mobile_core::view::{auth_reuse_hint, AUTH_ROW_REUSE_LABEL};
+use teumi_mobile_core::view::{
+    account_row_hint, auth_reuse_hint, AUTH_BACKUP_KEY_HINT, AUTH_ROW_BACKUP_KEY_LABEL,
+    AUTH_ROW_BACKUP_SIGN_IN_LABEL, AUTH_ROW_FIRST_LABEL, AUTH_ROW_REUSE_LABEL,
+};
 use teumi_mobile_core::view::{
     CLOUD_ACCOUNTS_EMPTY_LABEL, CLOUD_ACCOUNTS_LABEL, CLOUD_ACCOUNT_ADD_LABEL,
     CLOUD_ACCOUNT_PICK_LABEL, CLOUD_BRANCH_LABEL, CLOUD_LABEL, CLOUD_NO_ACCOUNT_LABEL,
@@ -46,6 +49,7 @@ use teumi_mobile_core::view::{
     CLOUD_RUNS_LABEL, CLOUD_RUN_LABEL, CLOUD_START_LABEL, CLOUD_STOP_LABEL, CLOUD_TOKEN_HINT,
     CLOUD_TOKEN_PLACEHOLDER, CLOUD_WAKE_LABEL, VAULT_NOTE_LABEL,
 };
+use teumi_protocol::AccountKind;
 
 /// Picker rows the list shows at once (a longer list is filtered, not scrolled).
 pub(crate) const PICKER_SLOTS: usize = 16;
@@ -750,6 +754,9 @@ fn auth_row(
         let hint = move || {
             nav.with(|n| {
                 n.auth.get(i).filter(|_| n.selected == i).map(|r| {
+                    if let Some(account) = &r.account {
+                        return account_row_hint(account);
+                    }
                     let keys = auth_row_hint(r.oauth_capable, r.state(n.auth_progress.as_ref()));
                     match r.reuse.as_deref().filter(|_| !r.signed_in()) {
                         Some(source) => format!("{} \u{00b7} {keys}", auth_reuse_hint(source)),
@@ -775,9 +782,13 @@ fn auth_row(
         });
         // A row with a sign-in another tool holds offers to reuse it.
         let reuse_actions = remove_actions.clone();
+        let account_actions = remove_actions.clone();
         view()
             .flex_row()
             .child(press)
+            .child(account_buttons(nav, i, move |label, step| {
+                tap(label, account_actions.clone(), UiAction::Nav(step))
+            }))
             .child(when(
                 move || {
                     nav.with(|n| n.auth.get(i).is_some_and(|r| r.reuse.is_some() && !r.signed_in()))
@@ -803,6 +814,35 @@ fn auth_row(
     } else {
         row
     }
+}
+
+/// The web's buttons on a credentials row for several accounts: one more
+/// sign-in or key, and which one goes first. `button` draws one.
+pub(crate) fn account_buttons<E: IntoElement + 'static>(
+    nav: Signal<NavView>,
+    i: usize,
+    button: impl Fn(&'static str, NavStep) -> E + Clone + 'static,
+) -> impl IntoElement {
+    let takes = move |kind| nav.with(|n| n.auth.get(i).is_some_and(|r| r.offers_backup(kind)));
+    let follows = move || {
+        nav.with(|n| n.auth.get(i).and_then(|r| r.account.as_ref()).is_some_and(|a| a.number > 1))
+    };
+    let (sign_in, key) = (button.clone(), button.clone());
+    view()
+        .flex_row()
+        .gap(px(8.0))
+        .child(when(
+            move || takes(AccountKind::SignIn),
+            move || {
+                let step = NavStep::BackupRow(i, Some(AccountKind::SignIn));
+                sign_in(AUTH_ROW_BACKUP_SIGN_IN_LABEL, step)
+            },
+        ))
+        .child(when(
+            move || takes(AccountKind::Key),
+            move || key(AUTH_ROW_BACKUP_KEY_LABEL, NavStep::BackupRow(i, Some(AccountKind::Key))),
+        ))
+        .child(when(follows, move || button(AUTH_ROW_FIRST_LABEL, NavStep::FirstRow(i))))
 }
 
 /// A tap-able text control: a bold line that sends `press` (web only).
@@ -1187,7 +1227,8 @@ pub(crate) fn key_title(nav: Signal<NavView>) -> String {
             .and_then(|id| n.auth.iter().find(|r| &r.id == id))
             .map(|r| r.label.clone())
             .unwrap_or_default();
-        format!("{label}: {AUTH_KEY_HINT}")
+        let hint = if n.auth_key_backup { AUTH_BACKUP_KEY_HINT } else { AUTH_KEY_HINT };
+        format!("{label}: {hint}")
     })
 }
 
@@ -1207,11 +1248,8 @@ pub(crate) fn send_key(actions: &UnboundedSender<UiAction>, nav: Signal<NavView>
     if value.is_empty() {
         return;
     }
-    let (provider, secret) = nav.with(|n| (n.auth_key.clone(), n.secret_key.clone()));
-    let action = match (secret, provider) {
-        (Some(name), _) => UiAction::SetSecret(SecretKey { provider: name, key: value }),
-        (None, Some(provider)) => UiAction::SetKey(SecretKey { provider, key: value }),
-        (None, None) => return,
+    let Some(action) = nav.with(|n| n.entered(value)) else {
+        return;
     };
     let _ = actions.send(action);
     let _ = actions.send(UiAction::Nav(NavStep::AuthKeyDone));

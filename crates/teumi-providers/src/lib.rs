@@ -11,6 +11,7 @@
 //! Streaming (S1) additionally runs against a scripted local HTTP server
 //! serving SSE fixtures (see `tests/streaming_fixtures.rs`).
 
+pub mod accounts;
 pub mod anthropic;
 mod chat_reasoning;
 pub mod claude_code;

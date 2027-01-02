@@ -91,6 +91,8 @@ pub struct OpenAiResponsesProvider {
     /// Reasoning that OpenAI would not take back, for example because it was
     /// made for another account.
     refused: std::sync::Mutex<Refused>,
+    /// The file of this ChatGPT sign-in, where a refresh is saved.
+    token_file: Option<std::path::PathBuf>,
 }
 
 impl OpenAiResponsesProvider {
@@ -108,6 +110,7 @@ impl OpenAiResponsesProvider {
             mode: Mode::Chatgpt,
             provider_id: PROVIDER_ID,
             refused: Default::default(),
+            token_file: None,
         })
     }
 
@@ -126,6 +129,7 @@ impl OpenAiResponsesProvider {
             mode: Mode::ApiKey,
             provider_id: API_KEY_PROVIDER_ID,
             refused: Default::default(),
+            token_file: None,
         })
     }
 
@@ -137,35 +141,61 @@ impl OpenAiResponsesProvider {
         }
     }
 
-    /// Build from the stored `/auth add` sign-in. Actionable error when no
-    /// sign-in exists. The refresh token rides along so an expired access
-    /// token can be rotated transparently instead of hard-failing.
+    /// Build from the first stored ChatGPT sign-in (`/auth add`). Actionable
+    /// error when there is none.
     pub fn from_stored_tokens() -> Result<Self> {
+        let unreadable = |e: String| {
+            Error::Config(
+                "cannot read the stored ChatGPT tokens".into(),
+                format!("{e} — re-run the sign-in to rewrite the file"),
+            )
+        };
+        let store = teumi_core::accounts::Store::open().map_err(|e| unreadable(e.to_string()))?;
+        if let Some(first) = store.sign_ins().into_iter().next() {
+            return Self::from_sign_in(first.path, first.auth);
+        }
+        // None, or one that cannot be read, which says why.
         match chatgpt::load() {
-            Ok(Some(auth)) => Ok(Self {
-                auth: std::sync::RwLock::new(StoredAuth {
-                    access_token: auth.access_token,
-                    refresh_token: auth.refresh_token,
-                    account_id: auth.account_id,
-                }),
-                base_url: chatgpt::BACKEND_URL.to_string(),
-                http: build_client()?,
-                refresh_lock: tokio::sync::Mutex::new(()),
-                mode: Mode::Chatgpt,
-                provider_id: PROVIDER_ID,
-                refused: Default::default(),
-            }),
-            Ok(None) => Err(Error::Config(
+            Err(e) => Err(unreadable(e.to_string())),
+            Ok(_) => Err(Error::Config(
                 "no ChatGPT sign-in".into(),
                 "run `/auth add` in the TUI (or `teumi auth add`) and pick the ChatGPT \
                  sign-in row — it opens a browser device flow"
                     .into(),
             )),
-            Err(e) => Err(Error::Config(
-                "cannot read the stored ChatGPT tokens".into(),
-                format!("{e} — re-run the sign-in to rewrite the file"),
-            )),
         }
+    }
+
+    /// Build from the sign-in in `token_file`. The refresh token rides along
+    /// so an expired access token can be rotated transparently instead of
+    /// hard-failing.
+    pub fn from_sign_in(
+        token_file: std::path::PathBuf,
+        auth: chatgpt::ChatGptAuth,
+    ) -> Result<Self> {
+        let mut provider = Self::new(auth.access_token, auth.account_id)?;
+        provider.base_url = chatgpt::address(chatgpt::BACKEND_URL);
+        provider.token_file = Some(token_file);
+        provider.auth.get_mut().expect("auth lock").refresh_token = auth.refresh_token;
+        Ok(provider)
+    }
+
+    /// Whether `access_token` is the one in use.
+    pub(crate) fn holds(&self, access_token: &str) -> bool {
+        self.auth.read().expect("auth lock").access_token == access_token
+    }
+
+    /// The account of this sign-in, for the reasoning only it can read.
+    fn account(&self) -> Option<String> {
+        if self.mode != Mode::Chatgpt {
+            return None;
+        }
+        let auth = self.auth.read().expect("auth lock").clone();
+        Some(teumi_core::accounts::chatgpt_id(&chatgpt::ChatGptAuth {
+            access_token: auth.access_token,
+            refresh_token: None,
+            account_id: auth.account_id,
+        }))
     }
 
     /// Configured backend URL (diagnostics + tests).
@@ -180,8 +210,15 @@ impl OpenAiResponsesProvider {
         req: &TurnRequest,
         tx: UnboundedSender<teumi_core::StreamDelta>,
     ) -> Result<TurnResponse> {
-        let body = build_body_for(req, self.provider_id);
-        Refused::send(&self.refused, body, |body| self.stream(body, tx.clone())).await
+        let account = self.account();
+        let body = build_body_as(req, self.provider_id, account.as_deref());
+        let sent = Refused::send(&self.refused, body, |body| self.stream(body, tx.clone())).await;
+        sent.map(|mut answer| {
+            for block in &mut answer.provider_blocks {
+                block.account.clone_from(&account);
+            }
+            answer
+        })
     }
 
     async fn stream(
@@ -240,7 +277,29 @@ impl OpenAiResponsesProvider {
     /// refresh-and-retry via the shared [`with_401_retry`] (anthropic
     /// shipped the same twin; 2026-11-12 audit DRY fix).
     async fn post(&self, url: &str, body: &Value) -> Result<reqwest::Response> {
-        with_401_retry(|| self.send(url, body), || self.refresh_if_possible()).await
+        let response = with_401_retry(|| self.send(url, body), || self.refresh_if_possible());
+        if self.token_file.is_none() {
+            return response.await;
+        }
+        // One of several: whether the account is to blame decides what happens
+        // to it.
+        let failed = std::sync::Mutex::new(None);
+        let refresh = || async {
+            let done = self.refresh_if_possible().await;
+            if let Err(err) = &done {
+                *failed.lock().unwrap_or_else(|broken| broken.into_inner()) = not_renewed(err);
+            }
+            done
+        };
+        let response = with_401_retry(|| self.send(url, body), refresh).await?;
+        let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+        match failed {
+            Some(message) if response.status().as_u16() == 401 => Err(Error::Provider {
+                provider: self.provider_id.into(),
+                message,
+            }),
+            _ => Ok(response),
+        }
     }
 
     async fn send(&self, url: &str, body: &Value) -> Result<reqwest::Response> {
@@ -293,17 +352,19 @@ impl OpenAiResponsesProvider {
         }
         // Cross-process (E8): file lock, then re-read the token file and
         // adopt tokens another Teumi process already rotated.
-        let _file_lock = match chatgpt::token_file() {
-            Ok(path) => Some(teumi_core::auth::RefreshFileLock::acquire(&path).await),
-            Err(_) => None,
+        let token_file = match &self.token_file {
+            Some(file) => file.clone(),
+            None => chatgpt::token_file().map_err(Error::Other)?,
         };
-        if let Ok(disk) = chatgpt::load() {
+        let _file_lock = teumi_core::auth::RefreshFileLock::acquire(&token_file).await;
+        if let Ok(disk) = chatgpt::load_at(&token_file) {
             if let Some(adopted) = adopt_from_disk(disk, &stale_access, &refresh_token)? {
                 *self.auth.write().expect("auth lock") = adopted;
                 return Ok(true);
             }
         }
-        let grant = refresh_grant(&self.http, chatgpt::TOKEN_URL, &refresh_token).await?;
+        let token_url = chatgpt::address(chatgpt::TOKEN_URL);
+        let grant = refresh_grant(&self.http, &token_url, &refresh_token).await?;
         // OpenAI rotates refresh tokens; keep the old one only when the
         // response omits it.
         let new_refresh_token = grant.refresh_token.or(Some(refresh_token));
@@ -317,18 +378,33 @@ impl OpenAiResponsesProvider {
         };
         // Persist BEFORE swapping in memory: a crash must never leave only
         // the dead refresh token on disk.
-        chatgpt::save(&chatgpt::ChatGptAuth {
+        let saved = chatgpt::ChatGptAuth {
             access_token: new_auth.access_token.clone(),
             refresh_token: new_auth.refresh_token.clone(),
             account_id,
-        })
-        .map_err(|e| Error::Provider {
+        };
+        chatgpt::save_at(&token_file, &saved).map_err(|e| Error::Provider {
             provider: PROVIDER_ID.into(),
             message: format!("cannot persist refreshed tokens: {e}"),
         })?;
         *self.auth.write().expect("auth lock") = new_auth;
         Ok(true)
     }
+}
+
+const SIGNED_OUT: &str = "not signed in";
+
+/// What starts the error of a sign-in that may be fine, but ran out and could not
+/// be renewed: no answer, a fault of the server, a file that cannot be written.
+pub(crate) const NOT_RENEWED: &str = "the sign-in could not be renewed just now";
+
+/// That error for a failed refresh; `None` when the refresh token was refused or
+/// the user signed out.
+fn not_renewed(err: &Error) -> Option<String> {
+    let text = err.to_string();
+    let refused = text.contains("token refresh failed: HTTP 4")
+        && !["HTTP 408", "HTTP 429"].iter().any(|s| text.contains(s));
+    (!refused && !text.contains(SIGNED_OUT)).then(|| format!("{NOT_RENEWED}: {text}"))
 }
 
 /// What the token file says before this process spends its refresh token:
@@ -343,7 +419,7 @@ fn adopt_from_disk(
     let Some(disk) = disk else {
         return Err(Error::Provider {
             provider: PROVIDER_ID.into(),
-            message: "not signed in: the stored ChatGPT sign-in was removed".into(),
+            message: format!("{SIGNED_OUT}: the stored ChatGPT sign-in was removed"),
         });
     };
     let rotated = disk.access_token != stale_access
@@ -426,6 +502,16 @@ fn result_output(message: &teumi_core::Message) -> Value {
 /// `input` items (message / function_call / function_call_output). Reasoning
 /// blocks replay only when their provider id matches `provider_id`.
 pub fn build_body_for(req: &TurnRequest, provider_id: &str) -> Value {
+    build_body_as(req, provider_id, None)
+}
+
+/// [`build_body_for`] with `account`, which leaves out the reasoning of every
+/// other account: it could not be read, and would be refused.
+fn build_body_as(req: &TurnRequest, provider_id: &str, account: Option<&str>) -> Value {
+    let readable = |block: &ProviderBlock| match (&block.account, account) {
+        (Some(theirs), Some(mine)) => theirs == mine,
+        _ => true,
+    };
     let mut input: Vec<Value> = Vec::new();
     for message in &req.messages {
         match message.role {
@@ -463,7 +549,8 @@ pub fn build_body_for(req: &TurnRequest, provider_id: &str) -> Value {
                 // received (H7b-2); only this provider's Responses items.
                 // Nothing is stored on the server, so an item without its
                 // encrypted content is only an id that nobody can look up.
-                for block in replayable_blocks(message, provider_id, REPLAY_API) {
+                let blocks = replayable_blocks(message, provider_id, REPLAY_API);
+                for block in blocks.into_iter().filter(|block| readable(block)) {
                     let content = block.payload["encrypted_content"].as_str();
                     if content.is_some_and(|content| !content.is_empty()) {
                         input.push(block.payload.clone());
@@ -650,6 +737,7 @@ impl ResponsesAccumulator {
                             kind: "reasoning".into(),
                             index: u32::try_from(index).unwrap_or(u32::MAX),
                             payload: item.clone(),
+                            account: None,
                         });
                     }
                     // A call the output cap cut off closes with status
@@ -1138,6 +1226,7 @@ mod tests {
                 kind: "thinking".into(),
                 index: 0,
                 payload: json!({"type": "thinking", "thinking": "t", "signature": "s"}),
+                account: None,
             }],
         }];
         let body = build_body(&req);
@@ -1239,6 +1328,7 @@ mod tests {
                 teumi_core::StreamDelta::ToolCallBegun { id, name } => begun.push((id, name)),
                 teumi_core::StreamDelta::ToolCallReady(_)
                 | teumi_core::StreamDelta::Retrying { .. }
+                | teumi_core::StreamDelta::Account { .. }
                 | teumi_core::StreamDelta::Done => {}
             }
         }
@@ -1345,6 +1435,7 @@ mod tests {
                 kind: "reasoning".into(),
                 index: 0,
                 payload,
+                account: None,
             }],
         }
     }

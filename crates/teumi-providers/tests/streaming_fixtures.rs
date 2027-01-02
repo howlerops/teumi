@@ -516,6 +516,7 @@ async fn anthropic_provider_blocks_from_another_provider_are_not_replayed() {
         kind: "reasoning".into(),
         index: 0,
         payload: json!({"type": "reasoning", "id": "rs_1", "encrypted_content": "x"}),
+        account: None,
     };
     let same_provider_other_api = teumi_core::ProviderBlock {
         provider: "anthropic".into(),
@@ -523,6 +524,7 @@ async fn anthropic_provider_blocks_from_another_provider_are_not_replayed() {
         kind: "thinking".into(),
         index: 1,
         payload: json!({"type": "thinking", "thinking": "t", "signature": "s"}),
+        account: None,
     };
     let mut req = simple_request("claude-sonnet-4-5");
     req.messages.push(Message {

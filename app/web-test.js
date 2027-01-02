@@ -2061,6 +2061,63 @@ async function testCredentialRemove(browser, base) {
   }
 }
 
+// Several accounts at one provider: a row for each, in order, with how it is; the
+// buttons add one more, put one first and sign out of one.
+async function testSeveralAccounts(browser, base) {
+  const account = (kind, number, label, state) =>
+    ({ kind, number, label, state, in_use: state === 'in use' });
+  const providers = [
+    { id: 'openai-compat', label: 'OpenAI / ChatGPT', status: 'subscription (oauth)', oauth_capable: true,
+      accounts: [account('sign_in', 1, 'an@example.com', 'used up until 14:05'), account('sign_in', 2, 'bo@example.com', 'in use')] },
+    { id: 'groq', label: 'Groq', status: 'api key', oauth_capable: false,
+      accounts: [account('key', 1, 'gsk-1111', 'in use')] },
+  ];
+  const ws = await startWsServer({ providers });
+  try {
+    const { page, errors } = await openLive(browser, base, ws);
+    await page.waitForFunction(() => document.activeElement && ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName), null, { timeout: TIMEOUT });
+    await page.keyboard.type('/auth');
+    await page.waitForFunction(() => document.activeElement.value === '/auth', null, { timeout: TIMEOUT });
+    await page.keyboard.press('Enter');
+    // Names the step that got stuck, with what the page shows.
+    const step = (what, wait) => wait.catch(async (e) => {
+      throw new Error(`${what}: ${e.message} / ${(await page.innerText('body')).slice(0, 900)}`);
+    });
+    await step('the first account', waitRow(page, '1. an@example.com', 'used up until 14:05'));
+    await step('the second account', waitRow(page, '2. bo@example.com', 'in use'));
+    if ((await page.innerText('body')).includes('gsk-1111')) throw new Error('the one key of Groq has a row of its own');
+    const count = (label) => page.getByText(label, { exact: true }).count();
+    const buttons = [await count('add a backup sign-in'), await count('add a backup key'), await count('use first')];
+    if (buttons.join() !== '1,1,1') throw new Error('the buttons for several accounts: ' + buttons);
+
+    const change = (what) => waitFrame(ws, 'auth_account', (f) => f.change.do === what);
+    await tapLabel(page, 'use first');
+    const first = await change('first');
+    if (first.provider !== 'openai-compat' || first.change.kind !== 'sign_in' || first.change.number !== 2 || first.change.label !== 'bo@example.com') throw new Error('use first sent ' + JSON.stringify(first));
+    await tapLabel(page, 'add a backup key');
+    await step('the key field', page.waitForFunction(() => document.activeElement && document.activeElement.type === 'password', null, { timeout: TIMEOUT }));
+    await page.keyboard.type('gsk-more-789');
+    await step('the typed key', page.waitForFunction(() => document.activeElement.value === 'gsk-more-789', null, { timeout: TIMEOUT }));
+    await page.keyboard.press('Enter');
+    const key = await change('add_key');
+    if (key.provider !== 'groq' || key.change.key !== 'gsk-more-789') throw new Error('the backup key went out wrong');
+    if (ws.received.includes('auth_set_key')) throw new Error('the backup key replaced the first');
+    await tapLabel(page, 'add a backup sign-in');
+    const more = await change('add_sign_in');
+    if (more.provider !== 'openai-compat') throw new Error('add a backup sign-in sent ' + JSON.stringify(more));
+    // The remove controls: the provider's, then one for each account.
+    await page.getByText('remove', { exact: true }).nth(2).click();
+    await step('the question', page.waitForFunction((s) => document.body.innerText.includes(s), 'sign out of bo@example.com?', { timeout: TIMEOUT }));
+    await tapLabel(page, 'y');
+    const gone = await change('remove');
+    if (gone.change.number !== 2) throw new Error('remove sent ' + JSON.stringify(gone));
+    if (errors.length) throw new Error('page errors: ' + errors.join('; '));
+    await page.close();
+  } finally {
+    ws.close();
+  }
+}
+
 // A confirmation is a modal dialog (web): the question without the terminal's
 // `y / n` hint, the y and n buttons. Tab keeps the focus inside it, Escape
 // closes it without sending anything, and y sends the removal.
@@ -2519,6 +2576,7 @@ if (require.main === module) (async () => {
     ['(s2e) a handoff takes the loop along: the new chat shows and stops it', () => testHandoffTakesLoop(browser, base)],
     ['(s2d) mode picker: each way of working is explained, and planning is one', () => testModePicker(browser, base)],
     ['(s3) credentials: remove on a signed-in row only, asks y / n, then sends auth_remove', () => testCredentialRemove(browser, base)],
+    ['(s3a) credentials: several accounts have a row each, and buttons to add one, put one first and sign out of one', () => testSeveralAccounts(browser, base)],
     ['(s4) a confirmation is a modal dialog: no key hint, Tab stays inside, Escape cancels, y sends', () => testConfirmDialog(browser, base)],
     ['(o) agent screen: steer sends steer_agent, kill confirms then sends kill_agent', () => testAgentSteerAndKill(browser, base)],
     ['(o2) /helpers lists every sub-agent with what it does, and a tap opens one', () => testAgentOverview(browser, base)],

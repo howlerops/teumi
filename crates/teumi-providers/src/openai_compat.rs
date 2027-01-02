@@ -825,6 +825,7 @@ fn signature_block(position: usize, extra: Option<Value>) -> Option<ProviderBloc
         kind: SIGNATURE_KIND.into(),
         index: u32::try_from(position).ok()?,
         payload: extra,
+        account: None,
     })
 }
 
@@ -1744,6 +1745,7 @@ mod tests {
             kind: kind.into(),
             index: 0,
             payload,
+            account: None,
         };
         let item = |mark: &str| json!({"type": "reasoning", "id": "rs", "encrypted_content": mark});
         let mut message = Message::assistant("ok");

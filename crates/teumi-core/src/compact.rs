@@ -681,6 +681,7 @@ mod tests {
                             "thinking": "secret reasoning",
                             "signature": "SIG-DO-NOT-SUMMARIZE"
                         }),
+                        account: None,
                     });
                 }
             }

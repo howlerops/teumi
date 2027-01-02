@@ -428,6 +428,8 @@ pub enum UiAction {
     ListPersonas,
     /// Credentials: remove a signed-in provider's saved credentials (`auth_remove`).
     AuthRemove(String),
+    /// Several accounts at one provider: one more, their order, one less.
+    AuthAccount(String, teumi_protocol::AccountChange),
     /// Credentials: reuse a sign-in another tool on the server's machine
     /// holds for this provider (`auth_reuse`).
     AuthReuse(String),
@@ -1519,6 +1521,7 @@ fn route_screen_key(key: Key, chord: bool, facts: &KeyFacts, draft: &str) -> Rou
                 Key::Char('d') => Routed::Nav(NavStep::AskAuthRemove(facts.selected_index)),
                 Key::Char('k') => Routed::Nav(NavStep::KeyRow(facts.selected_index)),
                 Key::Char('u') => Routed::Nav(NavStep::ReuseRow(facts.selected_index)),
+                Key::Char('b') => Routed::Nav(NavStep::BackupRow(facts.selected_index, None)),
                 _ => Routed::Ignored,
             };
         }
@@ -4122,11 +4125,8 @@ impl Host {
         if value.is_empty() {
             return;
         }
-        let view = self.nav.view();
-        let action = match (view.secret_key, view.auth_key) {
-            (Some(name), _) => UiAction::SetSecret(SecretKey { provider: name, key: value }),
-            (None, Some(provider)) => UiAction::SetKey(SecretKey { provider, key: value }),
-            (None, None) => return,
+        let Some(action) = self.nav.view().entered(value) else {
+            return;
         };
         editor::drop_secret();
         self.act(action);
@@ -7128,6 +7128,7 @@ mod first_run_tests {
                 label: "OpenAI".into(),
                 status: AUTH_NOT_CONFIGURED.into(),
                 oauth_capable: false,
+                accounts: Vec::new(),
             }],
             // The session's provider comes with its snapshot (Nav::first_run).
             provider: "openai".into(),

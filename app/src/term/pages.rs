@@ -15,6 +15,7 @@ use teumi_mobile_core::{
     SETTING_PROVIDER_LABEL, SETTING_RULES_LABEL, SETTING_SANDBOX_LABEL,
 };
 
+use teumi_protocol::AccountKind;
 use teumi_types::AgentState;
 use teumi_view::agents::{
     agent_tokens, agents_count, AGENTS_AT_WORK, AGENTS_NONE, AGENTS_NONE_HINT, AGENTS_OVER,
@@ -780,13 +781,14 @@ fn auth(scene: &Scene, cols: usize, palette: &Palette) -> Page {
     };
     if let Some(id) = &nav.auth_key {
         let name = words::provider(id, &label(id), true);
-        let mut page = entry_page(
-            format!("Paste your {name} API key"),
-            "It is saved on this computer only.",
-            "The key stays hidden",
-            cols,
-            palette,
-        );
+        let (title, sub) = match nav.auth_key_backup {
+            true => (
+                format!("Paste one more {name} API key"),
+                "It is used when the first one can't be. Saved on this computer only.",
+            ),
+            false => (format!("Paste your {name} API key"), "It is saved on this computer only."),
+        };
+        let mut page = entry_page(title, sub, "The key stays hidden", cols, palette);
         if let Some(url) = key_address(id) {
             let shown = url.trim_start_matches("https://");
             page.list = vec![row([
@@ -844,9 +846,27 @@ fn auth(scene: &Scene, cols: usize, palette: &Palette) -> Page {
             page.at = Some((page.list.len(), page.list.len() + 1));
         }
         let state = way.state(nav.auth_progress.as_ref());
+        if let Some(account) = &way.account {
+            let state = t(account.state.clone());
+            let more = match (account.expired, account.in_use) {
+                (true, _) => vec![t("\u{2717} ").ink(Ink::Bad), state],
+                (_, true) => vec![t("\u{2713} ").ink(Ink::Good), state.muted()],
+                _ => vec![t("  "), state.muted()],
+            };
+            page.list.push(
+                entry(on, t(format!("  {}", way.label)), 36, more, cols)
+                    .hit(UiAction::Nav(NavStep::ActivateRow(n))),
+            );
+            continue;
+        }
         let has = holds(way, state);
         let more = if has {
-            let text = if way.by_key { "key saved" } else { "signed in" };
+            let text = match (way.by_key, way.accounts.len()) {
+                (true, 0 | 1) => "key saved".to_string(),
+                (true, n) => format!("{n} keys"),
+                (false, 0 | 1) => "signed in".to_string(),
+                (false, n) => format!("{n} sign-ins"),
+            };
             vec![t("\u{2713} ").ink(Ink::Good), t(text).muted()]
         } else if way.by_key {
             Vec::new()
@@ -862,12 +882,22 @@ fn auth(scene: &Scene, cols: usize, palette: &Palette) -> Page {
                 .hit(UiAction::Nav(NavStep::ActivateRow(n))),
         );
     }
-    let signed = nav.auth.get(nav.selected);
-    let signed = signed.is_some_and(|way| holds(way, way.state(nav.auth_progress.as_ref())));
-    page.keys = match (setup, signed) {
-        (true, _) => "\u{2191} \u{2193} choose   enter goes on   esc skips for now",
-        (false, true) => "enter signs in again   d signs out   esc back",
-        (false, false) => "\u{2191} \u{2193} choose   enter goes on   esc back",
+    let chosen = nav.auth.get(nav.selected);
+    let signed = chosen.is_some_and(|way| holds(way, way.state(nav.auth_progress.as_ref())));
+    let account = chosen.and_then(|way| way.account.as_ref());
+    let more = chosen.is_some_and(|way| !way.accounts.is_empty());
+    page.keys = match (setup, account, signed) {
+        (true, ..) => "\u{2191} \u{2193} choose   enter goes on   esc skips for now",
+        (_, Some(one), _) if one.expired && one.kind == AccountKind::SignIn => {
+            "enter signs in again   d signs out   b adds a backup   esc back"
+        }
+        (_, Some(one), _) if one.number > 1 => {
+            "enter uses it first   d signs out   b adds a backup   esc back"
+        }
+        (_, Some(_), _) => "d signs out   b adds a backup   esc back",
+        (_, _, true) if more => "enter signs in again   b adds a backup   d signs out   esc back",
+        (_, _, true) => "enter signs in again   d signs out   esc back",
+        (_, _, false) => "\u{2191} \u{2193} choose   enter goes on   esc back",
     }
     .into();
     page

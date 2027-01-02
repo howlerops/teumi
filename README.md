@@ -139,6 +139,13 @@ ChatGPT backend. `teumi auth logout chatgpt` deletes that sign-in. Like the
 Claude subscription login this is ToS-gray and not verified against a live
 account in this repository; OpenAI API keys remain the supported route.
 
+A provider can have more than one account: the first is used, and the next one
+goes on when it is used up or refused. `teumi auth login --provider chatgpt
+--backup` adds a ChatGPT sign-in, `teumi auth set <provider> --backup` an API key,
+and `teumi auth first <provider> <number>` changes the order (`b`, Enter and `d` on
+`/auth` in the app). The chat says when it changes. Details are in
+[docs/CONFIG.md](docs/CONFIG.md#several-accounts-at-one-provider).
+
 ## Daemon (persistent sessions)
 
 ```sh

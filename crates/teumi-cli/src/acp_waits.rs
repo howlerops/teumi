@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use teumi_core::StreamDelta;
+use teumi_core::{AccountSeen, StreamDelta};
 use tokio::time::Instant;
 
 /// How long a call may be written before the client is told of it. Most are
@@ -42,6 +42,7 @@ pub struct Waits {
     paused: bool,
     /// The client has text of the answer that streams now.
     shown: bool,
+    accounts: AccountSeen,
 }
 
 impl Waits {
@@ -59,6 +60,7 @@ impl Waits {
                 self.turn_over = true;
                 false
             }
+            StreamDelta::Account { .. } => false,
         };
         if speaks {
             self.writing = None;
@@ -91,6 +93,14 @@ impl Waits {
                 self.paused = true;
                 Told::Pause(pause_title(reason, pause, shown))
             }
+            // A step of its own, which ends when the account answers.
+            StreamDelta::Account { .. } => match self.accounts.line(delta) {
+                Some(line) => {
+                    self.paused = true;
+                    Told::Pause(line)
+                }
+                None => Told::Nothing,
+            },
             _ if speaks || *delta == StreamDelta::Done => self.goes_on(),
             _ => Told::Nothing,
         }
@@ -163,6 +173,25 @@ mod tests {
             wait_ms,
             reason: "anthropic rate limited (429)".into(),
         }
+    }
+
+    #[test]
+    fn a_move_to_another_account_is_a_step_until_it_answers() {
+        let asked = |account: &str, first| StreamDelta::Account {
+            provider: "chatgpt".into(),
+            account: account.into(),
+            first,
+            line: format!("going on with {account}"),
+        };
+        let (mut waits, now, never) = (Waits::default(), Instant::now(), &mut Vec::new());
+        assert_eq!(waits.follow(&asked("a", true), now, never), Told::Nothing);
+        assert_eq!(
+            waits.follow(&asked("b", false), now, never),
+            Told::Pause("going on with b".into())
+        );
+        let word = StreamDelta::Text("hi".into());
+        assert_eq!(waits.follow(&word, now, never), Told::GoesOn);
+        assert_eq!(waits.follow(&asked("b", false), now, never), Told::Nothing);
     }
 
     #[test]

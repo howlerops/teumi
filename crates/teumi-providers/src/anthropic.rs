@@ -942,6 +942,7 @@ fn replay_block(index: u64, payload: Value) -> ProviderBlock {
         kind,
         index: u32::try_from(index).unwrap_or(u32::MAX),
         payload,
+        account: None,
     }
 }
 
@@ -2608,6 +2609,7 @@ mod tests {
             kind: "thinking".into(),
             index: 0,
             payload: json!({"type": "thinking", "thinking": "hm", "signature": "sig"}),
+            account: None,
         }];
         req.messages = vec![Message::user("q"), m];
         let mut body = build_body(&req);
@@ -2952,6 +2954,7 @@ mod tests {
             kind: "thinking".into(),
             index: 0,
             payload: think.clone(),
+            account: None,
         }];
         let mut req = sample_request();
         req.model = "claude-opus-5-6".into();
@@ -2998,6 +3001,7 @@ mod tests {
             kind: "thinking".into(),
             index: 0,
             payload: json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+            account: None,
         }];
         let mut req = sample_request();
         req.model = "claude-opus-5-6".into();

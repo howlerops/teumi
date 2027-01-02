@@ -29,6 +29,8 @@ use teumi_mobile_core::{
 use teumi_view::agents::{AGENTS_AT_WORK, AGENTS_NONE, AGENTS_NONE_HINT, AGENTS_OVER};
 use tokio::sync::mpsc::UnboundedSender;
 
+use teumi_protocol::AccountKind;
+
 use crate::chat::UiAction;
 use crate::help::{shown_tabs, HELP_VISIBLE};
 use crate::nav::{choice, FormKind, HelperRow, NavStep, NavView, Screen};
@@ -321,6 +323,7 @@ fn credential_row(
     let sign_in = actions.clone();
     let key = actions.clone();
     let reuse = actions.clone();
+    let several = actions.clone();
     let shown = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.signed_in()));
     let remove = when(shown, move || {
         let remove = actions.clone();
@@ -328,10 +331,15 @@ fn credential_row(
             let _ = remove.send(UiAction::Nav(NavStep::AskAuthRemove(i)));
         })
     });
-    let row =
-        ui::row(ui::value_pair(label, status), Some(ui::trailing(remove, shown)), move || {
-            let _ = press.send(UiAction::Nav(NavStep::ActivateRow(i)));
-        });
+    let account = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.account.is_some()));
+    let words = view()
+        .flex_row()
+        .flex_1()
+        .child(when(move || !account(), move || ui::value_pair(label, status)))
+        .child(when(account, move || ui::stacked_pair(label, status)));
+    let row = ui::row(words, Some(ui::trailing(remove, shown)), move || {
+        let _ = press.send(UiAction::Nav(NavStep::ActivateRow(i)));
+    });
     // An OAuth-capable row has both actions as buttons: the browser sign-in
     // and the key entry. A key-only row has its press (the key entry) alone.
     let oauth = move || nav.with(|n| n.auth.get(i).is_some_and(|r| r.oauth_capable));
@@ -364,7 +372,27 @@ fn credential_row(
             },
         ))
     });
-    view().flex_col().child(row).child(reuse_button).child(buttons)
+    // One more account for a provider that has one, and the order of several.
+    let offered = move || {
+        nav.with(|n| {
+            n.auth.get(i).is_some_and(|r| {
+                let kinds = [AccountKind::SignIn, AccountKind::Key];
+                kinds.into_iter().any(|kind| r.offers_backup(kind))
+                    || r.account.as_ref().is_some_and(|a| a.number > 1)
+            })
+        })
+    };
+    let accounts = when(offered, move || {
+        let several = several.clone();
+        let button = move |label, step: NavStep| {
+            let several = several.clone();
+            ui::button(label, Variant::Outline, Size::Sm, move || {
+                let _ = several.send(UiAction::Nav(step.clone()));
+            })
+        };
+        view().px(px(ui::GUTTER)).py(px(8.0)).child(crate::screens::account_buttons(nav, i, button))
+    });
+    view().flex_col().child(row).child(reuse_button).child(buttons).child(accounts)
 }
 
 /// The masked key entry for the open provider. The field is a view signal that

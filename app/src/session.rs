@@ -1108,6 +1108,9 @@ fn apply(client: &RemoteClient, action: UiAction) {
         UiAction::AuthRemove(provider) => {
             with_session(client, |s| client.auth_remove(s, &provider))
         }
+        UiAction::AuthAccount(provider, change) => {
+            with_session(client, |s| client.auth_account(s, &provider, change))
+        }
         UiAction::Plan(task) => match client.set_phase(Phase::Plan) {
             Ok(()) => client.send_message(task),
             Err(error) => Err(error),
@@ -1439,6 +1442,7 @@ fn needs_session(action: &UiAction) -> bool {
             | UiAction::SetKey(_)
             | UiAction::SetSecret(_)
             | UiAction::AuthRemove(_)
+            | UiAction::AuthAccount(..)
             | UiAction::AuthReuse(_)
             | UiAction::Review(_)
             | UiAction::Diff(_)

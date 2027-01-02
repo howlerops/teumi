@@ -166,7 +166,7 @@ fn is_retryable_status(status: u16) -> bool {
 }
 
 /// The status code of an `HTTP <status>: …` message.
-fn http_status(message: &str) -> Option<u16> {
+pub(crate) fn http_status(message: &str) -> Option<u16> {
     let rest = message.strip_prefix("HTTP ")?;
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u16>().ok()
@@ -252,6 +252,8 @@ pub struct RetryingProvider {
     cfg: RetryConfig,
     delay: DelayFn,
     jitter: JitterFn,
+    /// Errors that are handed on at once, though another try might help.
+    leaves: Option<fn(&Error) -> bool>,
 }
 
 impl RetryingProvider {
@@ -263,7 +265,18 @@ impl RetryingProvider {
             cfg: RetryConfig::default(),
             delay: tokio_sleep(),
             jitter,
+            leaves: None,
         }
+    }
+
+    /// Hand on the errors that `leaves` picks: somebody else is asked then.
+    pub(crate) fn leaving(mut self, leaves: Option<fn(&Error) -> bool>) -> Self {
+        self.leaves = leaves;
+        self
+    }
+
+    fn left(&self, err: &Error) -> bool {
+        self.leaves.is_some_and(|leaves| leaves(err))
     }
 
     /// Override the sleep (tests use an immediate no-op).
@@ -295,7 +308,7 @@ impl ModelProvider for RetryingProvider {
                 Ok(response) => return Ok(response),
                 Err(err) => err,
             };
-            if !is_retryable(&err) {
+            if !is_retryable(&err) || self.left(&err) {
                 return Err(err);
             }
             let Some(wait) = attempts.wait_after(&err, (self.jitter)()) else {
@@ -334,7 +347,8 @@ impl ModelProvider for RetryingProvider {
                 Ok(response) => return Ok(response),
                 Err(err) => err,
             };
-            if !is_transport_death(&err) && !is_stream_replayable_status(&err) {
+            let again = is_transport_death(&err) || is_stream_replayable_status(&err);
+            if !again || self.left(&err) {
                 return Err(err);
             }
             let Some(wait) = attempts.wait_after(&err, (self.jitter)()) else {

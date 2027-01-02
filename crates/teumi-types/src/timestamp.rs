@@ -174,3 +174,20 @@ fn format_rfc3339(ts: jiff::Timestamp, use_z: bool) -> String {
         dt.second(),
     )
 }
+/// How a time is shown: `17:30` today, `Thu 17:30` within a week, else with
+/// the date.
+pub fn shown_time(at_unix: u64, now: &jiff::Zoned) -> String {
+    let Ok(at) = jiff::Timestamp::from_second(i64::try_from(at_unix).unwrap_or(i64::MAX)) else {
+        return String::new();
+    };
+    let at = at.to_zoned(now.time_zone().clone());
+    let days = (at.timestamp().as_second() - now.timestamp().as_second()) / (24 * 60 * 60);
+    let format = if at.date() == now.date() {
+        "%H:%M"
+    } else if (0..6).contains(&days) {
+        "%a %H:%M"
+    } else {
+        "%b %-d %H:%M"
+    };
+    at.strftime(format).to_string()
+}
