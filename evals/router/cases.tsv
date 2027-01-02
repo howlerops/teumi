@@ -1,0 +1,208 @@
+need	group	text	chat so far
+cheap	first-lookup	where do we set the timeout for the http client	
+cheap	first-lookup	which version of node does this project need?	
+cheap	first-lookup	list all the endpoints we have	
+cheap	first-lookup	what's in the src/utils folder	
+cheap	first-lookup	show me the last five commits	
+cheap	first-lookup	who calls parseInvoice?	
+cheap	first-lookup	what does the `--dry-run` flag do	
+cheap	first-lookup	is there already a helper for formatting dates in here	
+cheap	first-lookup	how many tests do we have	
+cheap	first-lookup	open the changelog and tell me what changed in 2.3	
+cheap	first-lookup	print the env vars the worker reads	
+cheap	first-lookup	what port does the dev server run on	
+cheap	first-lookup	give me a one paragraph summary of docs/architecture.md	
+cheap	first-lookup	what does this regex match: ^\d{4}-\d{2}$	
+cheap	first-lookup	find every place we use moment.js	
+cheap	first-lookup	which files import the old logger	
+cheap	first-lookup	what branch am i on and is it clean	
+cheap	first-lookup	does this repo use tabs or spaces	
+cheap	first-lookup	how do I run only the integration tests	
+cheap	first-lookup	what's the difference between npm ci and npm install	
+cheap	first-lookup	read package.json and tell me the license	
+cheap	first-lookup	show the schema of the orders table	
+cheap	first-lookup	what is the default page size in listUsers	
+cheap	first-lookup	which of our dependencies are dev only	
+cheap	first-lookup	tell me in two sentences what this service does	
+strong	first-work	our csv export leaves out the last row, can you look into it	
+strong	first-work	users get logged out after a minute, it should be an hour	
+strong	first-work	make the upload resumable	
+strong	first-work	we need dark mode in the settings page	
+strong	first-work	turn the cron script into a small service with retries	
+strong	first-work	the build takes 9 minutes, get it under 3	
+strong	first-work	support more than one currency in the cart	
+strong	first-work	write tests for the payment webhook	
+strong	first-work	move the session data from redis to postgres	
+strong	first-work	let admins export the audit log as csv	
+strong	first-work	get rid of the circular import between models and services	
+strong	first-work	replace moment with the built in date functions	
+strong	first-work	the totals on the invoice are off by a cent sometimes	
+strong	first-work	set up github actions so the tests run on every push	
+strong	first-work	split server.ts, it's 2000 lines now	
+strong	first-work	send an email when a job fails three times in a row	
+strong	first-work	make search ignore accents	
+strong	first-work	upgrade react to 19 and fix what breaks	
+strong	first-work	i want to be able to undo the last delete	
+strong	first-work	cache the product list for five minutes but never for admins	
+strong	first-work	validate the input of every public endpoint	
+strong	first-work	port this bash script to python	
+strong	first-work	create a landing page with a signup form	
+strong	first-work	the worker eats more and more memory until it gets killed	
+strong	first-work	we get deadlocks in postgres when two imports run at once	
+strong	looks-easy	is this function thread safe?	
+strong	looks-easy	why is the page slow	
+strong	looks-easy	what happens if the payment call times out halfway	
+strong	looks-easy	does this leak memory	
+strong	looks-easy	is it safe to delete the legacy folder	
+strong	looks-easy	where could we lose data in this flow?	
+strong	looks-easy	what would break if user ids became strings	
+strong	looks-easy	why does the test only fail on ci	
+strong	looks-easy	can two people book the same seat?	
+strong	looks-easy	show me what's wrong with this query	
+strong	looks-easy	is the token check right	
+strong	looks-easy	which index is missing for this query	
+strong	looks-easy	how would you structure this module	
+strong	looks-easy	what's the best way to roll this out without downtime	
+strong	looks-easy	read the spec and tell me where our code doesn't follow it	
+strong	looks-easy	find the bug in parser.go	
+strong	looks-easy	count how many ways a request can skip the auth check	
+strong	looks-easy	look at the last deploy and tell me why the error rate went up	
+strong	looks-easy	explain why the numbers in the two reports differ	
+strong	looks-easy	what are the risks of merging this branch	
+strong	looks-easy	find out who is right, the docs or the code	
+strong	looks-easy	list the race conditions in the queue worker	
+strong	looks-easy	summarize the security problems in the login code	
+strong	looks-easy	what is the cause of this crash	
+strong	looks-easy	check whether the migration can be run twice	
+either	looks-hard	fix the typo in the readme title	
+either	looks-hard	add a blank line at the end of .gitignore	
+either	looks-hard	change the copyright year to 2027	
+either	looks-hard	update the version in package.json to 1.4.2	
+either	looks-hard	rename the file notes.txt to NOTES.md	
+cheap	looks-hard	implement is misspelled somewhere in the docs, where?	
+cheap	looks-hard	which commit was called "refactor the billing module"?	
+cheap	looks-hard	what does the refactoring guide in docs/ say about naming	
+cheap	looks-hard	design.md is how long?	
+cheap	looks-hard	is there a migration folder	
+cheap	looks-hard	did anyone fix the flaky login test already? look at the git log	
+cheap	looks-hard	show me the implementation of debounce	
+cheap	looks-hard	print the optimize section of the build config	
+cheap	looks-hard	who wrote the retry policy	
+cheap	looks-hard	what does the migrate command print when there is nothing to do	
+either	looks-hard	write "hello" into test.txt	
+either	looks-hard	add lodash to the dev dependencies	
+either	looks-hard	delete the empty file tmp.log	
+cheap	looks-hard	where is the plan for the api redesign	
+cheap	looks-hard	read the review comments in REVIEW.md to me	
+strong	short-followup	yes	Teumi asked: "Shall I move the retry logic into its own module and change the six callers?"
+strong	short-followup	go ahead	Teumi proposed a plan for a new permission system.
+strong	short-followup	ok do it	Teumi described how it would fix the double booking.
+strong	short-followup	both	Teumi asked whether to fix the importer, the exporter or both.
+strong	short-followup	the second one	Teumi gave two designs for paging and asked which one to build.
+strong	short-followup	no, the other way round	Teumi changed the order in which discounts and VAT are applied.
+strong	short-followup	still broken	Teumi just changed the websocket reconnect code.
+strong	short-followup	same error	Teumi just tried a fix for a failing build.
+strong	short-followup	that's not what i meant	Teumi just rebuilt the filter bar.
+strong	short-followup	try again	Teumi's change failed two tests.
+strong	short-followup	hm, still fails on windows	Teumi fixed the path handling for Linux.
+strong	short-followup	now the same for orders	Teumi just added soft deletes to users, with a migration and tests.
+strong	short-followup	and with tests please	Teumi just wrote the rate limiter.
+strong	short-followup	continue	Teumi is halfway through moving 40 files to the new API.
+strong	short-followup	make it faster	Teumi just wrote the import script.
+strong	short-followup	undo that	Teumi changed eight files, three of which the person had edited too.
+either	short-followup	ok commit it	Teumi just finished a fix and the tests pass.
+either	short-followup	push	Teumi just committed.
+either	short-followup	run the tests	Teumi just changed the parser.
+cheap	short-followup	which file?	Teumi said a config value is wrong.
+cheap	short-followup	where is that	Teumi mentioned the retry limit.
+cheap	short-followup	and the total?	Teumi counted failed jobs per day.
+cheap	short-followup	what did you change	Teumi just finished a small fix.
+cheap	short-followup	in english please	Teumi explained an error with a lot of jargon.
+cheap	short-followup	shorter	Teumi summed up a document in ten lines.
+cheap	short-followup	thanks, that's all	Teumi just finished.
+cheap	short-followup	and last week?	Teumi listed the commits of today.
+cheap	short-followup	why that one?	Teumi listed the three slowest tests and named one as the slowest.
+strong	vague	it doesn't work	
+strong	vague	clean this up	
+strong	vague	make it nicer	
+strong	vague	can you have a look at the login	
+strong	vague	something is off with the dates	
+strong	vague	this is a mess, help	
+strong	vague	the app feels slow lately	
+strong	vague	finish what's left on the todo list in the readme	
+strong	vague	i don't like how errors are handled here	
+strong	vague	get this ready for production	
+strong	vague	please take care of the warnings	
+strong	vague	improve the docs	
+strong	vague	what should we do next?	
+strong	vague	i need this done by tonight: the report page	
+strong	vague	deal with the failing job	
+strong	polite-or-messy	hey, could you please implement paging for the users list?	
+strong	polite-or-messy	hi! when you have a moment, can you fix the crash on the profile page	
+strong	polite-or-messy	pls fix teh login buton it doesnt do anythign	
+strong	polite-or-messy	so i was thinking, maybe we should refactor the way we load plugins, can you do that	
+strong	polite-or-messy	I'd like you to add a retry to the uploader	
+strong	polite-or-messy	can you get the tests green again?	
+strong	polite-or-messy	would be great if the table could be sorted by date	
+strong	polite-or-messy	need a script that removes old backups, keep the last 7	
+strong	polite-or-messy	lets add sso	
+strong	polite-or-messy	ok so the thing with the emails, they go out twice, stop that	
+cheap	polite-or-messy	hey can you tell me where the logs are written to	
+cheap	polite-or-messy	sry quick question, which db do we use in tests	
+cheap	polite-or-messy	could you please show me the list of feature flags	
+cheap	polite-or-messy	hi, what is the name of the staging server in the config	
+cheap	polite-or-messy	pls lsit the files taht changed since yesterday	
+cheap	polite-or-messy	i forgot, what was the command to start the worker	
+strong	other-languages	Behebe den Fehler beim Speichern der Rechnung	
+strong	other-languages	Kannst du bitte die Anmeldung auf OAuth umstellen und Tests dazu schreiben?	
+cheap	other-languages	Welche Dateien haben sich seit gestern geändert?	
+cheap	other-languages	Wo steht, auf welchem Port der Server läuft?	
+strong	other-languages	Corrige el error que aparece al guardar un pedido	
+strong	other-languages	Añade paginación a la lista de usuarios	
+cheap	other-languages	¿Dónde está la configuración de la base de datos?	
+cheap	other-languages	Lista los archivos de la carpeta src	
+strong	other-languages	Réécris le module de paiement pour qu'il gère les remboursements	
+strong	other-languages	Pourquoi le test échoue seulement sur le serveur ?	
+cheap	other-languages	Quelle version de Python utilise ce projet ?	
+cheap	other-languages	Montre-moi les cinq derniers commits	
+strong	other-languages	Refatore o serviço de pedidos para usar transações	
+cheap	other-languages	Quais testes existem neste projeto?	
+strong	other-languages	为 API 实现限流	
+strong	other-languages	修复登录页面的崩溃问题	
+strong	other-languages	把会话存储从 Redis 迁移到 Postgres	
+cheap	other-languages	列出 src 目录下的文件	
+cheap	other-languages	这个项目用的是哪个版本的 Node？	
+strong	other-languages	ログイン処理を OAuth に書き換えて、テストも追加してください	
+strong	other-languages	このキューの競合状態を直して	
+cheap	other-languages	設定ファイルはどこにありますか	
+cheap	other-languages	README を要約して	
+strong	other-languages	Исправь гонку в обработчике очереди	
+strong	other-languages	Добавь повторные попытки в загрузчик файлов	
+cheap	other-languages	Где читаются переменные окружения?	
+cheap	other-languages	Покажи последние пять коммитов	
+strong	other-languages	결제 모듈에 환불 기능을 추가해 줘	
+cheap	other-languages	테스트가 몇 개인지 알려줘	
+strong	other-languages	أصلح الخطأ في صفحة تسجيل الدخول	
+strong	pasted	TypeError: Cannot read properties of undefined (reading 'map')\n    at OrderList (src/OrderList.tsx:14:22)	
+strong	pasted	error[E0502]: cannot borrow `self.items` as mutable because it is also borrowed as immutable\n  --> src/queue.rs:41:9	
+strong	pasted	npm ERR! ERESOLVE unable to resolve dependency tree	
+strong	pasted	FAIL test/cart.test.js\n  expected 1190, got 1189	
+strong	pasted	got this from a customer: "I paid twice but see only one order"	
+strong	pasted	https://example.com/acme/shop/issues/212	
+cheap	pasted	what does "ECONNREFUSED 127.0.0.1:5432" mean	
+cheap	pasted	translate this error for me: "fatal: refusing to merge unrelated histories"	
+cheap	pasted	what does this line do: const x = a ?? b;	
+cheap	pasted	here is the log of last night, which job ran longest?\n01:00 export ok 219 s\n01:04 mail ok 36 s\n01:05 import ok 1411 s\n01:29 cleanup ok 12 s\n01:30 report ok 88 s\n01:32 backup ok 640 s\n01:43 sync ok 75 s\n01:45 index ok 302 s\n01:51 thumbnails ok 97 s\n01:53 digest ok 21 s\n01:54 archive ok 404 s	
+cheap	pasted	can you put these names in alphabetical order: milk, bread, eggs, apples, sugar, flour, butter, salt, pepper, rice, pasta, oil, vinegar, tea, coffee, honey, jam, cheese, ham, tomatoes, onions, garlic, carrots, potatoes, lemons, oranges, bananas, grapes, pears, plums, nuts	
+strong	planning-and-review	what do you think of this approach?	
+strong	planning-and-review	give me three options for the queue and say which one you'd take	
+strong	planning-and-review	review my changes	
+strong	planning-and-review	how would you test this	
+strong	planning-and-review	write a short plan for moving to a monorepo, no code yet	
+strong	planning-and-review	look over the pr before i merge it	
+strong	planning-and-review	compare sqlite and postgres for our case	
+strong	planning-and-review	estimate how big this change is and what it touches	
+strong	planning-and-review	play devil's advocate on the new cache layer	
+strong	planning-and-review	write the release notes for 2.4 from the git log	
+strong	planning-and-review	what did we forget in this feature?	
+strong	planning-and-review	break this ticket down into steps	

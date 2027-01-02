@@ -113,7 +113,13 @@ def command(kind, path, run, opts):
     base = bench.launcher(path)
     if kind == "omp":  # it finds a saved chat again only in its own folder, so its sessions go there first
         return base + ["--mode", "acp", "--model", "anthropic/" + opts.model, "--thinking", opts.effort, "--auto-approve", "--only-mcp=none"]
-    return base + ["--no-mcp", "--provider", "anthropic", "--model", opts.model, "--effort", opts.effort, "--yolo", "--sessions-dir", together(opts) or os.path.join(run, "sessions"), "acp"]
+    who = ["--provider", "anthropic", "--model", opts.model]
+    if opts.pick == "one":
+        who += ["--no-pair"]
+    elif opts.pick == "picker":  # no model is named, so that the picker answers; what it picks from is fixed here
+        bench.write(os.path.join(run, "picker.toml"), "[router]\ncheap_model = \"%s\"\nstrong_model = \"%s\"\n" % (opts.cheap_model, opts.model))
+        who = ["--config", os.path.join(run, "picker.toml"), "--no-pair"]
+    return base + ["--no-mcp"] + who + ["--effort", opts.effort, "--yolo", "--sessions-dir", together(opts) or os.path.join(run, "sessions"), "acp"]
 
 
 def hide(*more):
