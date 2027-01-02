@@ -18,6 +18,7 @@ pub mod auto_tiers;
 pub mod catalog;
 pub mod learned;
 pub mod live;
+pub mod lookup;
 pub mod names;
 pub mod pair;
 pub mod selector;

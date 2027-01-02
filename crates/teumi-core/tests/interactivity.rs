@@ -300,6 +300,129 @@ async fn async_router_verdict_reroutes_the_task() {
     );
 }
 
+/// A verdict holds for the whole message: the decision model is asked once,
+/// not before every step, and no step goes back to the other model.
+#[tokio::test]
+async fn an_async_router_is_asked_once_for_all_steps_of_a_message() {
+    use teumi_core::testing::MockAsyncRouter;
+    use teumi_core::{JudgeMode, StopReason, ToolCall, TurnResponse, Usage};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(teumi_core::testing::InMemoryStore::default());
+    let call = |id: &str| TurnResponse {
+        text: String::new(),
+        tool_calls: vec![ToolCall {
+            id: id.into(),
+            name: "glob".into(),
+            arguments: serde_json::json!({}),
+        }],
+        usage: Usage::default(),
+        stop_reason: StopReason::ToolUse,
+        provider_blocks: Vec::new(),
+    };
+    let provider = MockProvider::new()
+        .then_response(call("a"))
+        .then_response(call("b"))
+        .then_response(text_response("done"));
+    let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+    providers.insert("anthropic".to_string(), Arc::new(provider));
+    // A second question would get no verdict and fall back to the cheap model.
+    let judge = Arc::new(MockAsyncRouter::new(vec![Some(
+        teumi_core::RouteVerdict::Judgment,
+    )]));
+    let engine = Engine {
+        selector: Arc::new(TierSelector),
+        providers,
+        tools: Arc::new(ToolRegistry::new()),
+        store,
+        config: EngineConfig {
+            working_dir: dir.path().to_path_buf(),
+            default_provider: "anthropic".into(),
+            async_router: Some((judge.clone(), JudgeMode::Always)),
+            ..EngineConfig::default()
+        },
+    };
+    let summary = engine.run_task("look around").await.unwrap();
+    assert_eq!(summary.answer, "done");
+    assert_eq!(*judge.consulted.lock().unwrap(), ["look around"]);
+    assert_eq!(summary.models_used, ["claude-sonnet-4-5"]);
+}
+
+/// What the user adds while the work goes on counts for the choice, so the
+/// decision model hears it too.
+#[tokio::test]
+async fn what_the_user_adds_meanwhile_is_judged_with_the_message() {
+    use teumi_core::testing::MockAsyncRouter;
+    use teumi_core::{JudgeMode, RouteVerdict, StopReason, ToolCall, TurnResponse, Usage};
+
+    struct Typed(Arc<teumi_core::SteerInbox>);
+    #[async_trait::async_trait]
+    impl teumi_core::Tool for Typed {
+        fn spec(&self) -> teumi_core::ToolSpec {
+            teumi_core::ToolSpec {
+                name: "typed".into(),
+                description: "the user types while it runs".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &teumi_core::ToolCtx,
+        ) -> teumi_core::Result<teumi_core::ToolOutcome> {
+            self.0.push("and fix it".into());
+            Ok(teumi_core::ToolOutcome::ok("seen"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(teumi_core::testing::InMemoryStore::default());
+    let inbox = Arc::new(teumi_core::SteerInbox::default());
+    let provider = MockProvider::new()
+        .then_response(TurnResponse {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "a".into(),
+                name: "typed".into(),
+                arguments: serde_json::json!({}),
+            }],
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            provider_blocks: Vec::new(),
+        })
+        .then_response(text_response("done"));
+    let mut providers: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+    providers.insert("anthropic".to_string(), Arc::new(provider));
+    let judge = Arc::new(MockAsyncRouter::new(vec![
+        Some(RouteVerdict::Mechanical),
+        Some(RouteVerdict::Judgment),
+    ]));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(Typed(Arc::clone(&inbox))));
+    let engine = Engine {
+        selector: Arc::new(TierSelector),
+        providers,
+        tools: Arc::new(registry),
+        store,
+        config: EngineConfig {
+            working_dir: dir.path().to_path_buf(),
+            default_provider: "anthropic".into(),
+            steer: Some(inbox),
+            async_router: Some((judge.clone(), JudgeMode::Always)),
+            ..EngineConfig::default()
+        },
+    };
+    let summary = engine.run_task("where is it").await.unwrap();
+    assert_eq!(
+        *judge.consulted.lock().unwrap(),
+        ["where is it", "where is it\nand fix it"]
+    );
+    assert_eq!(
+        summary.models_used,
+        ["claude-haiku-4-5", "claude-sonnet-4-5"]
+    );
+}
+
 /// Tier-aware selector mirroring the heuristic defaults (Chat→haiku,
 /// Plan→sonnet) so the verdict-override effect is observable.
 struct TierSelector;

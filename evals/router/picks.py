@@ -4,6 +4,7 @@
     cargo build -p teumi-router --example picks
     python3 evals/router/picks.py                 what it gets right and wrong, by kind of message
     python3 evals/router/picks.py wrong           every wrong pick, with the reason the picker gave
+    python3 evals/router/picks.py fresh           the same for messages that were written after the picker's rules, by someone who didn't see them
     python3 evals/router/picks.py steady          the same request in other words: does the pick stay?
     python3 evals/router/picks.py who             who answers with default settings, for each set of sign-ins
     python3 evals/router/picks.py blind FILE      writes the messages without their labels, for a second opinion
@@ -27,6 +28,11 @@ def written():
     with open(os.path.join(HERE, "cases.tsv"), encoding="utf-8") as f:
         rows = [line.rstrip("\n").split("\t") for line in f][1:]
     return [{"need": need, "group": group, "text": text.replace("\\n", "\n") if group == "pasted" else text, "chat": before} for need, group, text, before in rows]
+
+
+def fresh():
+    with open(os.path.join(HERE, "fresh.tsv"), encoding="utf-8") as f:
+        return [dict(zip(("need", "text"), line.rstrip("\n").split("\t")), group="fresh") for line in f]
 
 
 def cases():
@@ -68,15 +74,15 @@ def table(rows, pick, title):
     line("**all**", score(rows, pick))
 
 
-def results():
-    rows = cases()
+def results(rows=None):
+    rows = cases() if rows is None else rows
     for row, answer in zip(rows, ask([{"text": r["text"]} for r in rows])):
         row["answer"] = answer
     return rows
 
 
-def report():
-    rows = results()
+def report(rows=None):
+    rows = results(rows)
     table(rows, lambda r: r["answer"]["learned"]["tier"], "The picker as shipped")
     print("\nAll messages, other ways to pick:\n\n| Way | Scored | Right | Hard work to the cheap model | Look-ups to the strong model |\n|---|---|---|---|---|")
     line("as shipped", score(rows, lambda r: r["answer"]["learned"]["tier"]))
@@ -140,4 +146,4 @@ if __name__ == "__main__":
     if what == "blind":
         blind(sys.argv[2])
     else:
-        {"report": report, "wrong": wrong, "steady": steady, "who": who}[what]()
+        {"report": report, "fresh": lambda: report(fresh()), "wrong": wrong, "steady": steady, "who": who}[what]()

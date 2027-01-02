@@ -843,7 +843,7 @@ time and keeps a change only when it also holds on the third of the cases it was
 with `--review` the prompt is `.teumi/review.md`, the project's rules for `/review`. Both stop
 before `--max-usd` (list prices; a review may pass it by its last turn).
 `--suite long` runs many-file tasks (`evals/long_suite.toml`), and `--arms` compares the same
-tasks on one model (`single`), per-turn routing (`routed`) and pair mode with the model leading
+tasks on one model (`single`), routing by message (`routed`) and pair mode with the model leading
 (`pair`, or `pair-fresh` for a new partner session per hand-off). The scorecard shows the resolved
 share, cost per run with the partner's share, lead turns and hand-offs; `--repeats` runs each task
 more than once. Evals spend real tokens on the providers they reach.
@@ -867,9 +867,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 `cargo check --lib --target wasm32-unknown-unknown` for the web target, and
 `node web-test.js` after `nsh package --target web` (see [app/README.md](app/README.md)).
 
-The **model router is learned**: a hashing-vectorizer over character n-grams scores each task
-against corpus-trained centroids (the corpus lives in `crates/teumi-router/src/corpus.toml`;
-edit it and rerun `teumi router eval` to retune), falling back to rules when unsure. Routing
+The **model router is careful**: outside pair mode the cheap model gets only messages that are
+clearly look-ups (`crates/teumi-router/src/lookup.rs`), and a message keeps its model for all its
+steps. Examples it learned from (`corpus.toml` there) can only add to what the strong model gets.
+`evals/router/` checks it on messages it has never seen. Routing
 decisions are logged with their features for future training. The **prompt budget is a CI gate**
 (`crates/teumi-cli/tests/budget.rs`): the system prompt and tool specs must stay under 2048
 estimated tokens with the real registry.
