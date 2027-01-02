@@ -2643,6 +2643,18 @@ fn moved_folder(sessions_dir: &Path, id: SessionId) -> Option<PathBuf> {
     (saved.moved && folder.is_dir()).then_some(folder)
 }
 
+/// The files of an import are in `dir`, so the chat goes on there, wherever it
+/// was moved to before.
+fn imported_into(sessions_dir: &Path, id: SessionId, dir: &Path) -> anyhow::Result<()> {
+    let store = JsonlSessionStore::new(sessions_dir);
+    if store.saved_folder(id).is_some_and(|saved| saved.moved) {
+        let path = std::fs::canonicalize(dir)?.display().to_string();
+        let moved = false;
+        store.save_folder(id, teumi_core::folder::SessionFolder { path, moved })?;
+    }
+    Ok(())
+}
+
 /// What a chat that is moved to another project gets there (`/move`): the
 /// agents of that folder, and its MCP servers that the user trusts.
 fn serve_folder_opener() -> teumi_server::FolderOpener {
@@ -5065,6 +5077,7 @@ async fn run_handoff(
                 force,
             )
             .await?;
+            imported_into(sessions_dir, report.session, working_dir)?;
             println!(
                 "imported session {}: {} files written, {} removed, log has {} events",
                 report.session, report.files_written, report.files_removed, report.events
@@ -5606,6 +5619,19 @@ mod tests {
         assert!(!entry(&["teumi", "serve"]));
         assert!(!entry(&["teumi", "doctor"]));
         assert!(!entry(&["teumi", "upgrade"]));
+    }
+
+    #[tokio::test]
+    async fn an_imported_chat_is_where_its_files_are() {
+        let (sessions, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = JsonlSessionStore::new(sessions.path());
+        let id = store.create_session("moved").await.unwrap().id;
+        let path = there.path().display().to_string();
+        let moved = teumi_core::folder::SessionFolder { path, moved: true };
+        store.save_folder(id, moved).unwrap();
+        assert_eq!(moved_folder(sessions.path(), id).unwrap(), there.path());
+        imported_into(sessions.path(), id, sessions.path()).unwrap();
+        assert_eq!(moved_folder(sessions.path(), id), None);
     }
 
     #[tokio::test]
