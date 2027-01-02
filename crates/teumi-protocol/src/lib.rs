@@ -3614,6 +3614,24 @@ mod tests {
         );
     }
 
+    /// A newer server's conversation stays readable when one line of it is of
+    /// a kind that this client does not know.
+    #[test]
+    fn a_snapshot_with_an_unknown_event_is_read() {
+        let json = format!(
+            r#"{{"seq":1,"type":"snapshot","session_id":"{}","last_seq":0,"events":[{{"type":"task","text":"hello"}},{{"type":"of_a_newer_server","x":1}}],"live":{{"running":true}}}}"#,
+            Uuid::new_v4()
+        );
+        let frame: Frame = serde_json::from_str(&json).unwrap();
+        let Payload::Snapshot { events, .. } = frame.payload else {
+            panic!("a snapshot");
+        };
+        assert!(matches!(
+            &events[..],
+            [SessionEvent::Task { .. }, SessionEvent::Unknown(_)]
+        ));
+    }
+
     #[test]
     fn snapshot_reuses_view_tool_events() {
         let frame = Frame::event(

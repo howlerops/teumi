@@ -103,6 +103,7 @@ impl SessionEvent {
             SessionEvent::ToolStarted { .. }
                 | SessionEvent::CommandStarted { .. }
                 | SessionEvent::LongMessagesCut { .. }
+                | SessionEvent::Unknown(_)
         )
     }
 
@@ -637,6 +638,11 @@ pub enum SessionEvent {
     Changes {
         files: Vec<ChangedFile>,
     },
+    /// A line that this version does not know: a newer one wrote it. It says
+    /// nothing here, but it keeps its place, since a rewind, a checkpoint and a
+    /// fork name places in the log by number, and it is written as it was read.
+    #[serde(untagged)]
+    Unknown(serde_json::Map<String, serde_json::Value>),
 }
 
 /// A file of [`SessionEvent::Changes`].

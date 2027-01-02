@@ -7485,7 +7485,8 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             | SessionEvent::ToolStarted { .. }
             | SessionEvent::Steered {}
             | SessionEvent::CommandStarted { .. }
-            | SessionEvent::Changes { .. } => {}
+            | SessionEvent::Changes { .. }
+            | SessionEvent::Unknown(_) => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } | SessionEvent::LongMessagesCut { .. } => {}
             SessionEvent::Rewound { note, .. } => {
