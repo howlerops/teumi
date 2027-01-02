@@ -54,16 +54,40 @@ const FILE: &str = "lessons.json";
 /// this name, so the model cannot ask it.
 pub const ASK: &str = "save_lesson";
 
-/// What a run does about mistakes that come back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Lessons {
-    /// Nothing.
-    #[default]
-    Off,
-    /// It keeps count, and asks nobody: a sub-agent, or a run without a person.
-    Count,
-    /// It asks the user at its end.
-    Ask,
+/// How long a finished run waits for the answer. Without one it is asked again
+/// when the mistake comes back.
+pub const WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What a run does about mistakes that come back (`EngineConfig::lessons`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lessons {
+    /// The memory root, as `EngineConfig::memory_root`, which a sub-agent is
+    /// not given.
+    pub memory: PathBuf,
+    /// Ask the user at the end of the run. Without it the run only counts: a
+    /// sub-agent, or one without a person.
+    pub ask: bool,
+    /// The chat that a sub-agent works for, and counts as.
+    pub chat: Option<SessionId>,
+}
+
+impl Lessons {
+    pub fn new(memory: &Path) -> Self {
+        Self {
+            memory: memory.to_path_buf(),
+            ask: true,
+            chat: None,
+        }
+    }
+
+    /// For a sub-agent of `lead`, which asks for both.
+    pub(crate) fn of_child(&self, lead: Option<SessionId>) -> Self {
+        Self {
+            ask: false,
+            chat: self.chat.or(lead),
+            ..self.clone()
+        }
+    }
 }
 
 // ---- commands -------------------------------------------------------------
@@ -509,7 +533,7 @@ impl Why {
             Why::Program => "there is no such program here",
             Why::Script => "there is no such script or target",
             Why::Folder => "it is the wrong folder",
-            Why::Start => "it fails when it is started like this",
+            Why::Start => "that fails when it is started like this",
         }
     }
 }
@@ -718,9 +742,25 @@ pub struct Offer {
     pub chats: usize,
     pub title: String,
     pub body: String,
+    /// The memory it would go to.
+    store: PathBuf,
 }
 
 impl Offer {
+    /// As the change that a yes makes to what steers the next chats.
+    pub(crate) fn as_write(&self) -> crate::instructions::ProposedWrite {
+        crate::instructions::ProposedWrite {
+            path: self.store.join("entries").join(format!(
+                "{}.md",
+                crate::memory::slugify(&self.title, WORD_CHARS)
+            )),
+            file: "what Teumi remembers of this project".into(),
+            before: None,
+            after: Some(format!("{}\n", self.body)),
+            by: None,
+        }
+    }
+
     /// As the arguments of [`ASK`], for the card.
     pub(crate) fn arguments(&self) -> serde_json::Value {
         serde_json::json!({
@@ -741,7 +781,7 @@ pub enum Answer {
 impl Lesson {
     /// The fix that the newest chat with one found, when as many chats as it
     /// takes agree on it.
-    fn offer(&self, chat: SessionId) -> Option<Offer> {
+    fn offer(&self, chat: SessionId, store: &Path) -> Option<Offer> {
         let unanswered = self.seen.iter().filter(|seen| seen.asked).count();
         if self.state != State::Counting || self.seen.len() < CHATS || unanswered >= UNANSWERED {
             return None;
@@ -765,6 +805,7 @@ impl Lesson {
                 chats: self.seen.len(),
                 title,
                 body,
+                store: store.to_path_buf(),
             }
         })
     }
@@ -774,13 +815,13 @@ impl Lesson {
         if fix.is_empty() {
             return (
                 format!("no {mistake} here"),
-                format!("`{mistake}` is not installed on this computer: run commands without it."),
+                format!("Run commands without `{mistake}`: it is not installed on this computer."),
             );
         }
         (
             format!("run {fix}, not {mistake}"),
             format!(
-                "`{mistake}` does not work in this project: {}. Run `{fix}` instead.",
+                "In this project run `{fix}`, not `{mistake}`: {}.",
                 self.why.words()
             ),
         )
@@ -850,6 +891,28 @@ impl Book {
     }
 }
 
+/// The lessons that the user said yes to, for the prompt of a sub-agent, which
+/// is given none of the other facts. "" without one.
+pub(crate) fn for_child(lessons: &Lessons, dir: &Path) -> String {
+    let Some(book) = Book::of(&lessons.memory, dir) else {
+        return String::new();
+    };
+    let body = |lesson: &Lesson| match &lesson.state {
+        State::Saved { title, .. } => book.memory.read_entry(title).ok().flatten(),
+        _ => None,
+    };
+    let all = book.read();
+    let lines: Vec<String> = all.iter().filter_map(body).collect();
+    let line = |line: &String| format!("- {}\n", line.trim());
+    match lines.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\n\nRemembered of this project from earlier sessions:\n{}",
+            lines.iter().map(line).collect::<String>()
+        ),
+    }
+}
+
 /// What `/memory` and `teumi memory list` tell of mistakes that are counted
 /// and not saved yet, one to a line.
 pub fn waiting(root: &Path, dir: &Path) -> Vec<String> {
@@ -897,14 +960,13 @@ impl Watch {
 
     /// For a run of `session`. A sub-agent counts as the chat it works for.
     pub(crate) fn start(config: &crate::EngineConfig, session: SessionId) -> Self {
-        let on = || {
-            let root = config.memory_root.as_ref()?;
-            let book = Book::of(root, &config.working_dir)?;
+        let on = |lessons: &Lessons| {
+            let book = Book::of(&lessons.memory, &config.working_dir)?;
             Some(On {
                 lessons: book.read(),
                 book,
                 project: config.working_dir.clone(),
-                chat: config.asked_in.unwrap_or(session),
+                chat: lessons.chat.unwrap_or(session),
                 secrets: config.secrets.clone(),
                 failed: Vec::new(),
                 useful: Vec::new(),
@@ -912,7 +974,7 @@ impl Watch {
             })
         };
         Self {
-            on: (config.lessons != Lessons::Off).then(on).flatten(),
+            on: config.lessons.as_ref().and_then(on),
         }
     }
 
@@ -936,7 +998,9 @@ impl Watch {
         let on = self.on.as_mut().filter(|on| !on.asked)?;
         // Read again: a sub-agent of this chat counts too.
         on.lessons = on.book.read();
-        let offer = on.lessons.iter().find_map(|lesson| lesson.offer(on.chat))?;
+        let store = on.book.memory.root();
+        let mut lessons = on.lessons.iter();
+        let offer = lessons.find_map(|lesson| lesson.offer(on.chat, store))?;
         on.asked = true;
         Some(offer)
     }

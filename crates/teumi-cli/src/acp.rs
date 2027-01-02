@@ -515,11 +515,16 @@ impl ToolCallIds {
             ask.to_string()
         };
         let by_command = guarded.is_some_and(|guarded| guarded.write.by.is_some());
-        if by_command {
+        let lesson = call.name == teumi_core::lessons::ASK;
+        if by_command || lesson {
             // The command has run, and its step says what it printed: the change
-            // that waits for a yes gets one of its own.
+            // that waits for a yes gets one of its own. So does a question that
+            // belongs to no call.
             let write = &guarded?.write;
-            let step = self.steps.instruction_change(write, call);
+            let step = match lesson {
+                true => step,
+                false => self.steps.instruction_change(write, call),
+            };
             let step = match agent {
                 Some(agent) => step.by(agent),
                 None => step,
@@ -1072,6 +1077,15 @@ impl AcpHub {
         let (respond, receive) = std_mpsc::channel();
         locked(&self.pending_permissions).insert(request_id, respond);
         let wait = ask.instructions.and(self.person_wait);
+        // The work is done, and the answer stands there already.
+        let lesson = ask.call.name == teumi_core::lessons::ASK;
+        let wait = wait.map(|wait| {
+            if lesson {
+                wait.min(teumi_core::lessons::WAIT)
+            } else {
+                wait
+            }
+        });
         let _ = self.events.send(RunEvent::Ask {
             run,
             request_id,
@@ -1480,6 +1494,10 @@ impl Server {
     ) -> (u64, tokio::task::JoinHandle<()>) {
         engine.config.ask_for_instructions = self.shows_instruction_writes;
         engine.config.guard_instructions = true;
+        // A yes has to be a person's here too. Without one it only counts.
+        if let Some(lessons) = &mut engine.config.lessons {
+            lessons.ask &= self.shows_instruction_writes;
+        }
         words.reach(&mut engine);
         let run = self.hub.next_run_id();
         self.hub.begin_run(run, engine.config.working_dir.clone());

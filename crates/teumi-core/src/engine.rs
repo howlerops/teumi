@@ -3816,7 +3816,7 @@ impl Engine {
     /// Asks the user whether the fix of a mistake that comes back is saved for
     /// the next chats. Each yes is for one lesson, whatever the run may do.
     async fn offer_lesson(&self, state: &mut RunLoopState) {
-        let asks = self.config.lessons == lessons::Lessons::Ask
+        let asks = self.config.lessons.as_ref().is_some_and(|l| l.ask)
             && self.config.phase() != Phase::Plan
             && state.stop_label == "end_turn";
         let Some(approver) = self.config.approver.as_ref().filter(|_| asks) else {
@@ -3834,7 +3834,9 @@ impl Engine {
         let yes = approver(&crate::ApprovalAsk {
             call: &call,
             agent: None,
-            instructions: None,
+            // It steers the chats to come as `AGENTS.md` does, so a client puts
+            // it before a person as it does such a change.
+            instructions: Some(&offer.as_write()),
         });
         let answer = match (yes, crate::take_approval_denial()) {
             (true, _) => lessons::Answer::Yes,

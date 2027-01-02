@@ -2184,6 +2184,8 @@ fn build_agent_opt(
         weighted_budget: false,
         limit_check_in: false,
         stuck_check: cfg.stuck_check.unwrap_or(true),
+        lessons: (cfg.lessons.unwrap_or(true))
+            .then(|| teumi_core::lessons::Lessons::new(&memory_root)),
         subagent_depth: 0,
         background_subagents: Default::default(),
         roles: config::model_roles(cfg),
@@ -2684,8 +2686,8 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
     use std::sync::atomic::Ordering;
     Some(Arc::new(move |ask: &teumi_core::ApprovalAsk<'_>| {
         let call = ask.call;
-        let screen = call.name == teumi_core::screen::ASK;
-        if rest_approved.load(Ordering::Relaxed) && !screen {
+        let plain = teumi_view::yes_or_no(&call.name);
+        if rest_approved.load(Ordering::Relaxed) && !plain {
             return true;
         }
         // A delegated child names itself so its ask is not mistaken for the
@@ -2708,10 +2710,11 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             };
             use std::io::Write as _;
             let args = short(&call.arguments.to_string(), 90);
-            let _ = match screen {
+            let _ = match plain {
                 true => write!(
                     tty,
-                    "\r\nteumi: {} [y/N] ",
+                    "\r\n{}\r\nteumi: {} [y/N] ",
+                    teumi_view::approval_summary(&call.name, &call.arguments, 400),
                     teumi_mobile_core::ask::ask_title(&call.name, &call.arguments)
                 ),
                 false => write!(
@@ -2735,7 +2738,7 @@ fn tty_approver() -> Option<Arc<teumi_core::Approver>> {
             }
             match line.trim() {
                 "a" | "A" => {
-                    rest_approved.fetch_or(!screen, Ordering::Relaxed);
+                    rest_approved.fetch_or(!plain, Ordering::Relaxed);
                     true
                 }
                 "y" | "Y" | "yes" => true,
@@ -4853,6 +4856,9 @@ fn run_memory(action: MemoryAction, sessions_dir: &Path, working_dir: &Path) -> 
                 );
             } else {
                 println!("{}", index.trim_end());
+            }
+            for line in teumi_core::lessons::waiting(&memory_root, working_dir) {
+                println!("not remembered, a mistake that may come back: {line}");
             }
         }
         MemoryAction::Show { title } => match store.read_entry(&title)? {

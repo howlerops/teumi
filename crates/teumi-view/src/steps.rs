@@ -106,6 +106,7 @@ pub fn step_title(name: &str, args: &serde_json::Value) -> String {
         "delegate" => "Hand over",
         "skill" => "Load the skill",
         "plan" => return "Update the plan".into(),
+        crate::SAVE_LESSON => "Remember for the next chats:",
         crate::USE_SCREEN => {
             let what = approval_summary(name, args, STEP_TITLE_MAX);
             return format!("See and use this computer's screen, {what}");

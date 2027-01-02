@@ -1550,10 +1550,6 @@ async fn run_child(
     // just stop).
     config.limit_check_in = subagent_role && !owner.review_only;
     config.stuck_check = false;
-    // It counts for the chat it works for, and the lead asks.
-    if config.lessons == crate::lessons::Lessons::Ask {
-        config.lessons = crate::lessons::Lessons::Count;
-    }
     config.asked_in = parent.config.asked_in.or(owner.session);
     if owner.review_only {
         // Pre-approved: the guard on `bash` is the restriction, and a review
@@ -1567,6 +1563,12 @@ async fn run_child(
     let lead = owner
         .session
         .filter(|_| config.working_dir == parent.config.working_dir);
+    let lessons = parent.config.lessons.as_ref();
+    config.lessons = lessons.map(|lessons| lessons.of_child(owner.session));
+    if let Some(lessons) = lessons {
+        let told = crate::lessons::for_child(lessons, &config.working_dir);
+        config.role_prompt.push_str(&told);
+    }
     // The agent's file may be written for another coding agent.
     let note = crate::other_agents::note(&config.role_prompt, &registry);
     config.role_prompt.push_str(&note);
@@ -1855,6 +1857,8 @@ pub async fn subtask(
     child.config.steer = Some(Arc::clone(&steer));
     child.config.jobs_outlive_run = false;
     child.config.intercom = None;
+    let lessons = child.config.lessons.take();
+    child.config.lessons = lessons.map(|lessons| lessons.of_child(Some(lead)));
     child.config.approver = with_approval_state(
         user_approver(parent.config.approver.as_ref(), label),
         row.sink.clone(),

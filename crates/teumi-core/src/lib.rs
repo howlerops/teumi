@@ -1698,8 +1698,8 @@ pub struct EngineConfig {
     pub stuck_check: bool,
     /// `lessons`: count the commands that cannot work in this project over the
     /// chats, and ask the user to save the fix of one that comes back
-    /// ([`lessons`]). Needs [`Self::memory_root`].
-    pub lessons: lessons::Lessons,
+    /// ([`lessons`]). `None`: neither.
+    pub lessons: Option<lessons::Lessons>,
 }
 
 /// Per-tier ordered fallback candidates for [`EngineConfig::tier_fallbacks`].
@@ -1903,7 +1903,7 @@ impl Default for EngineConfig {
             weighted_budget: false,
             limit_check_in: false,
             stuck_check: false,
-            lessons: lessons::Lessons::Off,
+            lessons: None,
         }
     }
 }

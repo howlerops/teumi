@@ -201,9 +201,8 @@ impl Lab {
 impl Chat<'_> {
     fn run(&self, steps: &[(&str, &str)]) -> Watch {
         let config = crate::EngineConfig {
-            memory_root: Some(self.lab.memory.path().into()),
             working_dir: self.lab.work.path().into(),
-            lessons: Lessons::Ask,
+            lessons: Some(Lessons::new(self.lab.memory.path())),
             ..Default::default()
         };
         let mut watch = Watch::start(&config, self.id);
@@ -234,7 +233,8 @@ fn the_third_chat_with_the_same_mistake_asks_and_a_yes_is_remembered() {
         ("npm test", "make check")
     );
     assert_eq!(offer.title, "run make check, not npm test");
-    let told = "`npm test` does not work in this project: there is no such script or target. Run `make check` instead.";
+    let told =
+        "In this project run `make check`, not `npm test`: there is no such script or target.";
     assert_eq!(offer.body, told);
     // Nothing is saved before the answer.
     assert_eq!(lab.store().read_index(), "");
@@ -248,6 +248,8 @@ fn the_third_chat_with_the_same_mistake_asks_and_a_yes_is_remembered() {
     assert_eq!(offer.chats, 4);
     chat.answer(&offer, Answer::Yes).unwrap();
     assert_eq!(chat.offer(), None, "one question for a run");
+    let child = for_child(&Lessons::new(lab.memory.path()), lab.work.path());
+    assert!(child.ends_with(&format!("- {told}\n")), "{child}");
     let next = crate::context::load_user_memory(lab.memory.path(), lab.work.path());
     assert!(next.contains(told), "{next}");
     assert!(waiting(lab.memory.path(), lab.work.path()).is_empty());
@@ -336,12 +338,12 @@ fn a_command_that_was_started_wrongly_counts_only_without_an_edit_between() {
     let passes = ("PYTHONPATH=src pytest", "3 passed\nexit code: 0");
     let asked = |steps: &[(&str, &str)]| {
         let lab = Lab::new();
-        let all = (0..CHATS).map(|_| lab.chat().run(steps).offer());
-        all.last().flatten().map(|offer| offer.body)
+        let offers: Vec<_> = (0..CHATS).map(|_| lab.chat().run(steps).offer()).collect();
+        offers[CHATS - 1].as_ref().map(|offer| offer.body.clone())
     };
     assert_eq!(
         asked(&[fails, passes]).unwrap(),
-        "`pytest` does not work in this project: it fails when it is started like this. Run `PYTHONPATH=src pytest` instead."
+        "In this project run `PYTHONPATH=src pytest`, not `pytest`: that fails when it is started like this."
     );
     assert_eq!(asked(&[fails, ("edit", ""), passes]), None);
     // A part of the tests that passes is no other way to start them.
@@ -366,7 +368,7 @@ fn a_helper_that_is_not_there_is_left_out() {
     assert_eq!(offer.title, "no timeout here");
     assert_eq!(
         offer.body,
-        "`timeout` is not installed on this computer: run commands without it."
+        "Run commands without `timeout`: it is not installed on this computer."
     );
 }
 
@@ -398,9 +400,8 @@ fn a_key_that_the_session_knows_or_that_looks_like_one_is_never_kept() {
         ("make hunter22-test", "ok\nexit code: 0"),
     ];
     let config = crate::EngineConfig {
-        memory_root: Some(lab.memory.path().into()),
         working_dir: lab.work.path().into(),
-        lessons: Lessons::Ask,
+        lessons: Some(Lessons::new(lab.memory.path())),
         ..Default::default()
     };
     config.secrets.set("PW", "hunter22").unwrap();

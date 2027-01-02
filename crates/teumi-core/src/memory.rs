@@ -804,7 +804,7 @@ fn workspace_slug(canonical: &Path) -> String {
 
 /// Lowercase alnum/dash slug: any other character run collapses to a single
 /// dash. Result is ASCII, at most `max` chars, possibly empty.
-fn slugify(text: &str, max: usize) -> String {
+pub(crate) fn slugify(text: &str, max: usize) -> String {
     let mut out = String::new();
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' {

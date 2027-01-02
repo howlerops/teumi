@@ -736,6 +736,9 @@ async fn dispatch_frame(
 ) -> Flow {
     let request_id = frame.id;
     let guest = is_guest(ctx, trusted);
+    // Somebody the owner shared the session with, as far as anybody can tell.
+    let owner = frame.role == Some(teumi_protocol::RelayRole::Owner) && ctx.trusted_relay;
+    let shared = ctx.scope.is_some() && !owner;
     if guest && ctx.authed {
         if let Some(session) = acts_in(ctx, &frame.payload) {
             hold_for_guest(state, session).await;
@@ -1709,9 +1712,21 @@ async fn dispatch_frame(
         } => {
             // The screen is in front of whoever sits there. A yes from
             // elsewhere would move the pointer under their hand.
-            if guest && decision != Decision::Deny && state.hub.asks_for_screen(ctx.scope, &req) {
-                let message = "only someone at that computer can let Teumi use its screen: \
-                               answer there, or say no here";
+            // What Teumi remembers is in all of the owner's next chats, so the
+            // yes is the owner's, from wherever they are.
+            let asked = state.hub.asked_of_owner(ctx.scope, &req);
+            let asked = asked.filter(|_| decision != Decision::Deny);
+            let message = match asked.as_deref() {
+                Some(teumi_core::screen::ASK) if guest => {
+                    "only someone at that computer can let Teumi use its screen: answer there, or \
+                     say no here"
+                }
+                Some(teumi_core::lessons::ASK) if shared => {
+                    "only the owner can have Teumi remember something for the next chats"
+                }
+                _ => "",
+            };
+            if !message.is_empty() {
                 send(ctx, error(request_id, message));
                 return Flow::Continue;
             }
