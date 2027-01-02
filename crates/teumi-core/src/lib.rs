@@ -46,6 +46,7 @@ pub(crate) mod lockfile;
 pub mod mcp_set;
 pub mod memory;
 pub mod mock_script;
+pub mod moving;
 pub mod other_agents;
 pub mod output_styles;
 pub mod parallel;
@@ -107,6 +108,7 @@ pub enum Error {
 pub use teumi_types::branch;
 pub use teumi_types::brand;
 pub use teumi_types::closing;
+pub use teumi_types::folder;
 pub use teumi_types::instances;
 pub use teumi_types::{
     replayable_blocks, AgentState, Attachment, BackgroundJob, Effort, ForkOrigin, JobState,
@@ -645,6 +647,16 @@ pub trait SessionStore: Send + Sync {
     /// Save it, in place of what was there. Default: not kept.
     fn save_plan_state(&self, id: SessionId, plan_state: teumi_types::PlanState) -> Result<()> {
         let _ = (id, plan_state);
+        Ok(())
+    }
+    /// The folder the session works in. Default: nothing saved.
+    fn saved_folder(&self, id: SessionId) -> Option<teumi_types::folder::SessionFolder> {
+        let _ = id;
+        None
+    }
+    /// Save it, in place of what was there. Default: not kept.
+    fn save_folder(&self, id: SessionId, folder: teumi_types::folder::SessionFolder) -> Result<()> {
+        let _ = (id, folder);
         Ok(())
     }
     /// The messages that wait in a session, oldest first: queued ones, and

@@ -2005,6 +2005,7 @@ impl Engine {
             )));
         }
         self.settle_cut_off_calls(session_id, &mut events).await?;
+        events.extend(self.tell_folder(session_id, &events).await?);
         // Rewind support (C2): when `resume_from_event` is set, events after
         // that index stay in the append-only log but never re-enter context.
         // With `resume_skip_end` only the abandoned range `[cut, end)` is
@@ -2069,6 +2070,7 @@ impl Engine {
         if let Err(error) = self.store.take_over(session_id).await {
             tracing::warn!(session = %session_id, %error, "a sub-agent's session stays one");
         }
+        self.keep_folder(session_id);
         // Read first: what joins in between counts as new at the next turn.
         let mut mcp_revision = self.tools.mcp().revision();
         let mut tool_specs = self.tools.specs_prompt();
@@ -7465,6 +7467,9 @@ fn compact_state(summary: &str, older: &[SessionEvent]) -> Message {
     message.content.push_str(&compact::user_words(older));
     message.content.push_str(&summarized_documents(older));
     message
+        .content
+        .push_str(&crate::moving::after_summary(older));
+    message
 }
 
 /// Whether the event carries transcript content (counts toward the tail).
@@ -7642,7 +7647,7 @@ fn events_to_messages<'a>(events: impl IntoIterator<Item = &'a SessionEvent>) ->
             | SessionEvent::Changes { .. } => {}
             // Already applied to the results (`context_use::without_dropped`).
             SessionEvent::OutputDropped { .. } | SessionEvent::LongMessagesCut { .. } => {}
-            SessionEvent::Rewound { note, .. } => {
+            SessionEvent::Rewound { note, .. } | SessionEvent::Moved { note, .. } => {
                 if !note.is_empty() {
                     messages.push(Message::user(note.clone()));
                 }

@@ -42,6 +42,8 @@ pub struct McpSet {
     /// The set this one lies over. A server of this one hides the one of the
     /// same name there, with all its tools.
     under: Option<Arc<McpSet>>,
+    /// What the set below has from its own folder is not seen here.
+    elsewhere: bool,
 }
 
 impl Default for McpSet {
@@ -52,6 +54,7 @@ impl Default for McpSet {
             changed: watch::Sender::new(()),
             work: Mutex::default(),
             under: None,
+            elsewhere: false,
         }
     }
 }
@@ -94,6 +97,14 @@ impl McpSet {
     pub fn over(under: Arc<McpSet>) -> Self {
         let mut set = Self::looking();
         set.under = Some(under);
+        set
+    }
+
+    /// [`Self::over`] for a session in another project than `under` is for: of
+    /// that one it has the user's own servers, and none of its project's.
+    pub fn elsewhere(under: Arc<McpSet>) -> Self {
+        let mut set = Self::over(under);
+        set.elsewhere = true;
         set
     }
 
@@ -157,7 +168,7 @@ impl McpSet {
     pub fn servers(&self) -> Vec<McpServerStatus> {
         let mut servers = lock(&self.state).servers.clone();
         let theirs = self.under.iter().flat_map(|under| under.servers());
-        let theirs: Vec<_> = theirs.filter(|s| !self.has_own(&s.name)).collect();
+        let theirs: Vec<_> = theirs.filter(|s| !self.hides(s)).collect();
         servers.extend(theirs);
         servers
     }
@@ -165,6 +176,11 @@ impl McpSet {
     /// Whether `server` is one of this set and not only of the one under it.
     fn has_own(&self, server: &str) -> bool {
         lock(&self.state).servers.iter().any(|s| s.name == server)
+    }
+
+    /// Whether a server of the set below is not seen here.
+    fn hides(&self, theirs: &McpServerStatus) -> bool {
+        self.has_own(&theirs.name) || (self.elsewhere && theirs.from_project)
     }
 
     /// Whether the servers are still being looked up.
@@ -216,7 +232,7 @@ impl McpSet {
 
     /// Whether `tool` of `under` is to be seen here: its server is not hidden.
     fn shows(&self, under: &Self, tool: &str) -> bool {
-        under.server_of(tool).is_none_or(|s| !self.has_own(&s.name))
+        under.server_of(tool).is_none_or(|s| !self.hides(&s))
     }
 
     /// The server a tool's name points to, whether it has the tool or not.
@@ -385,6 +401,25 @@ mod tests {
         set.list(vec![server("hung", McpState::Starting)]);
         let limit = Some(Duration::from_millis(20));
         assert!(!set.wait(limit, McpSet::is_settled).await);
+    }
+
+    #[test]
+    fn a_session_elsewhere_has_none_of_the_servers_of_the_project_it_left() {
+        let under = Arc::new(McpSet::default());
+        let mut project = ready("theirs");
+        project.from_project = true;
+        under.list(vec![ready("mine"), project.clone()]);
+        under.settle(ready("mine"), tool("mcp__mine__t"));
+        under.settle(project, tool("mcp__theirs__t"));
+        let set = McpSet::elsewhere(Arc::clone(&under));
+        set.list(vec![ready("here")]);
+        set.settle(ready("here"), tool("mcp__here__t"));
+        let names: Vec<_> = set.servers().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["here", "mine"]);
+        assert!(set.tool("mcp__mine__t").is_some() && set.tool("mcp__here__t").is_some());
+        assert!(set.tool("mcp__theirs__t").is_none());
+        assert_eq!(set.tools().len(), 2);
+        assert!(under.tool("mcp__theirs__t").is_some());
     }
 
     #[test]

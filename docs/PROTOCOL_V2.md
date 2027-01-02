@@ -1015,6 +1015,40 @@ provider request sees it. Old logs have none: there each message starts a turn.
 An older binary skips the line, and an older client cannot decode the frame, as
 with every additive event.
 
+## 24b. A chat that goes on in another folder (additive)
+
+```
+-> {"type":"move_session","session_id":"...","folder":"../other"}
+<- {"type":"session_moved","session_id":"...","folder":"/home/me/other",
+    "text":"this chat works in /home/me/other now, on branch main"}
+```
+
+`folder` is a path as the user types it: from the chat's present folder, with
+`~`, or `-` for the one before. Empty, nothing moves and the answer says where
+the chat is. Refused while the agent or a sub-agent is at work, for a session
+handed to another host, and, towards another project, while a loop or a
+schedule is set. An error means that nothing changed. Owner-only for the
+tunnel's own session, and refused on a share link.
+
+Effect (every client): `text` as a note, unless the conversation ends with it. Every attached client gets a
+`Snapshot` it did not ask for, as after a rewind: it holds the new settings.
+
+- `LiveState.folder` is where the chat works. `LiveState.commands` are that
+  folder's commands and skills; absent, those of `Welcome` hold.
+- `SessionEvent::Moved { from, to, text?, note }`: shown as a transcript note,
+  `text` or else where the chat is now. `note` is what the model is told. The engine adds one by itself when a run starts in
+  another folder than the conversation knows, whoever opened it there: a client
+  over ACP that loads the session with another `cwd`, another window,
+  `--working-dir`, or a folder that is gone. Every path before it is of `from`.
+- A session's saved data has `folder { path, moved }`. With `moved` the user
+  moved it, and it opens there again whichever window opens it.
+- `create_task` and `personas_req` take an optional `session_id`: the repository
+  and the agents are those of the folder that chat works in.
+
+An older client reads the unknown event as it does any other (see the
+compatibility rules). An older server that opens a moved chat runs it in its
+own folder and does not tell the model.
+
 ## 25. What each step changed (`work_req`, `work_file_req`)
 
 A turn is shown as steps (`teumi_view::worksteps`), and a step's files as those

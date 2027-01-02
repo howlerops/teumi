@@ -32,6 +32,8 @@ struct Secret {
     value: String,
     /// Every spelling that is replaced, the longest first.
     spellings: Vec<String>,
+    /// Commands do not get it any more; it is hidden as before.
+    left: bool,
 }
 
 /// The secrets of one session, shared by its sub-agents. Clones are handles
@@ -76,6 +78,7 @@ impl SessionSecrets {
             name: name.to_string(),
             value: value.to_string(),
             spellings: spellings(value),
+            left: false,
         });
         Ok(())
     }
@@ -90,7 +93,18 @@ impl SessionSecrets {
 
     /// The names, in the order they were added.
     pub fn names(&self) -> Vec<String> {
-        self.list().iter().map(|s| s.name.clone()).collect()
+        let list = self.list();
+        let given = list.iter().filter(|s| !s.left);
+        given.map(|s| s.name.clone()).collect()
+    }
+
+    /// The session went to another project: its commands there get none of the
+    /// secrets, which stay hidden all the same. Returns their names.
+    pub fn leave_behind(&self) -> Vec<String> {
+        let names = self.names();
+        let mut list = self.0.write().unwrap_or_else(|e| e.into_inner());
+        list.iter_mut().for_each(|s| s.left = true);
+        names
     }
 
     pub fn is_empty(&self) -> bool {
@@ -101,6 +115,7 @@ impl SessionSecrets {
     pub fn env(&self) -> Vec<(String, String)> {
         self.list()
             .iter()
+            .filter(|s| !s.left)
             .map(|s| (s.name.clone(), s.value.clone()))
             .collect()
     }
@@ -410,6 +425,14 @@ impl SessionStore for CleanStore {
 
     async fn fork_at(&self, from: SessionId, turn: Option<u32>) -> Result<SessionId> {
         self.inner.fork_at(from, turn).await
+    }
+
+    fn saved_folder(&self, id: SessionId) -> Option<crate::folder::SessionFolder> {
+        self.inner.saved_folder(id)
+    }
+
+    fn save_folder(&self, id: SessionId, folder: crate::folder::SessionFolder) -> Result<()> {
+        self.inner.save_folder(id, folder)
     }
 
     fn saved_goal(&self, id: SessionId) -> Option<String> {

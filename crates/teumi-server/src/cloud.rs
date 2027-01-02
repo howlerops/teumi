@@ -253,9 +253,10 @@ pub(crate) async fn act(
 ) -> Result<Payload, String> {
     let (ask, public) = parse(&text)?;
     let bridge = Bridge::of(&state)?;
+    let folder = crate::dispatch::session_dir(&state, session);
     let text = match ask {
         Ask::Task(task) => {
-            let from = source(&state.working_dir, public).await?;
+            let from = source(&folder, public).await?;
             let (branch, left) = from.pushed_branch().await?;
             let run = bridge
                 .start(json!({ "repo": from.repo, "branch": branch, "task": task }))
@@ -299,7 +300,7 @@ pub(crate) async fn act(
             let now = Zoned::now();
             let wire = crate::when::read_schedule(text, &now, None, None)
                 .map_err(|e| e.replace("/schedule", "/cloud schedule"))?;
-            let from = source(&state.working_dir, public).await?;
+            let from = source(&folder, public).await?;
             let (branch, left) = from.pushed_branch().await?;
             let at = i64::try_from(wire.next_at_unix).unwrap_or(i64::MAX);
             let at = Timestamp::from_second(at).map_err(|e| e.to_string())?;

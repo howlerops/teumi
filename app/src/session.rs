@@ -1147,6 +1147,7 @@ fn apply(client: &RemoteClient, action: UiAction) {
             Ok(())
         }),
         UiAction::Recap => with_session(client, |s| client.recap(s)),
+        UiAction::Move(folder) => with_session(client, |s| client.move_session(s, folder)),
         UiAction::Handoff(focus) => with_session(client, |s| {
             client.note_local(HANDOFF_WORKING);
             client.handoff(s, focus)

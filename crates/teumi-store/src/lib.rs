@@ -30,6 +30,7 @@ use teumi_core::{
     ApprovalMode, Error, ForkOrigin, ModelPick, Result, SessionEvent, SessionId, SessionMeta,
     SessionStore,
 };
+use teumi_types::folder::SessionFolder;
 use teumi_types::PlanState;
 use uuid::Uuid;
 
@@ -256,6 +257,7 @@ impl Inner {
             pinned: false,
             agent_of: None,
             taken_over: false,
+            folder: None,
         })
     }
 
@@ -339,6 +341,7 @@ impl Inner {
             meta.model_pick = disk.model_pick;
             meta.goal = disk.goal;
             meta.plan_state = disk.plan_state;
+            meta.folder = disk.folder;
             // A rename or pin from another process stands.
             meta.title = disk.title;
             meta.pinned = disk.pinned;
@@ -523,6 +526,7 @@ impl Inner {
             pinned: false,
             agent_of: None,
             taken_over: false,
+            folder: None,
         };
         // Drop any cached handle first: File::create truncates, and a stale
         // cached offset would silently append after the truncation point.
@@ -665,6 +669,7 @@ impl Inner {
             meta.model_pick = disk.model_pick;
             meta.goal = disk.goal;
             meta.plan_state = disk.plan_state;
+            meta.folder = disk.folder;
             // A fork sets its own title just before this; a rename or pin
             // from another process stands too.
             meta.title = disk.title;
@@ -776,6 +781,7 @@ impl JsonlSessionStore {
             pinned: false,
             agent_of: None,
             taken_over: false,
+            folder: None,
         });
         if let Some(title) = title {
             meta.title = title.to_string();
@@ -933,6 +939,16 @@ impl SessionStore for JsonlSessionStore {
         self.inner.set_kept_sync(id, |meta| meta.goal = goal)
     }
 
+    /// Read from the file, not the cache: another process may have set it.
+    fn saved_folder(&self, id: SessionId) -> Option<SessionFolder> {
+        self.inner.read_meta(id).ok()?.folder
+    }
+
+    fn save_folder(&self, id: SessionId, folder: SessionFolder) -> Result<()> {
+        self.inner
+            .set_kept_sync(id, |meta| meta.folder = Some(folder))
+    }
+
     fn saved_plan_state(&self, id: SessionId) -> PlanState {
         self.inner
             .read_meta(id)
@@ -1025,6 +1041,10 @@ impl SessionStore for JsonlSessionStore {
         plan_state.waits &= turn.is_none();
         if !plan_state.is_empty() {
             self.save_plan_state(id, plan_state)?;
+        }
+        // And works where it does.
+        if let Some(folder) = self.saved_folder(from) {
+            self.save_folder(id, folder)?;
         }
         self.append_batch(id, &events[..cut]).await?;
         Ok(id)

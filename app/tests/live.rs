@@ -560,14 +560,14 @@ fn start_server(session: Uuid, script: Script) -> (String, mpsc::Receiver<Payloa
                         .await;
                     }
                     Payload::ListSessions {} => {}
-                    Payload::PersonasReq {} if script.personas.is_some() => {
+                    Payload::PersonasReq { .. } if script.personas.is_some() => {
                         let personas = script.personas.clone().unwrap_or_default();
                         send_frame(
                             &mut ws,
                             &Frame::event(Some(session), 4, Payload::Personas { personas, styles: Vec::new() }),
                         )
                         .await;
-                        report_tx.send(Payload::PersonasReq {}).expect("report request");
+                        report_tx.send(Payload::PersonasReq { session_id: None }).expect("report request");
                     }
                     _ => break frame,
                 }
@@ -959,7 +959,7 @@ fn agent_picker_asks_for_personas_and_enter_sends_the_chosen_one() {
     h.type_text("/agent");
     h.wait_draft("/agent");
     h.send(key("Enter"));
-    assert!(matches!(next_request(&mut h, &mut live, &reports), Payload::PersonasReq {}));
+    assert!(matches!(next_request(&mut h, &mut live, &reports), Payload::PersonasReq { .. }));
     h.wait_for("the persona rows", Some(&mut live), |s| {
         s.contains("Planner            plans the work")
     });
@@ -998,7 +998,7 @@ fn agent_picker_first_row_clears_the_persona_with_an_empty_name() {
     h.type_text("/agent");
     h.wait_draft("/agent");
     h.send(key("Enter"));
-    assert!(matches!(next_request(&mut h, &mut live, &reports), Payload::PersonasReq {}));
+    assert!(matches!(next_request(&mut h, &mut live, &reports), Payload::PersonasReq { .. }));
     h.wait_for("the clear row", Some(&mut live), |s| s.contains("\u{276f} No persona"));
     h.send(key("Enter"));
     match next_request(&mut h, &mut live, &reports) {

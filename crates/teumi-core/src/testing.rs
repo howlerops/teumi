@@ -268,6 +268,7 @@ impl SessionStore for InMemoryStore {
             pinned: false,
             agent_of: None,
             taken_over: false,
+            folder: None,
         };
         sessions.insert(
             meta.id,
@@ -300,6 +301,17 @@ impl SessionStore for InMemoryStore {
     fn save_goal(&self, id: SessionId, goal: Option<String>) -> Result<()> {
         if let Some(record) = lock(&self.sessions).get_mut(&id) {
             record.meta.goal = goal;
+        }
+        Ok(())
+    }
+
+    fn saved_folder(&self, id: SessionId) -> Option<crate::folder::SessionFolder> {
+        lock(&self.sessions).get(&id)?.meta.folder.clone()
+    }
+
+    fn save_folder(&self, id: SessionId, folder: crate::folder::SessionFolder) -> Result<()> {
+        if let Some(record) = lock(&self.sessions).get_mut(&id) {
+            record.meta.folder = Some(folder);
         }
         Ok(())
     }

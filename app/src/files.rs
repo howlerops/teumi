@@ -7,7 +7,7 @@
 //! `node_modules` never entered below the root, the first [`FILE_CAP`] paths
 //! found, then sorted.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -24,6 +24,31 @@ struct Index {
 }
 
 static INDEX: Mutex<Option<Index>> = Mutex::new(None);
+
+/// The folder of the chat on the screen, when it is one of this machine.
+static ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The chat on the screen works in `dir`: its files complete from now on.
+/// Without one, or with one that is not here, those of the folder the app was
+/// started in do.
+pub fn set_root(dir: Option<&str>) {
+    let dir = dir.map(PathBuf::from);
+    let Ok(mut root) = ROOT.lock() else {
+        return;
+    };
+    if *root != dir {
+        *root = dir;
+        if let Ok(mut index) = INDEX.lock() {
+            *index = None;
+        }
+    }
+}
+
+fn root() -> PathBuf {
+    let here = || std::env::current_dir().unwrap_or_else(|_| ".".into());
+    let chat = ROOT.lock().ok().and_then(|root| root.clone());
+    chat.filter(|dir| dir.is_dir()).unwrap_or_else(here)
+}
 
 /// Walks `root`: relative, `/`-separated paths, at most `cap`, stopping early
 /// once `budget` is spent. Sorted.
@@ -69,9 +94,8 @@ pub fn matches(fragment: &str) -> Vec<String> {
     };
     let index = slot.get_or_insert_with(|| {
         let (tx, rx) = mpsc::channel();
-        let root = std::env::current_dir().unwrap_or_else(|_| ".".into());
         let started = std::thread::Builder::new().name("teumi-files".into()).spawn(move || {
-            let _ = tx.send(walk(&root, FILE_CAP, WALK_BUDGET));
+            let _ = tx.send(walk(&root(), FILE_CAP, WALK_BUDGET));
         });
         // A failed spawn drops the sender: the index stays empty.
         let _ = started;
